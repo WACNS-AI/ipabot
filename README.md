@@ -1,0 +1,259 @@
+# ipabot
+
+A **private** Telegram bot that patches iOS apps (`.ipa`) with
+[cyan](https://github.com/asdfzxcvbn/pyzule-rw): inject tweaks, change name, version, bundle id or icon, remove
+extensions or the watch app, and fake-sign. It runs on the owner's existing Oracle server (arm64) next to
+the website. It does not need another server, an open port or a container registry.
+
+> **Rights.** Use this only on apps and tweaks you have the right to modify. It is a private tool for the
+> owner, not a way to hand out modified apps to other people.
+
+## How it works
+
+```
+Telegram ⇄ telegram-bot-api (local mode, up to 2 GB files) ⇄ bot ──jobs folder──▶ worker (cyan, no network)
+```
+
+| Container | What it does | Limits |
+|---|---|---|
+| `telegram-bot-api` | Telegram's own Bot API server, run in `--local` mode. It is the only container with internet access | 512 MB memory, 0.5 CPU |
+| `bot` | Long polling through the server above. Checks the allow-list, takes uploads, asks for options, queues jobs, sends results back. **Never runs cyan** | 512 MB memory, 0.5 CPU, internal network only |
+| `worker` | Runs cyan on one job at a time, with a time limit. Deletes the inputs afterwards | 2 GB memory, 1 CPU, `network_mode: none` |
+
+**Shared by all three:**
+- They run as a non-root user (uid 101).
+- `read_only` root filesystem.
+- `cap_drop: ALL`, `no-new-privileges` and `pids_limit`.
+- Logs are capped at 3 × 10 MB.
+- No container gets the Docker socket, and no port is published.
+
+**Exception:** the Bot API server starts as root, so its entrypoint can set the owner of its data folder; then it drops to uid 101. It keeps only `CHOWN`, `SETUID` and `SETGID`.
+
+**The jobs folder** is `/opt/ipabot/jobs`. It holds one folder per job, with a `status.json` file in each (`common/jobqueue.py`).
+
+### Safety checks (in `worker/safety.py`, done before cyan runs)
+
+**The `.ipa`:**
+- No `..` or absolute paths.
+- Symlinks may not point outside the archive.
+- Limits on total unpacked size and on the number of entries.
+- Exactly one `.app`.
+
+**Files to inject:**
+- A `.deb` must be a real `ar` archive.
+- A `.dylib` must be Mach-O.
+- A `.zip` of frameworks, appex or bundles is unpacked by our own code. Symlinks are refused, and the bytes actually written are counted.
+
+**`.cyan` files:** cyan copies `config.json` straight into its own arguments, so a crafted file could set the output path. Only the keys `cgen` writes are accepted.
+
+**All values typed in chat:**
+- Checked against a strict pattern.
+- Passed to cyan as separate arguments, never through a shell.
+
+**While cyan runs, a watchdog kills it on any of these:**
+- the time limit is reached;
+- the user cancels;
+- the job folder grows past the limit (this catches archives that lie about their size).
+
+**Disk:**
+- The bot moves every received file out of the Bot API server's cache straight away.
+- A clean-up runs every 5 minutes. It deletes job folders and cached files older than `JOB_TTL_MIN`.
+- New jobs are refused when free disk space drops below `MIN_FREE_DISK_GB`.
+
+## Using the bot
+
+1. Send `/start` to read the limits.
+2. Send the `.ipa`.
+3. If you want, send files to inject:
+   - `.deb` or `.dylib` files;
+   - a `.zip` holding `Name.framework`, `Name.appex` or `Name.bundle` folders (Telegram cannot send folders, so zip them);
+   - `.cyan` option files made with `cgen`.
+4. Press **Patch**. Turn options on or off, set the name, version, bundle id, minimum iOS version or icon, and press **Start**.
+5. The bot reports *Queued → Patching… → Uploading…* and then sends `<name>-patched.ipa`. If something fails, it sends the last lines of cyan's output.
+6. `/status` shows your job and the free disk space. `/cancel` stops the job and deletes its files.
+
+**Who can use it:** only Telegram user IDs listed in `ALLOWED_USER_IDS`. Anyone else gets no reply at all, and their ID is logged.
+
+### Options → cyan flags
+
+| Button | Flag |
+|---|---|
+| Remove extensions | `-e` |
+| Remove encrypted extensions only | `-g` |
+| Remove watch app | `-w` |
+| Fake-sign | `-s` |
+| Thin to arm64 | `-q` |
+| Remove device restrictions | `-u` |
+| Enable documents | `-d` |
+| Set app name | `-n` |
+| Set version | `-v` |
+| Set bundle id | `-b` |
+| Set minimum iOS version | `-m` |
+| Set icon | `-k` |
+| Files to inject | `-f` |
+| `.cyan` files | `-z` |
+
+cyan is always called with `--overwrite -c 6`.
+
+## Settings
+
+All settings come from `/opt/ipabot/.env`, which the deploy job writes. Changing one means a redeploy, not a code change.
+
+| Name | Default | |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | — | Secret |
+| `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` | — | Secret, from my.telegram.org |
+| `ALLOWED_USER_IDS` | — | Secret. Comma-separated. The bot refuses to start if this is empty |
+| `MAX_UPLOAD_MB` | 1536 | Per file |
+| `MAX_UNPACKED_MB` | 4096 | Unpacked app size |
+| `JOB_TIMEOUT_SEC` | 600 | Per job |
+| `MAX_QUEUE` | 3 | Jobs queued or running, across all users |
+| `MAX_FILES_PER_JOB` | 20 | Extra files per job |
+| `MIN_FREE_DISK_GB` | 10 | Refuse new jobs below this |
+| `JOB_TTL_MIN` | 60 | Clean-up age for leftover files |
+
+To change a limit, set the repository **variable** `IPABOT_LIMITS` to lines such as `MAX_UPLOAD_MB=1000`, then run the deploy workflow.
+
+## Deploying
+
+The server is arm64, so **the images are built on the server itself**. This means no arm64 CI runner and no
+registry. A push to `main`, or a manual run of the **deploy** workflow, does the following:
+
+1. Runs the unit tests on a normal GitHub runner. This is quick and uses the account's free minutes.
+2. Over SSH, copies `deploy/compose.yml`, `deploy/setup.sh` and a source archive of the commit to `/opt/ipabot`, then writes `/opt/ipabot/.env` (mode 600) from the secrets.
+3. Runs `setup.sh sha-<commit>`, which:
+   - builds `ipabot-bot:sha-<commit>` and `ipabot-worker:sha-<commit>` at low CPU priority;
+   - runs `docker compose -p ipabot up -d --remove-orphans` inside `/opt/ipabot` only;
+   - checks that the 3 containers are running;
+   - checks that `https://kingshot.wacns.com/healthz` still returns `"db":"ok"`;
+   - deletes older `ipabot-*` images, keeping the newest 3.
+
+**What it never does:**
+- touch `/opt/kingshot`, the `kingshot` project or its network;
+- run any `prune` command;
+- open a port.
+
+**Why images are tagged:** the website's deploy runs `docker image prune -f`, which only removes untagged images. Every image here is tagged, so it survives.
+
+### One-time setup (owner)
+
+1. **Create the bot.** In Telegram, open **@BotFather**, send `/newbot`, and keep the token.
+2. **Get the API keys.** Go to https://my.telegram.org, open **API development tools**, create an app, and keep `api_id` and `api_hash`.
+3. **Find your user ID.** In Telegram, send any message to **@userinfobot** and keep the number it replies with.
+4. **Create a deploy key** just for this repo. Do not reuse the website's key. On your PC:
+   `ssh-keygen -t ed25519 -f ipabot_deploy -C ipabot-deploy -N ""`
+5. **Add the key to the server.** Append the contents of `ipabot_deploy.pub` to `/home/ubuntu/.ssh/authorized_keys`.
+6. **Record the server's host key.** From your PC, run `ssh-keyscan -t ed25519 <server address>` and keep the output line.
+7. **Set up GitHub.** In the repo, open **Settings → Environments → New environment**, name it `production`, and limit deployment branches to `main`. Then add:
+   - Environment **secrets**:
+     - `TELEGRAM_BOT_TOKEN`
+     - `TELEGRAM_API_ID`
+     - `TELEGRAM_API_HASH`
+     - `ALLOWED_USER_IDS` (your ID; separate several IDs with commas)
+     - `DEPLOY_SSH_KEY` (the whole private key file `ipabot_deploy`)
+     - `DEPLOY_KNOWN_HOSTS` (the line from step 6)
+   - Environment **variables**:
+     - `DEPLOY_HOST`, the server address;
+     - `DEPLOY_USER` (optional, default `ubuntu`);
+     - `IPABOT_LIMITS` (optional).
+8. **Deploy.** Merge the first pull request, or run the **deploy** workflow from the Actions tab.
+
+### Checks after the first deploy
+
+- `docker ps`: the `kingshot-*` containers show the same images and their uptime did not reset.
+- `curl -fsS https://kingshot.wacns.com/healthz` returns `"db":"ok"`.
+- `free -m` while a job runs: memory stays well under 12 GB. The worker is capped at 2 GB.
+- The network is cut off inside the worker:
+  `docker exec ipabot-worker-1 python -c "import socket; socket.create_connection(('1.1.1.1',53),3)"` must fail.
+- The root filesystem is read-only inside the worker:
+  `docker exec ipabot-worker-1 touch /x` must fail.
+
+## Updating cyan or the libraries
+
+- **cyan:** change `CYAN_COMMIT` and the `--checksum` value in `worker/Dockerfile`. For the checksum, run `curl -sL https://github.com/asdfzxcvbn/pyzule-rw/archive/<commit>.tar.gz | sha256sum`.
+- **Python packages:** change the versions in `deploy/lock.sh` and run it.
+- Do either in its own pull request, with a note on what changed upstream. Test a known `.ipa` before merging.
+- **Keep LIEF at 0.15.1** unless upstream says otherwise: see "Research" below.
+
+## Tests
+
+- `python -m unittest discover -s tests -t .` covers the safety checks, the queue, the worker's command building, the time limit and kill, and the clean-up.
+- `python tests/smoke_bot.py .` (needs `aiogram==3.34.0`) drives the bot's handlers against a fake Bot API: allow-list, size limit, file handling, options, queueing, sending the result, and error output.
+
+## Research (2026-12-09)
+
+
+All versions and dates below were read from `gh api`, PyPI and Docker Hub on 2026-12-09.
+
+### 1. Is cyan still the current tool?
+
+The repo is https://github.com/asdfzxcvbn/pyzule-rw. It is **alive but frozen**.
+
+- **Status:** Not archived. Unlicense (`LICENSE` is the public-domain Unlicense text). About 315 stars. 0 open issues.
+- **Last commit:** `740d3716dcd98c20c000f12cdb88f1f0b2a533a4` on 2025-03-18.
+- **Last release:** v1.4.4 on 2025-02-15.
+- **Issues:** The author still answers them in 2025–2026 (#13 to #21, all closed).
+- **Successor:** None. The author's newest project, [ipapatch](https://github.com/asdfzxcvbn/ipapatch) (MIT, v2.1.4 on 2026-12-06), only injects a plugin fix into an app. It does not replace cyan.
+- **Flags:** The source of truth is `cyan/__main__.py` at the pinned commit. See the flag table above.
+
+#### Findings that matter on aarch64 Linux
+
+- **No `insert_dylib` for aarch64.** cyan ships `ldid`, `lipo`, `otool` and `install_name_tool` for `Linux/aarch64`, but not `insert_dylib`. On aarch64 it injects dylibs with **LIEF** instead.
+- **LIEF must be pinned to 0.15.1.** In [issue #13](https://github.com/asdfzxcvbn/pyzule-rw/issues/13), dylib injection on ARM produced IPAs that signers crashed on. The author fixed it by installing **LIEF 0.15.1**. The current LIEF is 1.0.0.
+  - LIEF 0.15.1 has aarch64 wheels only up to CPython 3.13, so the worker uses **Python 3.13**.
+- **Pillow** is needed for icon changes (`-k`).
+- **Bundled tools:** `ldid` is static. `lipo` needs `libstdc++`, which is present in the Debian base image.
+- **cyan unpacks into `tempfile.TemporaryDirectory()`.** The worker points `TMPDIR` at the job's folder on disk, so large apps are not unpacked into memory.
+
+#### How cyan handles untrusted files (read from its source)
+
+- **The `.ipa`:** unpacked with `unzip` or `zipfile`. Both drop `..` and absolute paths. There is no zip-bomb guard, so we add one.
+- **`.deb` files:** unpacked with `ar -x`, then `tar -xf`. GNU tar strips leading `/` and refuses members containing `..`.
+- **`.cyan` files:** zip files. Their `config.json` keys are copied straight into cyan's arguments, so we accept only an allow-list of keys.
+- **Subprocesses:** all called with argument lists. No `shell=True` anywhere.
+
+### 2. Other tools
+
+| Tool | Last commit | Licence | arm64 Linux | Notes |
+|---|---|---|---|---|
+| [cyan](https://github.com/asdfzxcvbn/pyzule-rw) | 2025-03-18 | Unlicense | Yes, with LIEF 0.15.1 | Does everything we need. **Chosen** |
+| [b1atant/blunt-rw](https://github.com/b1atant/blunt-rw) (cyan fork) | 2026-04-18 | Unlicense | Same as cyan | 6 commits ahead: plist DOCTYPE fix, newer CydiaSubstrate, `-a` to inject into extensions, inject-to-path. One maintainer |
+| [zsign](https://github.com/zhlynn/zsign) | 2026-10-20 | MIT | Yes, official aarch64 build (v1.1.3) | Maintained signer with dylib injection and name, id and icon edits. No `.deb`, framework or appex handling |
+| [ipapatch](https://github.com/asdfzxcvbn/ipapatch) | 2026-12-09 | MIT | Yes | Plugin, share-sheet and VPN fix only. Could be an optional extra step later |
+| [xkvm-ios-injector](https://github.com/blessed0x/xkvm-ios-injector) | 2026-09-13 | MIT | Not verified | New: 4 stars, installed with `curl \| bash` |
+| [ruzule](https://github.com/lquartararo/ruzule) | 2026-02-02 | Unlicense | Binary exists | Rust rewrite of cyan, abandoned after one day |
+| Azule, pyzule | 2024 | — | — | Archived |
+| ivinject, cyan-cpp | 2026 | MIT | No | macOS only and Windows only |
+
+### 3. Existing Telegram bots
+
+**None wraps cyan, pyzule or azule for injection.** The bots that exist only sign IPAs with zsign.
+
+- **[AppleEcosystem/iPAWiND](https://github.com/AppleEcosystem/iPAWiND)** (MIT, 88 stars, aiogram 2). Unmaintained. It has **shell-injection flaws**: it passes user-typed text into `create_subprocess_shell` and builds SQL with f-strings.
+- **my-ipa-signer.** Safer code, but it has no licence, so it cannot be forked.
+
+So this bot was written from scratch.
+
+### 4. Library and Bot API server
+
+- **aiogram 3.34.0** (2026-11-22). Supports a local Bot API server with `TelegramAPIServer.from_base(url, is_local=True)`.
+  - python-telegram-bot 22.8 (2026-06-12) would also work, but its last release is older.
+- **Bot API server:** tdlib/telegram-bot-api (BSL-1.0). The latest commit is `5df614c91dab` on 2026-11-21 (Bot API 10.5). The repo has no tags.
+  - We use the multi-arch image `aiogram/telegram-bot-api:10.5`, pinned by digest `sha256:c3949b65…904b`.
+  - Building tdlib ourselves on the server is possible but takes 30 minutes or more.
+
+### 5. Pins
+
+| Item | Pin |
+|---|---|
+| cyan | Commit `740d3716…`, and the sha256 of its source archive, in `worker/Dockerfile` |
+| lief, pillow | `0.15.1`, `13.0.0`, hash-pinned in `worker/requirements.lock` |
+| aiogram and its dependencies | `3.34.0`, hash-pinned in `bot/requirements.lock` |
+| Base image | `python:3.13.18-slim-bookworm@sha256:f0fa218d…` |
+| Bot API image | `aiogram/telegram-bot-api@sha256:c3949b65…` |
+
+### 6. Building
+
+**Images are built on the server itself** (`docker build` in `setup.sh`). This needs no arm64 CI runner, which would be billed per minute for a private repo, and no registry.
+
+GitHub Actions is used only for the quick unit tests and for SSH. Both run on standard runners and use the account's included free minutes.

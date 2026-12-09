@@ -1,0 +1,3 @@
+# Hash-pinned for linux/aarch64, CPython 3.13. Regenerate with deploy/lock.sh (see README).
+lief==0.15.1 --hash=sha256:c0119306b6a38759483136de7242b7c2e0a23f1de1d4ae53f12792c279607410
+pillow==13.0.0 --hash=sha256:19b66ca0a4d25cc0200b381ce824c7ea090db61427315e73cfb05dbf1b35c369

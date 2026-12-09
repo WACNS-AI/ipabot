@@ -1,0 +1,81 @@
+# Deploys to the owner's existing Oracle server. Images are built ON the server
+# (it is arm64), so no arm64 runner or registry is needed. This job only copies
+# files over SSH and runs deploy/setup.sh.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m unittest discover -s tests -t . -v
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 30
+    env:
+      HOST: ${{ vars.DEPLOY_HOST }}
+      USER: ${{ vars.DEPLOY_USER || 'ubuntu' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: SSH key and pinned host key
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          test -n "$HOST" || { echo "DEPLOY_HOST variable is not set"; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf 'Host target\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id_deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' "$HOST" "$USER" > ~/.ssh/config
+
+      - name: Copy files
+        run: |
+          git archive --format=tar.gz -o src.tgz HEAD
+          ssh target 'sudo install -d -m 755 -o root -g root /opt/ipabot'
+          scp src.tgz target:/tmp/ipabot-src.tgz
+          ssh target 'sudo install -m 644 -o root -g root /dev/stdin /opt/ipabot/compose.yml' < deploy/compose.yml
+          ssh target 'sudo install -m 700 -o root -g root /dev/stdin /opt/ipabot/setup.sh' < deploy/setup.sh
+
+      - name: Write /opt/ipabot/.env (mode 600)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          ALLOWED_USER_IDS: ${{ secrets.ALLOWED_USER_IDS }}
+          LIMITS: ${{ vars.IPABOT_LIMITS }}
+        run: |
+          {
+            printf 'TELEGRAM_BOT_TOKEN=%s\n' "$TELEGRAM_BOT_TOKEN"
+            printf 'TELEGRAM_API_ID=%s\n' "$TELEGRAM_API_ID"
+            printf 'TELEGRAM_API_HASH=%s\n' "$TELEGRAM_API_HASH"
+            printf 'ALLOWED_USER_IDS=%s\n' "$ALLOWED_USER_IDS"
+            # Optional overrides, one KEY=value per line, e.g. MAX_UPLOAD_MB=1536
+            printf '%s\n' "$LIMITS" | grep -E '^(MAX_UPLOAD_MB|MAX_UNPACKED_MB|JOB_TIMEOUT_SEC|MAX_QUEUE|MAX_FILES_PER_JOB|MIN_FREE_DISK_GB|JOB_TTL_MIN)=[0-9]+$' || true
+          } | ssh target 'sudo install -m 600 -o root -g root /dev/stdin /opt/ipabot/.env'
+
+      - name: Build and start on the server
+        run: ssh target "sudo /opt/ipabot/setup.sh sha-${GITHUB_SHA::12} /tmp/ipabot-src.tgz"
+
+      - name: Clean up the key
+        if: always()
+        run: rm -rf ~/.ssh
