@@ -144,18 +144,19 @@ registry. A push to `main`, or a manual run of the **deploy** workflow, does the
    `ssh-keygen -t ed25519 -f ipabot_deploy -C ipabot-deploy -N ""`
 5. **Add the key to the server.** Append the contents of `ipabot_deploy.pub` to `/home/ubuntu/.ssh/authorized_keys`.
 6. **Record the server's host key.** From your PC, run `ssh-keyscan -t ed25519 <server address>` and keep the output line.
-7. **Set up GitHub.** In the repo, open **Settings → Environments → New environment**, name it `production`, and limit deployment branches to `main`. Then add:
-   - Environment **secrets**:
+7. **Set up GitHub.** The repo is private on the free `WACNS-AI` organization. GitHub offers no environment secrets or branch limits there, so everything goes at repository level, and the workflow itself only deploys from `main`. In **Settings → Secrets and variables → Actions**, add:
+   - Repository **secrets**:
      - `TELEGRAM_BOT_TOKEN`
      - `TELEGRAM_API_ID`
      - `TELEGRAM_API_HASH`
      - `ALLOWED_USER_IDS` (your ID; separate several IDs with commas)
      - `DEPLOY_SSH_KEY` (the whole private key file `ipabot_deploy`)
      - `DEPLOY_KNOWN_HOSTS` (the line from step 6)
-   - Environment **variables**:
+   - Repository **variables**:
      - `DEPLOY_HOST`, the server address;
      - `DEPLOY_USER` (optional, default `ubuntu`);
      - `IPABOT_LIMITS` (optional).
+   - In **Settings → Branches**, protect `main`, because a merge deploys.
 8. **Deploy.** Merge the first pull request, or run the **deploy** workflow from the Actions tab.
 
 ### Checks after the first deploy

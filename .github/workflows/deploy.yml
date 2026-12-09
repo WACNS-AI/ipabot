@@ -27,6 +27,9 @@ jobs:
 
   deploy:
     needs: test
+    # The repo is private on a free organization, where GitHub offers no environment
+    # secrets or branch limits, so the "main only" rule is enforced here.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: production
     timeout-minutes: 30
