@@ -140,24 +140,24 @@ registry. A push to `main`, or a manual run of the **deploy** workflow, does the
 1. **Create the bot.** In Telegram, open **@BotFather**, send `/newbot`, and keep the token.
 2. **Get the API keys.** Go to https://my.telegram.org, open **API development tools**, create an app, and keep `api_id` and `api_hash`.
 3. **Find your user ID.** In Telegram, send any message to **@userinfobot** and keep the number it replies with.
-4. **Create a deploy key** just for this repo. Do not reuse the website's key. On your PC:
-   `ssh-keygen -t ed25519 -f ipabot_deploy -C ipabot-deploy -N ""`
-5. **Add the key to the server.** Append the contents of `ipabot_deploy.pub` to `/home/ubuntu/.ssh/authorized_keys`.
-6. **Record the server's host key.** From your PC, run `ssh-keyscan -t ed25519 <server address>` and keep the output line.
-7. **Set up GitHub.** The repo is private on the free `WACNS-AI` organization. GitHub offers no environment secrets or branch limits there, so everything goes at repository level, and the workflow itself only deploys from `main`. In **Settings → Secrets and variables → Actions**, add:
+4. **SSH: reuse the website's deploy key** (the owner's choice).
+   - The bot deploys to the same server, as the same `ubuntu` user, with the same key. That key is already authorized on the server, so nothing changes there.
+   - GitHub never shows a secret again once it is saved, so paste the same private key and host key that `Kingshot-Utils` uses into this repo, under the same names (step 5).
+   - **Note:** anyone who can change this repo's workflows can use that key, and through `sudo` that means root on the server. Keep the repo private and protect `main`.
+5. **Set up GitHub.** The repo is private on the free `WACNS-AI` organization. GitHub offers no environment secrets or branch limits there, so everything goes at repository level, and the workflow itself only deploys from `main`. In **Settings → Secrets and variables → Actions**, add:
    - Repository **secrets**:
      - `TELEGRAM_BOT_TOKEN`
      - `TELEGRAM_API_ID`
      - `TELEGRAM_API_HASH`
      - `ALLOWED_USER_IDS` (your ID; separate several IDs with commas)
-     - `DEPLOY_SSH_KEY` (the whole private key file `ipabot_deploy`)
-     - `DEPLOY_KNOWN_HOSTS` (the line from step 6)
+     - `DEPLOY_SSH_KEY`: the **same** private key as `Kingshot-Utils`
+     - `DEPLOY_SSH_HOST_KEY`: the **same** value as `Kingshot-Utils`. Either a `known_hosts` line or a bare `ssh-ed25519 …` key works
    - Repository **variables**:
-     - `DEPLOY_HOST`, the server address;
+     - `DEPLOY_HOST`: the server address. It is already set, to the same value as the website's;
      - `DEPLOY_USER` (optional, default `ubuntu`);
      - `IPABOT_LIMITS` (optional).
    - In **Settings → Branches**, protect `main`, because a merge deploys.
-8. **Deploy.** Merge the first pull request, or run the **deploy** workflow from the Actions tab.
+6. **Deploy.** Merge the first pull request, or run the **deploy** workflow from the Actions tab.
 
 ### Checks after the first deploy
 

@@ -42,13 +42,22 @@ jobs:
       - name: SSH key and pinned host key
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_SSH_HOST_KEY: ${{ secrets.DEPLOY_SSH_HOST_KEY }}
         run: |
           test -n "$HOST" || { echo "DEPLOY_HOST variable is not set"; exit 1; }
           install -d -m 700 ~/.ssh
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_deploy
           chmod 600 ~/.ssh/id_deploy
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # Same secrets as the website's deploy (same key, same server). The host key may be
+          # stored either as a known_hosts line or as a bare "ssh-ed25519 AAAA..." key.
+          test -n "$DEPLOY_SSH_HOST_KEY" || { echo "DEPLOY_SSH_HOST_KEY secret is not set"; exit 1; }
+          printf '%s\n' "$DEPLOY_SSH_HOST_KEY" | while read -r line; do
+            [ -z "$line" ] && continue
+            case "$line" in
+              ssh-*|ecdsa-*|sk-*) printf '%s %s\n' "$HOST" "$line" ;;
+              *) printf '%s\n' "$line" ;;
+            esac
+          done > ~/.ssh/known_hosts
           printf 'Host target\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id_deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' "$HOST" "$USER" > ~/.ssh/config
 
       - name: Copy files
