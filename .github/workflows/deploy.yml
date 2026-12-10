@@ -1,19 +1,26 @@
-# Deploys to the owner's existing Oracle server. Images are built ON the server
-# (it is arm64), so no arm64 runner or registry is needed. This job only copies
-# files over SSH and runs deploy/setup.sh.
+# Tests, builds the arm64 images on GitHub's arm64 runner, pushes them to ghcr.io,
+# and (on main only) deploys them to the owner's existing Oracle server over SSH.
+#
+# Pull requests run test + build without pushing; only a push to main (or a manual
+# run on main) pushes images and deploys. The server address is a secret, so
+# GitHub masks it in every log of this public repository.
 name: deploy
 
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 concurrency:
-  group: deploy-production
-  cancel-in-progress: false
+  group: deploy-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+
+env:
+  REGISTRY: ghcr.io/wacns-ai
 
 jobs:
   test:
@@ -23,34 +30,80 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: python -m unittest discover -s tests -t . -v
+      - name: Unit tests
+        run: python -m unittest discover -s tests -t . -v
+      - name: Bot smoke test (fake Bot API)
+        run: |
+          pip install --quiet aiogram==3.34.0
+          python tests/smoke_bot.py "$PWD"
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: tag
+        run: echo "tag=sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to ghcr.io (main only)
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build bot
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: bot/Dockerfile
+          platforms: linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ env.REGISTRY }}/ipabot-bot:${{ steps.tag.outputs.tag }}
+          cache-from: type=gha,scope=bot
+          cache-to: type=gha,scope=bot,mode=max
+      - name: Build worker
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: worker/Dockerfile
+          platforms: linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ env.REGISTRY }}/ipabot-worker:${{ steps.tag.outputs.tag }}
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,scope=worker,mode=max
 
   deploy:
-    needs: test
-    # The repo is private on a free organization, where GitHub offers no environment
-    # secrets or branch limits, so the "main only" rule is enforced here.
-    if: github.ref == 'refs/heads/main'
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     environment: production
-    timeout-minutes: 30
-    env:
-      HOST: ${{ vars.DEPLOY_HOST }}
-      USER: ${{ vars.DEPLOY_USER || 'ubuntu' }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v4
 
       - name: SSH key and pinned host key
         env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_USER: ${{ vars.DEPLOY_USER || 'ubuntu' }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_SSH_HOST_KEY: ${{ secrets.DEPLOY_SSH_HOST_KEY }}
         run: |
-          test -n "$HOST" || { echo "DEPLOY_HOST variable is not set"; exit 1; }
+          test -n "$HOST" || { echo "DEPLOY_HOST secret is not set"; exit 1; }
+          test -n "$DEPLOY_SSH_HOST_KEY" || { echo "DEPLOY_SSH_HOST_KEY secret is not set"; exit 1; }
           install -d -m 700 ~/.ssh
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_deploy
           chmod 600 ~/.ssh/id_deploy
           # Same secrets as the website's deploy (same key, same server). The host key may be
           # stored either as a known_hosts line or as a bare "ssh-ed25519 AAAA..." key.
-          test -n "$DEPLOY_SSH_HOST_KEY" || { echo "DEPLOY_SSH_HOST_KEY secret is not set"; exit 1; }
           printf '%s\n' "$DEPLOY_SSH_HOST_KEY" | while read -r line; do
             [ -z "$line" ] && continue
             case "$line" in
@@ -58,13 +111,11 @@ jobs:
               *) printf '%s\n' "$line" ;;
             esac
           done > ~/.ssh/known_hosts
-          printf 'Host target\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id_deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' "$HOST" "$USER" > ~/.ssh/config
+          printf 'Host target\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id_deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n  LogLevel ERROR\n' "$HOST" "$SSH_USER" > ~/.ssh/config
 
-      - name: Copy files
+      - name: Copy compose file and setup script
         run: |
-          git archive --format=tar.gz -o src.tgz HEAD
           ssh target 'sudo install -d -m 755 -o root -g root /opt/ipabot'
-          scp src.tgz target:/tmp/ipabot-src.tgz
           ssh target 'sudo install -m 644 -o root -g root /dev/stdin /opt/ipabot/compose.yml' < deploy/compose.yml
           ssh target 'sudo install -m 700 -o root -g root /dev/stdin /opt/ipabot/setup.sh' < deploy/setup.sh
 
@@ -85,8 +136,16 @@ jobs:
             printf '%s\n' "$LIMITS" | grep -E '^(MAX_UPLOAD_MB|MAX_UNPACKED_MB|JOB_TIMEOUT_SEC|MAX_QUEUE|MAX_FILES_PER_JOB|MIN_FREE_DISK_GB|JOB_TTL_MIN)=[0-9]+$' || true
           } | ssh target 'sudo install -m 600 -o root -g root /dev/stdin /opt/ipabot/.env'
 
-      - name: Build and start on the server
-        run: ssh target "sudo /opt/ipabot/setup.sh sha-${GITHUB_SHA::12} /tmp/ipabot-src.tgz"
+      - name: Pull and start on the server
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The job's short-lived token (read-only for packages) lets the server pull the
+          # images even while they are private. setup.sh keeps it in a throwaway Docker
+          # config, never in root's own, so the website's registry login is untouched.
+          printf '%s\n%s\n' "$ACTOR" "$TOKEN" | ssh target "sudo /opt/ipabot/setup.sh $TAG"
 
       - name: Clean up the key
         if: always()

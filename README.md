@@ -3,7 +3,7 @@
 A **private** Telegram bot that patches iOS apps (`.ipa`) with
 [cyan](https://github.com/asdfzxcvbn/pyzule-rw): inject tweaks, change name, version, bundle id or icon, remove
 extensions or the watch app, and fake-sign. It runs on the owner's existing Oracle server (arm64) next to
-the website. It does not need another server, an open port or a container registry.
+the website. It does not need another server or an open port.
 
 > **Rights.** Use this only on apps and tweaks you have the right to modify. It is a private tool for the
 > owner, not a way to hand out modified apps to other people.
@@ -116,17 +116,24 @@ To change a limit, set the repository **variable** `IPABOT_LIMITS` to lines such
 
 ## Deploying
 
-The server is arm64, so **the images are built on the server itself**. This means no arm64 CI runner and no
-registry. A push to `main`, or a manual run of the **deploy** workflow, does the following:
+The **deploy** workflow (`.github/workflows/deploy.yml`) has three jobs:
 
-1. Runs the unit tests on a normal GitHub runner. This is quick and uses the account's free minutes.
-2. Over SSH, copies `deploy/compose.yml`, `deploy/setup.sh` and a source archive of the commit to `/opt/ipabot`, then writes `/opt/ipabot/.env` (mode 600) from the secrets.
-3. Runs `setup.sh sha-<commit>`, which:
-   - builds `ipabot-bot:sha-<commit>` and `ipabot-worker:sha-<commit>` at low CPU priority;
-   - runs `docker compose -p ipabot up -d --remove-orphans` inside `/opt/ipabot` only;
-   - checks that the 3 containers are running;
-   - checks that `https://kingshot.wacns.com/healthz` still returns `"db":"ok"`;
-   - deletes older `ipabot-*` images, keeping the newest 3.
+1. **test** runs the unit tests and the bot smoke test on a normal GitHub runner.
+2. **build** builds both images on GitHub's arm64 runner (`ubuntu-24.04-arm`).
+   - Pull requests only build, to prove the images still build.
+   - On `main`, it pushes them to `ghcr.io/wacns-ai/ipabot-bot` and `ghcr.io/wacns-ai/ipabot-worker`, tagged `sha-<commit>`.
+   - In a public repo these runners are free.
+3. **deploy** runs on `main` only.
+   - Over SSH, it copies `deploy/compose.yml` and `deploy/setup.sh` to `/opt/ipabot` and writes `/opt/ipabot/.env` (mode 600) from the secrets.
+   - It then runs `setup.sh sha-<commit>`, which:
+     - logs in to ghcr.io with the job's short-lived token. The login is kept in a throwaway Docker config, never in root's own, which the website's deploy uses;
+     - pulls the images;
+     - runs `docker compose -p ipabot up -d --remove-orphans` inside `/opt/ipabot` only;
+     - checks that the 3 containers are running;
+     - checks that `https://kingshot.wacns.com/healthz` still returns `"db":"ok"`;
+     - deletes older `ipabot-*` images, keeping the newest 3.
+
+The server only pulls images, so a deploy puts no build load on it.
 
 **What it never does:**
 - touch `/opt/kingshot`, the `kingshot` project or its network;
@@ -158,8 +165,8 @@ The manual steps it automates are below.
 4. **SSH: reuse the website's deploy key** (the owner's choice).
    - The bot deploys to the same server, as the same `ubuntu` user, with the same key. That key is already authorized on the server, so nothing changes there.
    - GitHub never shows a secret again once it is saved, so paste the same private key and host key that `Kingshot-Utils` uses into this repo, under the same names (step 5).
-   - **Note:** anyone who can change this repo's workflows can use that key, and through `sudo` that means root on the server. Keep the repo private and protect `main`.
-5. **Set up GitHub.** The repo is private on the free `WACNS-AI` organization. GitHub offers no environment secrets or branch limits there, so everything goes at repository level, and the workflow itself only deploys from `main`. In **Settings → Secrets and variables → Actions**, add:
+   - **Note:** anyone who can change this repo's workflows can use that key, and through `sudo` that means root on the server. Only give write access to people you trust, and protect `main`.
+5. **Set up GitHub.** In **Settings → Secrets and variables → Actions**, add these at repository level. The workflow itself only deploys from `main`, and fork pull requests never receive secrets. In **Settings → Environments**, limit the `production` environment to the `main` branch.
    - Repository **secrets**:
      - `TELEGRAM_BOT_TOKEN`
      - `TELEGRAM_API_ID`
@@ -167,11 +174,11 @@ The manual steps it automates are below.
      - `ALLOWED_USER_IDS` (your ID; separate several IDs with commas)
      - `DEPLOY_SSH_KEY`: the **same** private key as `Kingshot-Utils`
      - `DEPLOY_SSH_HOST_KEY`: the **same** value as `Kingshot-Utils`. Either a `known_hosts` line or a bare `ssh-ed25519 …` key works
+     - `DEPLOY_HOST`: the server address, the same as the website's. It is a **secret**, not a variable, so GitHub masks it in this public repo's logs
    - Repository **variables**:
-     - `DEPLOY_HOST`: the server address. It is already set, to the same value as the website's;
      - `DEPLOY_USER` (optional, default `ubuntu`);
      - `IPABOT_LIMITS` (optional).
-   - In **Settings → Branches**, protect `main`, because a merge deploys.
+   - In **Settings → Branches**, protect `main`, because a merge deploys. This is free for public repos.
 6. **Deploy.** Merge the first pull request, or run the **deploy** workflow from the Actions tab.
 
 ### Checks after the first deploy
@@ -270,6 +277,4 @@ So this bot was written from scratch.
 
 ### 6. Building
 
-**Images are built on the server itself** (`docker build` in `setup.sh`). This needs no arm64 CI runner, which would be billed per minute for a private repo, and no registry.
-
-GitHub Actions is used only for the quick unit tests and for SSH. Both run on standard runners and use the account's included free minutes.
+The first version built the images on the server, because the repo was private and GitHub's arm64 runner would have used up paid minutes. That runner is free for public repos, so the images are now built on GitHub and only pulled by the server.

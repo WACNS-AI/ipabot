@@ -216,13 +216,17 @@ if ! gh auth status >/dev/null 2>&1; then
   exit 1
 fi
 gh repo view "$REPO" --json name >/dev/null 2>&1 || { warn "Can't open $REPO with your gh login."; exit 1; }
-HOST=$(gh variable get DEPLOY_HOST 2>/dev/null || true)
-if [[ -z "$HOST" ]]; then
-  ask HOST "Server address (DEPLOY_HOST) was not set. Type it:"
-  set_var DEPLOY_HOST "$HOST"
+# The server address is a secret (GitHub masks it in public logs), so it can't be read
+# back: take it from $KINGSHOT_HOST or ask for it.
+HOST="${KINGSHOT_HOST:-}"
+while [[ ! "$HOST" =~ ^[A-Za-z0-9.-]+$ ]]; do
+  ask HOST "Server address (IP), the same as the website's DEPLOY_HOST:"
+done
+if ! gh secret list --json name --jq '.[].name' 2>/dev/null | grep -qx DEPLOY_HOST; then
+  set_secret DEPLOY_HOST "$HOST"
 fi
 SSH_USER=$(gh variable get DEPLOY_USER 2>/dev/null || echo ubuntu)
-printf '  %s✓%s repo %s, server %s, user %s\n' "$GREEN" "$RESET" "$REPO" "$HOST" "$SSH_USER"
+printf '  %s✓%s repo %s, user %s\n' "$GREEN" "$RESET" "$REPO" "$SSH_USER"
 note "Existing secrets: $(gh secret list --json name --jq '[.[].name]|join(", ")' 2>/dev/null || echo none)"
 pause "Press Enter to continue"
 

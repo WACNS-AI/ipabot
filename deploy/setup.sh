@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Builds and starts ipabot on the server. Run as root from the deploy job:
-#   /opt/ipabot/setup.sh <image-tag> <source-tarball>
+# Pulls and starts ipabot on the server. Run as root by the deploy job:
+#   printf '%s\n%s\n' <registry-user> <registry-token> | /opt/ipabot/setup.sh <image-tag>
+# The registry login on stdin is optional (public images need none).
 #
 # Touches only /opt/ipabot, the `ipabot` compose project and images named
-# ipabot-bot / ipabot-worker. It never runs server-wide prune commands and never
-# touches the kingshot project.
+# ghcr.io/wacns-ai/ipabot-* (and the older, locally built ipabot-*). It never runs
+# server-wide prune commands and never touches the kingshot project.
 set -euo pipefail
 
-TAG="${1:?usage: setup.sh <image-tag> <source-tarball>}"
-SRC_TGZ="${2:?usage: setup.sh <image-tag> <source-tarball>}"
+TAG="${1:?usage: setup.sh <image-tag>}"
 DIR=/opt/ipabot
 PROJECT=ipabot
+REGISTRY=ghcr.io/wacns-ai
 KEEP_IMAGES=3
 HEALTH_URL="https://kingshot.wacns.com/healthz"
 
@@ -21,29 +22,33 @@ cd "$DIR"
 [[ -f .env ]] || { echo "$DIR/.env is missing" >&2; exit 1; }
 chmod 600 .env
 
+# A private, throwaway Docker config: the login below never touches root's own
+# ~/.docker/config.json, which the website's deploy uses.
+DOCKER_CONFIG=$(mktemp -d)
+export DOCKER_CONFIG
+trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+REG_USER="" REG_TOKEN=""
+if [[ ! -t 0 ]]; then
+  read -r REG_USER || true
+  read -r REG_TOKEN || true
+fi
+if [[ -n "$REG_TOKEN" ]]; then
+  printf '%s' "$REG_TOKEN" | docker login ghcr.io -u "$REG_USER" --password-stdin >/dev/null
+  echo "logged in to ghcr.io (temporary)"
+fi
+unset REG_TOKEN
+
 compose() { docker compose -p "$PROJECT" -f "$DIR/compose.yml" --env-file "$DIR/.env" "$@"; }
 
 echo "== jobs folder"
 install -d -m 700 -o 101 -g 101 "$DIR/jobs"
 
-echo "== source"
-rm -rf "$DIR/src.new"
-mkdir -p "$DIR/src.new"
-tar -xzf "$SRC_TGZ" -C "$DIR/src.new"
-rm -f "$SRC_TGZ"
-rm -rf "$DIR/src"
-mv "$DIR/src.new" "$DIR/src"
-
-echo "== build $TAG (low priority, so the website keeps its processor time)"
-for part in bot worker; do
-  nice -n 15 docker build --platform linux/arm64 \
-    -t "ipabot-$part:$TAG" -f "$DIR/src/$part/Dockerfile" "$DIR/src"
-done
-
-echo "== start"
+echo "== pull $TAG"
 sed -i '/^IMAGE_TAG=/d' .env
 echo "IMAGE_TAG=$TAG" >> .env
-compose pull telegram-bot-api
+compose pull
+
+echo "== start"
 compose up -d --remove-orphans
 
 echo "== check containers"
@@ -68,12 +73,19 @@ fi
 echo "website ok"
 
 echo "== remove old ipabot images (keep newest $KEEP_IMAGES)"
-for repo in ipabot-bot ipabot-worker; do
+for repo in "$REGISTRY/ipabot-bot" "$REGISTRY/ipabot-worker"; do
   docker image ls "$repo" --format '{{.CreatedAt}}\t{{.Tag}}' \
     | sort -r | cut -f2 | tail -n +$((KEEP_IMAGES + 1)) \
     | while read -r old; do
         [[ -n "$old" && "$old" != "$TAG" ]] && docker image rm "$repo:$old" || true
       done
 done
+# Images built on the server by the first version of this deploy, and its source copy.
+for repo in ipabot-bot ipabot-worker; do
+  docker image ls "$repo" --format '{{.Tag}}' | while read -r old; do
+    [[ -n "$old" ]] && docker image rm "$repo:$old" >/dev/null 2>&1 || true
+  done
+done
+rm -rf "$DIR/src" "$DIR/src.new"
 
 echo "== done: $TAG"

@@ -39,8 +39,7 @@ services:
 
   bot:
     <<: *hardening
-    image: ipabot-bot:${IMAGE_TAG:?missing}
-    pull_policy: never
+    image: ghcr.io/wacns-ai/ipabot-bot:${IMAGE_TAG:?missing}
     user: "101:101"
     depends_on: [telegram-bot-api]
     environment:
@@ -71,8 +70,7 @@ services:
 
   worker:
     <<: *hardening
-    image: ipabot-worker:${IMAGE_TAG:?missing}
-    pull_policy: never
+    image: ghcr.io/wacns-ai/ipabot-worker:${IMAGE_TAG:?missing}
     user: "101:101"
     network_mode: none
     environment:
