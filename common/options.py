@@ -37,7 +37,41 @@ _PATTERNS = {
     "min_os": re.compile(r"^[0-9]{1,2}(\.[0-9]{1,2}){0,2}$"),
 }
 
+# Advanced toggles: kept apart from TOGGLES so that worker.safety's .cyan
+# allow-list (built from TOGGLES) never accepts them from a .cyan file.
+ADVANCED_TOGGLES: dict[str, tuple[str, str]] = {
+    "ignore_encrypted": ("--ignore-encrypted", "Ignore encryption check"),
+}
+
+# One-letter codes used in button callbacks.
+SHORT: dict[str, str] = {
+    "e": "remove_extensions",
+    "g": "remove_encrypted",
+    "w": "no_watch",
+    "s": "fakesign",
+    "q": "thin",
+    "u": "remove_supported_devices",
+    "d": "enable_documents",
+    "i": "ignore_encrypted",
+}
+
+VALUE_CODES: dict[str, str] = {
+    "n": "name",
+    "v": "version",
+    "b": "bundle_id",
+    "m": "min_os",
+}
+
+# Labels for change_labels(), in display order.
+_VALUE_LABELS: dict[str, str] = {
+    "name": "Name",
+    "version": "Version",
+    "bundle_id": "Bundle ID",
+    "min_os": "Min iOS",
+}
+
 COMPRESS_DEFAULT = 6
+COMPRESS_CHOICES = (0, 1, 6, 9)
 
 
 def validate_value(key: str, value: str) -> Optional[str]:
@@ -63,10 +97,42 @@ def clean_options(raw: dict) -> dict:
             v = validate_value(key, raw[key])
             if v is not None:
                 out[key] = v
+    if out.get("remove_extensions"):
+        out.pop("remove_encrypted", None)  # -e already removes every extension
+    if raw.get("ignore_encrypted") is True:
+        out["ignore_encrypted"] = True
     c = raw.get("compress")
-    if isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= 9:
+    if isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= 9 and c != COMPRESS_DEFAULT:
         out["compress"] = c
     return out
+
+
+def explain(key: str, value) -> Optional[str]:
+    """A short reason why validate_value would refuse this value, or None if it is valid.
+
+    For display only: validate_value stays the only gate.
+    """
+    if validate_value(key, value) is not None:
+        return None
+    v = value.strip() if isinstance(value, str) else ""
+    if key == "name":
+        if not v:
+            return "it's empty"
+        if v.startswith("-"):
+            return "it can't start with a dash"
+        if len(v) > 64:
+            return "it's longer than 64 characters"
+        return "it contains control characters"
+    if key == "version":
+        return ("use only letters, digits, dots and dashes, starting with a letter or "
+                "digit (max 32)")
+    if key == "bundle_id":
+        if ".." in v or v.endswith("."):
+            return "it can't contain '..' or end with a dot"
+        return "use only letters, digits, dots and dashes (max 155)"
+    if key == "min_os":
+        return "use a version like 14.0 or 15.4.1"
+    return "it isn't a known option"
 
 
 def option_args(options: dict) -> list[str]:
@@ -79,8 +145,29 @@ def option_args(options: dict) -> list[str]:
     for key, (flag, _) in VALUES.items():
         if key in opts:
             args += [flag, opts[key]]
+    for key, (flag, _) in ADVANCED_TOGGLES.items():
+        if opts.get(key):
+            args.append(flag)
     args += ["-c", str(opts.get("compress", COMPRESS_DEFAULT))]
     return args
+
+
+def change_labels(options: dict) -> list[str]:
+    """Plain (unescaped) labels for the selected changes, in display order."""
+    opts = clean_options(options)
+    labels: list[str] = []
+    for key, label in _VALUE_LABELS.items():
+        if key in opts:
+            labels.append(f"{label} \u2192 {opts[key]}")
+    for key, (_, label) in TOGGLES.items():
+        if opts.get(key):
+            labels.append(label)
+    if "compress" in opts:
+        labels.append(f"Compression {opts['compress']}")
+    for key, (_, label) in ADVANCED_TOGGLES.items():
+        if opts.get(key):
+            labels.append(label)
+    return labels
 
 
 def describe(options: dict) -> str:

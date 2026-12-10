@@ -89,6 +89,16 @@ def build_command(job: jq.Job) -> list[str]:
         cmd += ["-z", *cyans]
     if spec.get("icon"):
         cmd += ["-k", in_file(spec["icon"])]
+    for key, fixed, flag in (("plist", "merge.plist", "-l"),
+                             ("entitlements", "app.entitlements", "-x")):
+        name = spec.get(key)
+        if not name:
+            continue
+        if name != fixed:
+            raise JobError("bad input file name")
+        path = in_file(name)
+        safety.check_plist(path)
+        cmd += [flag, path]
     cmd += opt.option_args(spec.get("options") or {})
     return cmd
 
@@ -147,7 +157,8 @@ def run_tool(job: jq.Job, cmd: list[str]) -> tuple[str, list[str]]:
 
 def process(job: jq.Job) -> None:
     log.info("job %s: start", job.id)
-    job.set_status(jq.RUNNING, started=time.time())
+    started = time.time()
+    job.set_status(jq.RUNNING, started=started)
     tail: list[str] = []
     try:
         cmd = build_command(job)
@@ -162,9 +173,10 @@ def process(job: jq.Job) -> None:
 
     out = job.p("out", "patched.ipa")
     if outcome == "ok" and os.path.isfile(out):
-        job.set_status(jq.DONE, result="out/patched.ipa", size=os.path.getsize(out), log=tail)
+        job.set_status(jq.DONE, result="out/patched.ipa", size=os.path.getsize(out), log=tail,
+                       started=started, finished=time.time(), reason="ok")
     elif outcome == "cancelled":
-        job.set_status(jq.CANCELLED)
+        job.set_status(jq.CANCELLED, started=started, finished=time.time(), reason="cancelled")
     else:
         messages = {
             "timeout": f"stopped: took longer than {TIMEOUT // 60} minutes",
@@ -173,11 +185,15 @@ def process(job: jq.Job) -> None:
             "failed": "the patching tool failed",
             "ok": "the patching tool did not produce an .ipa",
         }
+        reason = outcome if outcome in ("timeout", "too_big", "rejected") else "failed"
+        if reason == "failed" and any("is encrypted" in line for line in tail):
+            reason = "encrypted"
         try:
             os.remove(out)
         except FileNotFoundError:
             pass
-        job.set_status(jq.FAILED, error=messages.get(outcome, outcome), log=tail)
+        job.set_status(jq.FAILED, error=messages.get(outcome, outcome), log=tail,
+                       started=started, finished=time.time(), reason=reason)
     log.info("job %s: %s", job.id, outcome)
 
 
@@ -186,7 +202,11 @@ def recover() -> None:
     for job in jq.all_jobs(JOBS_DIR):
         if job.state == jq.RUNNING:
             job.delete_inputs()
-            job.set_status(jq.FAILED, error="the worker restarted during this job", log=[])
+            started = job.status.get("started")
+            if not isinstance(started, (int, float)) or isinstance(started, bool):
+                started = time.time()
+            job.set_status(jq.FAILED, error="the worker restarted during this job", log=[],
+                           started=float(started), finished=time.time(), reason="restarted")
 
 
 def main() -> None:

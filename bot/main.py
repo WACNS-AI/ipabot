@@ -2,60 +2,112 @@
 
 It talks only to the local Bot API server (long polling, no webhook, no open
 port). It never runs the patching tool itself.
+
+Each job has one live panel message (its id is kept in spec["panel"]). Buttons
+carry '<tag>:<verb>[:<a>[:<b>]]' (see bot/ui.py); the tag binds a button to one
+job, and the job must belong to the person pressing it. All texts and keyboards
+come from bot/ui.py.
+
+Concurrency: every read-modify-write of a job and every panel render runs under
+that user's asyncio.Lock. The lock is never held across a download, the app-info
+thread or send_document. A global enqueue lock makes the queue checks and the
+switch to QUEUED one step.
 """
 
 from __future__ import annotations
 
 import asyncio
-import html
 import logging
 import os
 import re
+import secrets
 import shutil
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
-from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
-                           InlineKeyboardMarkup, Message, TelegramObject)
+from aiogram.types import (BotCommand, BotCommandScopeChat, CallbackQuery, FSInputFile,
+                           InlineKeyboardMarkup, Message, ReactionTypeEmoji, ReplyParameters,
+                           TelegramObject)
 
-from bot import janitor
+from bot import appinfo, janitor, ui
 from bot.config import MB, Config
 from common import jobqueue as jq
 from common import options as opt
+from common import plistcheck
 
 log = logging.getLogger("bot")
 
 INJECT_EXTS = (".deb", ".dylib", ".zip")
+IMAGE_EXTS = (".png", ".jpg", ".jpeg")
 SAFE_NAME = re.compile(r"[^A-Za-z0-9._+\-]")
+GB = 1024 * MB
+
+# Fixed names inside in/ for the single-file add-ons (the user's file name is never a path).
+FIXED = {"icon": "icon.png", "plist": "merge.plist", "entitlements": "app.entitlements"}
+RESERVED = frozenset(["app.ipa", *FIXED.values()])
+CODE_OF = {"icon": "k", "plist": "l", "entitlements": "x"}
+KEY_OF = {v: k for k, v in CODE_OF.items()}
+KEYS_FIELD = {"plist": "plist_keys", "entitlements": "ent_keys"}
+KIND_LABEL = {".deb": "tweak", ".dylib": "dylib", ".zip": "bundle zip", ".cyan": "cyan file"}
+PAGES = {"h": "home", "o": "opts", "a": "adv", "d": "details", "f": "files"}
+STAGING_PAGES = ("home", "opts", "adv", "details", "files", "prompt")
+GONE = ("message to edit not found", "message can't be edited", "message_id_invalid",
+        "message not found")
+COMMANDS = (("start", "How it works and the limits"), ("status", "Bring your panel down here"),
+            ("cancel", "Stop and delete your job"), ("help", "How it works and the limits"))
+APPINFO_TIMEOUT = 10
 
 
 @dataclass
 class Session:
     job_id: Optional[str] = None
-    awaiting: Optional[str] = None  # an option key from opt.VALUES, or "icon"
+    awaiting: Optional[tuple[str, str]] = None   # (job_id, prompt code n v b m k l x)
+    pending: dict = field(default_factory=dict)  # (job_id, name in in/) -> kind, while downloading
+    view: str = "home"                           # last staging view shown
+
+
+@dataclass
+class Shown:
+    view: str
+    text: str
+    at: float
 
 
 class App:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.sessions: dict[int, Session] = {}
+        self.locks: dict[int, asyncio.Lock] = {}
+        self.enqueue_lock = asyncio.Lock()
         self.tracked: set[str] = set()
+        self.panels: dict[str, int] = {}       # job id -> panel message id (also in spec["panel"])
+        self.shown: dict[str, Shown] = {}      # tracker throttle, per job
+        self.confirming: set[str] = set()      # jobs showing the "Stop this job?" view
+        self.poll = 3.0                        # tracker poll interval (s)
+        self.final_tries = 5                   # attempts to show the delivery result on the panel
+        self.min_edit = 5.0                    # at most one progress edit per job this often (s)
+        self.hold_until: dict[Any, float] = {}  # chat id -> end of a Telegram flood wait
         api = TelegramAPIServer.from_base(cfg.bot_api_url, is_local=True)
-        self.bot = Bot(token=cfg.token, session=AiohttpSession(api=api))
+        self.bot = Bot(token=cfg.token, session=AiohttpSession(api=api),
+                       default=DefaultBotProperties(parse_mode="HTML", link_preview_is_disabled=True))
         self.dp = Dispatcher()
         self._register()
 
-    # ---------- helpers ----------
+    # ---------- small helpers ----------
 
     def session(self, user_id: int) -> Session:
         return self.sessions.setdefault(user_id, Session())
+
+    def lock(self, user_id) -> asyncio.Lock:
+        return self.locks.setdefault(user_id, asyncio.Lock())
 
     def staging_job(self, user_id: int) -> Optional[jq.Job]:
         s = self.session(user_id)
@@ -73,14 +125,31 @@ class App:
                 return job
         return None
 
-    def limits_text(self) -> str:
+    def user_job(self, user_id: int) -> Optional[jq.Job]:
+        return self.staging_job(user_id) or self.user_active_job(user_id)
+
+    def limits(self) -> dict:
         c = self.cfg
-        return (f"Limits: upload {c.max_upload // MB} MB per file, unpacked app "
-                f"{c.max_unpacked // MB} MB, {c.job_timeout // 60} min per job, "
-                f"{c.max_queue} jobs in the queue, one job per user.")
+        return {"max_upload_mb": c.max_upload // MB, "max_unpacked_mb": c.max_unpacked // MB,
+                "timeout_min": max(1, -(-c.job_timeout // 60)), "max_files": c.max_files,
+                "max_queue": c.max_queue, "ttl_min": max(1, c.job_ttl // 60)}
+
+    def free_gb(self) -> int:
+        return janitor.free_bytes(self.cfg.jobs_dir) // GB
 
     def disk_ok(self) -> bool:
         return janitor.free_bytes(self.cfg.jobs_dir) >= self.cfg.min_free_disk
+
+    @staticmethod
+    def safe_in_name(name) -> bool:
+        """The worker's in_file rules: a plain name inside in/."""
+        return (isinstance(name, str) and bool(name) and "/" not in name and "\\" not in name
+                and not name.startswith("."))
+
+    @staticmethod
+    def safe_name(name: str) -> str:
+        name = SAFE_NAME.sub("_", os.path.basename(name or "file")).lstrip(".")
+        return name[-100:] or "file"
 
     async def fetch(self, file_id: str, dest: str) -> None:
         """Have the local Bot API server download the file, then move it into the job."""
@@ -91,62 +160,186 @@ class App:
         await asyncio.to_thread(shutil.move, src, dest)
 
     @staticmethod
-    def safe_name(name: str) -> str:
-        name = SAFE_NAME.sub("_", os.path.basename(name or "file")).lstrip(".")
-        return name[-100:] or "file"
+    async def quietly(aw: Awaitable) -> Any:
+        """Best-effort Telegram call (reactions, deletes, chat actions, menus)."""
+        try:
+            return await aw
+        except Exception as e:
+            log.debug("best-effort call failed: %s", type(e).__name__)
+            return None
+
+    async def react(self, m: Message, emoji: str) -> None:
+        await self.quietly(self.bot.set_message_reaction(
+            m.chat.id, m.message_id, [ReactionTypeEmoji(emoji=emoji)]))
+
+    async def reply(self, m: Message, text: str) -> None:
+        await self.quietly(self.bot.send_message(
+            m.chat.id, text,
+            reply_parameters=ReplyParameters(message_id=m.message_id, allow_sending_without_reply=True)))
 
     @staticmethod
-    async def edit(msg: Message, text: str, **kw) -> None:
+    def remove_quietly(path: str) -> None:
         try:
-            await msg.edit_text(text, **kw)
-        except TelegramBadRequest:
+            os.remove(path)
+        except OSError:
             pass
 
-    # ---------- keyboards ----------
+    # ---------- panel ----------
 
-    @staticmethod
-    def kb_collect() -> InlineKeyboardMarkup:
-        return InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Patch", callback_data="menu"),
-            InlineKeyboardButton(text="Cancel", callback_data="cancel"),
-        ]])
+    def ctx(self, job: jq.Job) -> ui.Ctx:
+        spec, status = job.spec, job.status
+        sizes = {}
+        names = list(spec.get("files") or []) + list(spec.get("cyan") or [])
+        names += [spec.get(k) for k in FIXED]
+        for name in names:
+            if self.safe_in_name(name):
+                try:
+                    sizes[name] = os.path.getsize(job.p("in", name))
+                except OSError:
+                    pass
+        pos = total = 0
+        if job.state == jq.QUEUED:
+            queued = [j.id for j in jq.all_jobs(self.cfg.jobs_dir) if j.state == jq.QUEUED]
+            total = len(queued)
+            pos = queued.index(job.id) + 1 if job.id in queued else 0
+        s = self.sessions.get(spec.get("user_id"))
+        pending = bool(s and any(jid == job.id for jid, _ in s.pending))
+        return ui.Ctx(job_id=job.id, spec=spec, status=status, file_sizes=sizes, limits=self.limits(),
+                      queue_pos=pos, queue_total=total, now=time.time(), pending=pending,
+                      plist_keys=spec.get("plist_keys"), ent_keys=spec.get("ent_keys"))
 
-    @staticmethod
-    def kb_options(job: jq.Job) -> InlineKeyboardMarkup:
-        o = job.spec.get("options") or {}
-        rows = []
-        for key, (_, label) in opt.TOGGLES.items():
-            mark = "✅" if o.get(key) else "▫️"
-            rows.append([InlineKeyboardButton(text=f"{mark} {label}", callback_data=f"t:{key}")])
-        vals = [InlineKeyboardButton(text=f"Set {label}", callback_data=f"v:{key}")
-                for key, (_, label) in opt.VALUES.items()]
-        rows += [vals[:2], vals[2:]]
-        rows.append([InlineKeyboardButton(text="Set icon", callback_data="icon")])
-        rows.append([InlineKeyboardButton(text="▶️ Start", callback_data="go"),
-                     InlineKeyboardButton(text="Cancel", callback_data="cancel")])
-        return InlineKeyboardMarkup(inline_keyboard=rows)
+    def panel_id(self, job: jq.Job) -> Optional[int]:
+        mid = self.panels.get(job.id, job.spec.get("panel"))
+        return mid if isinstance(mid, int) and not isinstance(mid, bool) else None
 
-    def options_text(self, job: jq.Job) -> str:
-        s = job.spec
-        files = ", ".join(s.get("files") or []) or "none"
-        cyans = ", ".join(s.get("cyan") or []) or "none"
-        return (f"App: {s.get('ipa_name')}\nInject: {files}\n.cyan: {cyans}\n"
-                f"Icon: {'yes' if s.get('icon') else 'no'}\n\n"
-                f"Changes:\n{opt.describe(s.get('options') or {})}\n\n"
-                "Choose options, then press Start.")
+    def store_panel(self, job: jq.Job, mid: int) -> None:
+        self.panels[job.id] = mid
+        # The worker reads job.json once, when it picks the job, and never writes it; the write is
+        # an atomic replace. So a RUNNING job's panel id is kept too and survives a bot restart.
+        if job.state in (jq.STAGING, jq.QUEUED, jq.RUNNING):
+            job.spec["panel"] = mid
+            try:
+                job.save_spec()
+            except OSError:
+                pass
+
+    def hold(self, chat_id, seconds) -> None:
+        try:
+            seconds = float(seconds)
+        except (TypeError, ValueError):
+            seconds = 1.0
+        self.hold_until[chat_id] = time.time() + min(max(seconds, 0.0), 3600.0)
+
+    def held(self, chat_id) -> float:
+        """Seconds left of a flood wait for this chat (0 when there is none)."""
+        left = self.hold_until.get(chat_id, 0.0) - time.time()
+        # A sleep can wake a few ms before the wall clock says the hold ended (timer granularity,
+        # ~16 ms on Windows). Treat that sliver as over, so a retry after waiting is not skipped.
+        if left <= 0.05:
+            self.hold_until.pop(chat_id, None)
+            return 0.0
+        return left
+
+    async def edit_panel(self, chat_id, mid: int, text: str,
+                         kb: Optional[InlineKeyboardMarkup]) -> str:
+        """'ok', 'gone' (send a new panel) or 'error' (leave it; the next render retries)."""
+        try:
+            await self.bot.edit_message_text(text=text, chat_id=chat_id, message_id=mid, reply_markup=kb)
+            return "ok"
+        except TelegramRetryAfter as e:
+            self.hold(chat_id, e.retry_after)
+            return "error"  # never sleep while holding a user lock
+        except TelegramBadRequest as e:
+            low = (e.message or "").lower()
+            if "not modified" in low:
+                return "ok"
+            if any(g in low for g in GONE):
+                return "gone"
+            log.warning("panel edit failed: %s", e.message)
+            return "error"
+        except Exception as e:
+            log.warning("panel edit failed: %s", type(e).__name__)
+            return "error"
+
+    async def put(self, job: jq.Job, text: str, kb: Optional[InlineKeyboardMarkup],
+                  bump: bool = False) -> bool:
+        """Show text on the job's panel: edit it in place, or (bump/gone) post a new one.
+
+        Returns False when nothing was shown (the caller may retry later).
+        """
+        chat = job.spec.get("chat_id")
+        mid = self.panel_id(job)
+        if mid is not None and not bump:
+            result = await self.edit_panel(chat, mid, text, kb)
+            if result != "gone":
+                return result == "ok"
+        elif mid is not None:
+            await self.quietly(self.bot.delete_message(chat, mid))
+        try:
+            m = await self.bot.send_message(chat, text, reply_markup=kb)
+        except TelegramRetryAfter as e:
+            self.hold(chat, e.retry_after)
+            return False
+        except Exception as e:
+            log.warning("panel send failed: %s", type(e).__name__)
+            return False
+        self.store_panel(job, m.message_id)
+        return True
+
+    async def show(self, job: jq.Job, view: ui.View, bump: bool = False) -> bool:
+        """Render a view onto the job's panel. Returns False when nothing was shown."""
+        if job.state == jq.STAGING and view.name in STAGING_PAGES:
+            self.session(job.spec.get("user_id")).view = view.name
+        if view.name == "kill":
+            self.confirming.add(job.id)   # the tracker leaves the confirm view alone
+        else:
+            self.confirming.discard(job.id)
+        try:
+            text, kb = ui.render(view, self.ctx(job))
+        except Exception:
+            log.exception("render failed for view %s", view.name)
+            return False
+        return await self.put(job, text, kb, bump=bump)
+
+    def progress_view(self, job: jq.Job, notice=None) -> ui.View:
+        if job.cancel_requested():
+            return ui.View("cancelling", notice=notice)
+        return ui.View("queued" if job.state == jq.QUEUED else "running", notice=notice)
+
+    def current_view(self, job: jq.Job, notice=None) -> ui.View:
+        if job.state != jq.STAGING:
+            return self.progress_view(job, notice)
+        if not job.spec.get("ipa"):
+            return ui.View("receiving", notice=notice)  # the .ipa is still downloading
+        s = self.session(job.spec.get("user_id"))
+        if s.awaiting and s.awaiting[0] == job.id:
+            return ui.View("prompt", prompt_key=s.awaiting[1], notice=notice)
+        name = s.view if s.view in STAGING_PAGES and s.view != "prompt" else "home"
+        return ui.View(name, notice=notice)
+
+    async def notify(self, m: Message, note: ui.Html, fallback: Optional[str] = None) -> None:
+        """Show a notice on the user's panel, or reply to m when there is none."""
+        uid = m.from_user.id
+        async with self.lock(uid):
+            job = self.user_job(uid)
+            if job is not None:
+                await self.show(job, self.current_view(job, note))
+                return
+        await self.reply(m, fallback if fallback is not None else note)
 
     # ---------- handlers ----------
 
     def _register(self) -> None:
         dp = self.dp
         dp.update.outer_middleware(self.allow_list)
-        dp.message.register(self.cmd_start, CommandStart())
-        dp.message.register(self.cmd_help, Command("help"))
-        dp.message.register(self.cmd_status, Command("status"))
-        dp.message.register(self.cmd_cancel, Command("cancel"))
-        dp.message.register(self.on_document, F.document)
-        dp.message.register(self.on_photo, F.photo)
-        dp.message.register(self.on_text, F.text)
+        private = F.chat.type == "private"
+        dp.message.register(self.cmd_start, private, CommandStart())
+        dp.message.register(self.cmd_start, private, Command("help"))
+        dp.message.register(self.cmd_status, private, Command("status"))
+        dp.message.register(self.cmd_cancel, private, Command("cancel"))
+        dp.message.register(self.on_document, private, F.document)
+        dp.message.register(self.on_photo, private, F.photo)
+        dp.message.register(self.on_text, private, F.text)
         dp.callback_query.register(self.on_button)
 
     async def allow_list(self, handler: Callable[[TelegramObject, dict], Awaitable[Any]],
@@ -155,286 +348,589 @@ class App:
         if user is None or user.id not in self.cfg.allowed_user_ids:
             log.warning("ignored update from user id %s", getattr(user, "id", None))
             return None  # no reply at all
+        chat = data.get("event_chat")
+        if chat is None or chat.type != "private":
+            log.info("ignored update from a non-private chat")
+            return None  # the bot works in private chats only
         return await handler(event, data)
 
-    async def cmd_start(self, m: Message) -> None:
-        await m.answer(
-            "I patch iOS apps with cyan.\n\n"
-            "1. Send an .ipa.\n"
-            "2. Optionally send files to inject: .deb, .dylib, or a .zip holding "
-            ".framework / .appex / .bundle folders, and .cyan option files.\n"
-            "3. Press Patch, choose options, press Start.\n\n"
-            "/status shows your job, /cancel stops it.\n\n"
-            f"{self.limits_text()}\n\n"
-            "Use this only on apps and tweaks you have the right to modify.")
+    async def bump_user_panel(self, uid: int) -> bool:
+        async with self.lock(uid):
+            job = self.user_job(uid)
+            if job is None:
+                return False
+            await self.show(job, self.current_view(job), bump=True)
+            return True
 
-    async def cmd_help(self, m: Message) -> None:
-        await self.cmd_start(m)
+    async def cmd_start(self, m: Message) -> None:
+        await self.quietly(m.answer(ui.welcome(self.limits())))
+        await self.bump_user_panel(m.from_user.id)
 
     async def cmd_status(self, m: Message) -> None:
-        uid = m.from_user.id
-        free = janitor.free_bytes(self.cfg.jobs_dir) // (1024 * MB)
-        active = self.user_active_job(uid)
-        if active:
-            if active.state == jq.QUEUED:
-                pos = jq.queue_position(self.cfg.jobs_dir, active.id)
-                text = f"Your job is queued (position {pos})."
-            else:
-                text = "Your job is being patched."
-        elif self.staging_job(uid):
-            text = "You have an app waiting for options. Press Patch, or send more files."
-        else:
-            text = "No job. Send an .ipa to start."
-        await m.answer(f"{text}\nQueue: {len(jq.active_jobs(self.cfg.jobs_dir))} job(s). "
-                       f"Free disk: {free} GB.")
+        if await self.bump_user_panel(m.from_user.id):
+            return
+        n = len(jq.active_jobs(self.cfg.jobs_dir))
+        await self.quietly(m.answer(ui.status_idle(n, self.cfg.max_queue, self.free_gb())))
 
     async def cmd_cancel(self, m: Message) -> None:
-        await m.answer(self.cancel(m.from_user.id))
+        uid = m.from_user.id
+        async with self.lock(uid):
+            s = self.session(uid)
+            s.awaiting = None
+            job = self.staging_job(uid)
+            if job is not None:
+                await self.discard(job, s)
+                return
+            job = self.user_active_job(uid)
+            if job is not None:
+                job.request_cancel()
+                await self.show(job, ui.View("cancelling"))
+                return
+        await self.quietly(m.answer(ui.NOTHING_TO_CANCEL))
 
-    def cancel(self, uid: int) -> str:
+    async def discard(self, job: jq.Job, s: Session) -> None:
+        """Delete a staging job; its panel becomes the 'Cancelled' receipt. Caller holds the lock."""
+        text, _ = ui.render(ui.View("cancelled"), self.ctx(job))
+        await self.put(job, text, None)
+        job.delete()
+        self.panels.pop(job.id, None)
+        if s.job_id == job.id:
+            s.job_id, s.awaiting = None, None
+
+    # ----- uploads -----
+
+    def upload_kind(self, uid: int, low: str) -> Optional[str]:
         s = self.session(uid)
-        s.awaiting = None
-        job = self.staging_job(uid)
-        if job:
-            job.delete()
-            s.job_id = None
-            return "Cancelled. Files deleted."
-        active = self.user_active_job(uid)
-        if active:
-            active.request_cancel()
-            return "Cancelling your job…"
-        return "Nothing to cancel."
+        awaiting = s.awaiting[1] if s.awaiting and s.awaiting[0] == s.job_id else None
+        if awaiting == "x" and low.endswith((".plist", ".xml", ".entitlements")):
+            return "entitlements"
+        if low.endswith(".entitlements"):
+            return "entitlements"
+        if low.endswith(".plist"):
+            return "plist"
+        if low.endswith(".cyan"):
+            return "cyan"
+        if low.endswith(INJECT_EXTS):
+            return "files"
+        if awaiting == "k" and low.endswith(IMAGE_EXTS):
+            return "icon"
+        return None
 
     async def on_document(self, m: Message) -> None:
         uid, doc = m.from_user.id, m.document
         name = doc.file_name or "file"
         low = name.lower()
-        s = self.session(uid)
-
-        if doc.file_size and doc.file_size > self.cfg.max_upload:
-            await m.answer(f"Too big: the limit is {self.cfg.max_upload // MB} MB per file.")
-            return
-        if not self.disk_ok():
-            await m.answer("The server is low on disk space, so I'm not taking new files right now.")
-            return
-
-        if s.awaiting == "icon" and low.endswith((".png", ".jpg", ".jpeg")):
-            await self.save_icon(m, doc.file_id)
-            return
-
-        if low.endswith(".ipa"):
-            if self.user_active_job(uid):
-                await m.answer("You already have a job in progress. Wait for it, or /cancel it.")
-                return
-            old = self.staging_job(uid)
-            if old:
-                old.delete()
-            job = jq.create(self.cfg.jobs_dir, uid, m.chat.id)
-            s.job_id, s.awaiting = job.id, None
-            note = await m.answer("Receiving the app…")
-            try:
-                await self.fetch(doc.file_id, job.p("in", "app.ipa"))
-            except Exception as e:
-                job.delete()
-                s.job_id = None
-                log.warning("ipa download failed: %s", type(e).__name__)
-                await self.edit(note, "Couldn't receive that file. Try again.")
-                return
-            job.reload()
-            job.spec.update(ipa="app.ipa", ipa_name=self.safe_name(name))
-            job.save_spec()
-            await self.edit(note, f"Got {self.safe_name(name)}. Send files to inject, or press Patch.",
-                            reply_markup=self.kb_collect())
-            return
-
-        if not (low.endswith(INJECT_EXTS) or low.endswith(".cyan")):
-            await m.answer("I accept .ipa, .deb, .dylib, .zip (frameworks/extensions/bundles) and .cyan files.")
-            return
-        job = self.staging_job(uid)
-        if job is None:
-            await m.answer("Send the .ipa first.")
-            return
-        spec = job.spec
-        kind = "cyan" if low.endswith(".cyan") else "files"
-        if len(spec["files"]) + len(spec["cyan"]) >= self.cfg.max_files:
-            await m.answer(f"At most {self.cfg.max_files} extra files per job.")
-            return
         safe = self.safe_name(name)
-        if safe == "app.ipa" or safe in spec["files"] or safe in spec["cyan"] or safe == spec.get("icon"):
-            await m.answer(f"{safe} is already added.")
+        size = doc.file_size or 0
+        if low.endswith(".ipa"):
+            await self.receive_ipa(m, doc.file_id, safe, size)
             return
-        note = await m.answer(f"Receiving {safe}…")
-        try:
-            await self.fetch(doc.file_id, job.p("in", safe))
-        except Exception as e:
-            log.warning("file download failed: %s", type(e).__name__)
-            await self.edit(note, "Couldn't receive that file. Try again.")
+        kind = self.upload_kind(uid, low)
+        if kind is None:
+            await self.react(m, "👎")
+            note = ui.notice("icon_hint" if low.endswith(IMAGE_EXTS) else "refused_type", name=safe)
+            await self.notify(m, note, ui.refused_reply(safe))
             return
-        job.reload()
-        job.spec[kind].append(safe)
-        job.save_spec()
-        await self.edit(note, f"Added {safe}. Send more, or press Patch.", reply_markup=self.kb_collect())
+        await self.receive_addon(m, kind, doc.file_id, safe, size)
 
     async def on_photo(self, m: Message) -> None:
-        if self.session(m.from_user.id).awaiting != "icon":
-            await m.answer("To change the icon, press Patch → Set icon first.")
-            return
-        await self.save_icon(m, m.photo[-1].file_id)
-
-    async def save_icon(self, m: Message, file_id: str) -> None:
+        """A photo is the new icon, but only after the Icon button asked for one."""
         uid = m.from_user.id
-        job = self.staging_job(uid)
-        if job is None:
-            await m.answer("Send the .ipa first.")
+        s = self.session(uid)
+        if not (s.awaiting and s.awaiting[0] == s.job_id and s.awaiting[1] == "k"):
+            await self.react(m, "👎")
+            await self.notify(m, ui.notice("icon_hint"), ui.refused_reply("photo.jpg"))
             return
+        photo = m.photo[-1]
+        await self.receive_addon(m, "icon", photo.file_id, "photo.jpg", photo.file_size or 0)
+
+    def too_big(self, kind: str, size: int) -> Optional[int]:
+        limit = plistcheck.MAX_PLIST_BYTES if kind in ("plist", "entitlements") else self.cfg.max_upload
+        return limit if size > limit else None
+
+    async def receive_ipa(self, m: Message, file_id: str, safe: str, size: int) -> None:
+        uid = m.from_user.id
+        if size > self.cfg.max_upload:
+            await self.notify(m, ui.notice("too_big", name=safe, size=size, limit=self.cfg.max_upload))
+            return
+        if not self.disk_ok():
+            await self.notify(m, ui.notice("low_disk", free_gb=self.free_gb()))
+            return
+        async with self.lock(uid):
+            s = self.session(uid)
+            busy = self.user_active_job(uid) is not None
+            if not busy:
+                old = self.staging_job(uid)
+                if old is not None:
+                    await self.discard(old, s)
+                job = jq.create(self.cfg.jobs_dir, uid, m.chat.id)
+                s.job_id, s.awaiting, s.view = job.id, None, "home"
+                job.spec.update(ipa_name=safe, ipa_size=size)
+                job.save_spec()
+                await self.show(job, ui.View("receiving"))
+        if busy:
+            await self.reply(m, ui.ALREADY_BUSY)
+            return
+
+        path = job.p("in", "app.ipa")
+        ok, info = True, None
         try:
-            await self.fetch(file_id, job.p("in", "icon.png"))
+            await self.fetch(file_id, path)
         except Exception as e:
-            log.warning("icon download failed: %s", type(e).__name__)
-            await m.answer("Couldn't receive the icon. Try again.")
+            ok = False
+            log.warning("ipa download failed: %s", type(e).__name__)
+        if ok:
+            try:
+                info = await asyncio.wait_for(
+                    asyncio.to_thread(appinfo.read_info, path, self.cfg.max_zip_entries), APPINFO_TIMEOUT)
+            except Exception:
+                info = None
+
+        async with self.lock(uid):
+            cur = self.staging_job(uid)
+            if cur is None or cur.id != job.id:
+                return  # discarded or replaced while downloading
+            if not ok:
+                mid = self.panel_id(cur)
+                if mid is not None:
+                    await self.edit_panel(cur.spec.get("chat_id"), mid,
+                                          ui.notice("recv_failed", name=safe), None)
+                cur.delete()
+                self.panels.pop(cur.id, None)
+                s.job_id, s.awaiting = None, None
+            else:
+                try:
+                    real_size = os.path.getsize(path)
+                except OSError:
+                    real_size = size
+                cur.spec.update(ipa="app.ipa", ipa_size=real_size, info=info)
+                cur.save_spec()
+                await self.show(cur, ui.View("home"), bump=True)
+        if ok:
+            await self.react(m, "👌")
+        else:
+            await self.react(m, "👎")
+
+    @staticmethod
+    def canonicalize(path: str) -> int:
+        """Check an uploaded plist and rewrite it in place as canonical XML. Returns its key count."""
+        with open(path, "rb") as f:
+            data = f.read(plistcheck.MAX_PLIST_BYTES + 1)
+        d = plistcheck.load_plist_dict(data)
+        out = plistcheck.canonical_xml(d)
+        # The worker applies the same limit to these bytes (safety.check_plist): refuse now, not later.
+        if len(out) > plistcheck.MAX_PLIST_BYTES:
+            raise plistcheck.PlistError(f"it's over {plistcheck.MAX_PLIST_BYTES // 1024} KB")
+        with open(path, "wb") as f:
+            f.write(out)
+        return len(d)
+
+    async def receive_addon(self, m: Message, kind: str, file_id: str, safe: str, size: int) -> None:
+        uid = m.from_user.id
+        limit = self.too_big(kind, size)
+        if limit is not None:
+            await self.react(m, "👎")
+            await self.notify(m, ui.notice("too_big", name=safe, size=size, limit=limit))
             return
-        job.reload()
-        job.spec["icon"] = "icon.png"
-        job.save_spec()
-        self.session(uid).awaiting = None
-        await m.answer(self.options_text(job), reply_markup=self.kb_options(job))
+        if not self.disk_ok():
+            await self.notify(m, ui.notice("low_disk", free_gb=self.free_gb()))
+            return
+        target = safe if kind in ("files", "cyan") else FIXED[kind]
+        note = None
+        async with self.lock(uid):
+            s = self.session(uid)
+            job = self.staging_job(uid)
+            if job is not None:
+                names = list(job.spec.get("files") or []) + list(job.spec.get("cyan") or [])
+                if kind in ("files", "cyan"):
+                    pend = [n for (jid, n), k in s.pending.items() if jid == job.id and k in ("files", "cyan")]
+                    if target in names or target in RESERVED or (job.id, target) in s.pending:
+                        note = ui.notice("dup", name=safe)
+                    elif len(names) + len(pend) >= self.cfg.max_files:
+                        note = ui.notice("limit", max_files=self.cfg.max_files)
+                elif (job.id, target) in s.pending:
+                    note = ui.notice("dup", name=safe)
+                if note is not None:
+                    await self.show(job, self.current_view(job, note))
+                else:
+                    s.pending[(job.id, target)] = kind
+                    job_id = job.id
+                    tmp = job.p("in", f".upload-{secrets.token_hex(6)}")
+        if job is None:
+            await self.reply(m, ui.ALREADY_BUSY if self.user_active_job(uid) else ui.SEND_IPA_FIRST)
+            return
+        if note is not None:
+            await self.react(m, "👎")
+            return
+
+        error = None  # None, or a ui notice
+        keys = None
+        try:
+            await self.fetch(file_id, tmp)
+            if kind in ("plist", "entitlements"):
+                keys = await asyncio.to_thread(self.canonicalize, tmp)
+        except plistcheck.PlistError as e:
+            error = ui.notice("invalid", input=safe, reason=str(e))
+        except Exception as e:
+            log.warning("%s download failed: %s", kind, type(e).__name__)
+            error = ui.notice("recv_failed", name=safe)
+
+        accepted = False
+        async with self.lock(uid):
+            s.pending.pop((job_id, target), None)
+            job = self.staging_job(uid)
+            if job is None or job.id != job_id:
+                self.remove_quietly(tmp)
+                return  # discarded or replaced while downloading
+            if error is None:
+                try:
+                    os.replace(tmp, job.p("in", target))
+                except OSError as e:
+                    log.warning("could not store %s: %s", kind, type(e).__name__)
+                    error = ui.notice("recv_failed", name=safe)
+            self.remove_quietly(tmp)
+            if error is not None:
+                code = CODE_OF.get(kind)
+                if code is not None and s.awaiting == (job.id, code) and job.spec.get("ipa"):
+                    view = ui.View("prompt", prompt_key=code, error=error)  # same as a typed value
+                else:
+                    view = self.current_view(job, error)
+                await self.show(job, view)
+            else:
+                spec = job.spec
+                if kind in ("files", "cyan"):
+                    spec.setdefault(kind, []).append(target)
+                    note = ui.notice("added", name=target, size=os.path.getsize(job.p("in", target)),
+                                     kind=KIND_LABEL.get(os.path.splitext(target)[1].lower(), "file"))
+                else:
+                    replaced = bool(spec.get(kind))
+                    spec[kind] = target
+                    verb = "replaced" if replaced else "added"
+                    if kind == "icon":
+                        note = ui.notice(verb, name=target, kind="icon",
+                                         size=os.path.getsize(job.p("in", target)))
+                    else:
+                        spec[KEYS_FIELD[kind]] = keys
+                        note = ui.notice(verb, what=CODE_OF[kind], keys=keys)
+                    if s.awaiting and s.awaiting == (job.id, CODE_OF[kind]):
+                        s.awaiting = None
+                job.save_spec()
+                accepted = True
+                if (s.awaiting and s.awaiting[0] == job.id) or not spec.get("ipa"):
+                    view = self.current_view(job, note)  # keep a pending prompt (or Receiving) on screen
+                else:
+                    view = ui.View("home", notice=note)
+                await self.show(job, view, bump=True)
+        await self.react(m, "👌" if accepted else "👎")
 
     async def on_text(self, m: Message) -> None:
         uid = m.from_user.id
-        s = self.session(uid)
-        key = s.awaiting
-        if key not in opt.VALUES:
-            await m.answer("Send an .ipa to start, or /start for help.")
+        text = m.text or ""
+        reaction = None
+        async with self.lock(uid):
+            s = self.session(uid)
+            job = self.staging_job(uid)
+            aw = s.awaiting
+            if job is not None and aw and aw[0] == job.id and aw[1] in opt.VALUE_CODES:
+                key = opt.VALUE_CODES[aw[1]]
+                value = opt.validate_value(key, text)
+                if value is None:
+                    reason = opt.explain(key, text) or "it isn't valid"
+                    err = ui.notice("invalid", input=text, reason=reason)
+                    await self.show(job, ui.View("prompt", prompt_key=aw[1], error=err))
+                    reaction = "👎"
+                else:
+                    o = dict(job.spec.get("options") or {})
+                    o[key] = value
+                    job.spec["options"] = opt.clean_options(o)
+                    job.save_spec()
+                    s.awaiting = None
+                    await self.show(job, ui.View("details"))
+                    reaction = "👌"
+        if reaction:
+            await self.react(m, reaction)
             return
-        job = self.staging_job(uid)
-        if job is None:
-            s.awaiting = None
-            await m.answer("Send the .ipa first.")
-            return
-        value = opt.validate_value(key, m.text or "")
-        if value is None:
-            await m.answer(f"That {opt.VALUES[key][1]} isn't valid. Try again, or /cancel.")
-            return
-        job.spec.setdefault("options", {})[key] = value
-        job.save_spec()
-        s.awaiting = None
-        await m.answer(self.options_text(job), reply_markup=self.kb_options(job))
+        await self.cmd_status(m)
+
+    # ----- buttons -----
 
     async def on_button(self, q: CallbackQuery) -> None:
-        uid, data = q.from_user.id, q.data or ""
-        s = self.session(uid)
-        if data == "cancel":
-            await q.answer()
-            await self.edit(q.message, self.cancel(uid))
-            return
-        job = self.staging_job(uid)
-        if job is None:
-            await q.answer("This is no longer active. Send an .ipa to start.", show_alert=True)
-            return
-        if data == "menu":
-            await q.answer()
-            await self.edit(q.message, self.options_text(job), reply_markup=self.kb_options(job))
-        elif data.startswith("t:") and data[2:] in opt.TOGGLES:
-            o = job.spec.setdefault("options", {})
-            key = data[2:]
-            o[key] = not o.get(key)
-            job.save_spec()
-            await q.answer()
-            await self.edit(q.message, self.options_text(job), reply_markup=self.kb_options(job))
-        elif data.startswith("v:") and data[2:] in opt.VALUES:
-            s.awaiting = data[2:]
-            await q.answer()
-            await q.message.answer(f"Send the new {opt.VALUES[s.awaiting][1]}.")
-        elif data == "icon":
-            s.awaiting = "icon"
-            await q.answer()
-            await q.message.answer("Send the icon as a photo or a .png file.")
-        elif data == "go":
-            await q.answer()
-            await self.enqueue(q.message, uid, job)
-        else:
-            await q.answer()
+        answer, alert = None, False
+        try:
+            answer, alert = await self.press(q)
+        except Exception:
+            log.exception("button handling failed")
+        try:
+            if answer:
+                await q.answer(answer, show_alert=alert)
+            else:
+                await q.answer()
+        except Exception:
+            pass
 
-    async def enqueue(self, msg: Message, uid: int, job: jq.Job) -> None:
-        if self.user_active_job(uid):
-            await msg.answer("You already have a job in progress.")
-            return
-        if len(jq.active_jobs(self.cfg.jobs_dir)) >= self.cfg.max_queue:
-            await msg.answer("The queue is full. Try again in a few minutes.")
-            return
-        if not self.disk_ok():
-            await msg.answer("The server is low on disk space, so I can't start a job right now.")
-            return
-        job.spec["options"] = opt.clean_options(job.spec.get("options") or {})
-        job.save_spec()
-        job.set_status(jq.QUEUED)
-        self.session(uid).job_id = None
-        self.session(uid).awaiting = None
-        await self.edit(msg, self.options_text(job).rsplit("\n\n", 1)[0])
-        status = await msg.answer("Queued.")
-        self.track(job.id, status)
+    def resolve(self, uid: int, tag: str, chat_id) -> Optional[jq.Job]:
+        for job in (self.staging_job(uid), self.user_active_job(uid)):
+            if (job is not None and ui.tag_of(job.id) == tag and job.spec.get("user_id") == uid
+                    and job.spec.get("chat_id") == chat_id):
+                return job
+        return None
+
+    async def press(self, q: CallbackQuery) -> tuple[Optional[str], bool]:
+        parsed = ui.parse_cb(q.data)
+        if parsed is None:
+            return None, False
+        tag, verb, args = parsed
+        uid = q.from_user.id
+        msg = q.message
+        chat_id = msg.chat.id if msg is not None else uid
+        async with self.lock(uid):
+            job = self.resolve(uid, tag, chat_id)
+            if job is not None:
+                return await self.do_verb(self.session(uid), job, verb, args)
+        if isinstance(msg, Message) and chat_id == uid:  # only in the presser's own private chat
+            await self.quietly(self.bot.edit_message_reply_markup(
+                chat_id=chat_id, message_id=msg.message_id, reply_markup=None))
+        return ui.STALE_ALERT, True
+
+    async def do_verb(self, s: Session, job: jq.Job, verb: str,
+                      args: list[str]) -> tuple[Optional[str], bool]:
+        """Run one button press on a job that belongs to the caller. Caller holds the lock."""
+        spec = job.spec
+        names = list(spec.get("files") or []) + list(spec.get("cyan") or [])
+        if not ui.valid_args(verb, args, len(names)):
+            return None, False
+        progress_verb = verb in ("k", "k!") or (verb == "p" and args == ["q"])
+        if job.state in jq.ACTIVE_STATES:
+            if not progress_verb:
+                return ui.ALREADY_QUEUED_TOAST, False
+            if job.cancel_requested():
+                await self.show(job, ui.View("cancelling"))
+            elif verb == "k":
+                await self.show(job, ui.View("kill"))
+            elif verb == "k!":
+                job.request_cancel()
+                await self.show(job, ui.View("cancelling"))
+            else:
+                await self.show(job, self.progress_view(job))
+            return None, False
+        if progress_verb:  # a staging job: nothing to cancel yet
+            await self.show(job, ui.View("home"))
+            return None, False
+
+        if verb == "p":
+            s.awaiting = None
+            await self.show(job, ui.View(PAGES[args[0]]))
+        elif verb == "t":
+            code, on = args
+            o = dict(spec.get("options") or {})
+            if on == "1":
+                o[opt.SHORT[code]] = True
+            else:
+                o.pop(opt.SHORT[code], None)
+            spec["options"] = opt.clean_options(o)
+            job.save_spec()
+            await self.show(job, ui.View("adv" if code == "i" else "opts"))
+        elif verb == "c":
+            level = int(args[0])
+            o = dict(spec.get("options") or {})
+            if level == opt.COMPRESS_DEFAULT:
+                o.pop("compress", None)
+            else:
+                o["compress"] = level
+            spec["options"] = opt.clean_options(o)
+            job.save_spec()
+            await self.show(job, ui.View("adv"))
+        elif verb in ("v", "u"):
+            s.awaiting = (job.id, args[0])
+            await self.show(job, ui.View("prompt", prompt_key=args[0]))
+        elif verb == "clr":
+            code = args[0]
+            if code in opt.VALUE_CODES:
+                o = dict(spec.get("options") or {})
+                o.pop(opt.VALUE_CODES[code], None)
+                spec["options"] = opt.clean_options(o)
+            else:
+                key = KEY_OF[code]
+                name = spec.get(key)
+                if name == FIXED[key]:
+                    self.remove_quietly(job.p("in", name))
+                spec[key] = None
+                if key in KEYS_FIELD:
+                    spec.pop(KEYS_FIELD[key], None)
+            job.save_spec()
+            from_files = s.view == "files"
+            s.awaiting = None
+            await self.show(job, ui.View("files" if from_files else ("adv" if code in "lx" else "details")))
+        elif verb == "rm":
+            i, want = int(args[0]), args[1]
+            name = names[i]
+            if ui.h4(name) == want and self.safe_in_name(name):
+                n_files = len(spec.get("files") or [])
+                lst = spec["files"] if i < n_files else spec["cyan"]
+                lst.remove(name)
+                job.save_spec()
+                self.remove_quietly(job.p("in", name))
+            await self.show(job, ui.View("files"))
+        elif verb == "x":
+            s.awaiting = None
+            await self.show(job, ui.View("discard"))
+        elif verb == "x!":
+            await self.discard(job, s)
+        elif verb == "go":
+            return await self.start_job(s, job)
+        return None, False
+
+    async def start_job(self, s: Session, job: jq.Job) -> tuple[Optional[str], bool]:
+        """Queue a staging job. Caller holds the user lock (taken before the enqueue lock)."""
+        uid = job.spec.get("user_id")
+        if not job.spec.get("ipa") or any(jid == job.id for jid, _ in s.pending):
+            await self.show(job, ui.View("home"))
+            return None, False
+        full = low = busy = False
+        async with self.enqueue_lock:
+            n = len(jq.active_jobs(self.cfg.jobs_dir))
+            if self.user_active_job(uid) is not None:
+                busy = True
+            elif n >= self.cfg.max_queue:
+                full = True
+            elif not self.disk_ok():
+                low = True
+            else:
+                job.spec["options"] = opt.clean_options(job.spec.get("options") or {})
+                job.save_spec()
+                job.set_status(jq.QUEUED)
+        if busy:
+            return ui.ALREADY_BUSY, True
+        if full:
+            await self.show(job, ui.View("home", notice=ui.notice("queue_full")))
+            return ui.queue_full_alert(n, self.cfg.max_queue), True
+        if low:
+            await self.show(job, ui.View("home", notice=ui.notice("low_disk", free_gb=self.free_gb())))
+            return None, False
+        s.awaiting = None
+        if s.job_id == job.id:
+            s.job_id = None
+        await self.show(job, ui.View("queued"))
+        self.track(job.id)
+        return None, False
 
     # ---------- job tracking ----------
 
-    def track(self, job_id: str, status_msg: Optional[Message], chat_id: Optional[int] = None) -> None:
+    def track(self, job_id: str) -> None:
         if job_id in self.tracked:
             return
         self.tracked.add(job_id)
-        task = asyncio.create_task(self._track(job_id, status_msg, chat_id))
-        task.add_done_callback(lambda _t: self.tracked.discard(job_id))
+        task = asyncio.create_task(self._track(job_id))
 
-    async def _track(self, job_id: str, status_msg: Optional[Message], chat_id: Optional[int]) -> None:
-        last = None
+        def done(_t: asyncio.Task) -> None:
+            self.tracked.discard(job_id)
+            self.shown.pop(job_id, None)
+            self.confirming.discard(job_id)
+            if _t.cancelled():
+                return
+            if _t.exception() is not None:
+                log.error("tracker for %s failed: %r", job_id, _t.exception())
+
+        task.add_done_callback(done)
+
+    async def _track(self, job_id: str) -> None:
         give_up = time.time() + self.cfg.job_ttl + self.cfg.job_timeout + 600
-
-        async def say(text: str) -> None:
-            nonlocal status_msg
-            if status_msg is not None:
-                await self.edit(status_msg, text)
-            elif chat_id is not None:
-                status_msg = await self.bot.send_message(chat_id, text)
-
+        final_deadline = None  # a final view that could not be shown is retried until then
         while time.time() < give_up:
             job = jq.load(self.cfg.jobs_dir, job_id)
             if job is None:
                 return
-            chat = job.spec.get("chat_id")
-            state = job.state
-            if state == jq.QUEUED:
-                text = f"Queued (position {jq.queue_position(self.cfg.jobs_dir, job_id)})."
-                if text != last:
-                    await say(text)
-                    last = text
-            elif state == jq.RUNNING and last != "running":
-                await say("Patching…")
-                last = "running"
-            elif state == jq.DONE:
-                await say("Uploading…")
-                try:
-                    stem = os.path.splitext(job.spec.get("ipa_name") or "app")[0]
-                    await self.bot.send_document(
-                        chat, FSInputFile(job.p("out", "patched.ipa"), filename=f"{stem}-patched.ipa"),
-                        request_timeout=1800)
-                    await say("Done.")
-                except Exception as e:
-                    log.warning("upload failed: %s", type(e).__name__)
-                    await say("Patched, but sending the file failed. Try a smaller app or try again.")
-                job.delete()
+            uid = job.spec.get("user_id")
+            if job.state == jq.STAGING:
                 return
-            elif state == jq.FAILED:
-                tail = "\n".join(job.status.get("log") or [])[-3000:]
-                text = f"Failed: {html.escape(job.status.get('error', 'unknown error'))}"
-                if tail:
-                    text += f"\n<pre>{html.escape(tail)}</pre>"
-                await say("Failed.")
-                await self.bot.send_message(chat, text, parse_mode="HTML")
-                job.delete()
+            if job.state == jq.DONE:
+                await self.deliver(job)
                 return
-            elif state == jq.CANCELLED or (state == jq.QUEUED and job.cancel_requested()):
-                await say("Cancelled. Files deleted.")
-                job.delete()
-                return
-            await asyncio.sleep(3)
+            async with self.lock(uid):
+                job = jq.load(self.cfg.jobs_dir, job_id)
+                if job is None:
+                    return
+                state = job.state
+                final = None
+                if state == jq.CANCELLED or (state == jq.QUEUED and job.cancel_requested()):
+                    final = "cancelled"
+                elif state == jq.FAILED:
+                    final = "failed"
+                held = self.held(job.spec.get("chat_id")) > 0  # flood wait: skip this poll
+                if final is not None:
+                    if final_deadline is None:
+                        final_deadline = time.time() + max(60, self.cfg.job_ttl)
+                    shown = not held and await self.show(job, ui.View(final))
+                    if shown or time.time() >= final_deadline:
+                        job.delete()
+                        self.panels.pop(job_id, None)
+                        return
+                elif state in jq.ACTIVE_STATES and job_id not in self.confirming and not held:
+                    await self.progress(job)
+            await asyncio.sleep(self.poll)
+
+    async def progress(self, job: jq.Job) -> None:
+        """Queued/running view; a change of view edits at once, a ticking clock at most every min_edit s."""
+        view = self.progress_view(job)
+        try:
+            text, kb = ui.render(view, self.ctx(job))
+        except Exception:
+            log.exception("render failed")
+            return
+        now = time.time()
+        last = self.shown.get(job.id)
+        if last is not None and (last.text == text or
+                                 (last.view == view.name and now - last.at < self.min_edit)):
+            return
+        if await self.put(job, text, kb):
+            self.shown[job.id] = Shown(view.name, text, now)
+
+    async def chat_action(self, chat_id) -> None:
+        while True:
+            await self.quietly(self.bot.send_chat_action(chat_id, "upload_document"))
+            await asyncio.sleep(4)
+
+    async def deliver(self, job: jq.Job) -> None:
+        uid, chat = job.spec.get("user_id"), job.spec.get("chat_id")
+        async with self.lock(uid):
+            ctx = self.ctx(job)
+            await self.show(job, ui.View("uploading"))
+            cap = ui.caption(ctx)
+            name = ui.out_name(job.spec)
+            panel = self.panel_id(job)
+        action = asyncio.create_task(self.chat_action(chat))
+        sent = False
+        try:
+            reply = (ReplyParameters(message_id=panel, allow_sending_without_reply=True)
+                     if panel is not None else None)
+            await self.bot.send_document(chat, FSInputFile(job.p("out", "patched.ipa"), filename=name),
+                                         caption=cap, reply_parameters=reply, request_timeout=1800)
+            sent = True
+        except Exception as e:
+            log.warning("upload failed: %s", type(e).__name__)
+        finally:
+            action.cancel()
+        # Show the result on the panel. A failed edit is retried a few times; every wait happens
+        # with the user lock released. As a last resort the result goes out as a plain message.
+        for _ in range(self.final_tries):
+            wait = self.held(chat)
+            if wait > 0:
+                await asyncio.sleep(min(wait, 60.0))
+            async with self.lock(uid):
+                if sent:
+                    shown = await self.show(job, ui.View("done"))
+                else:
+                    shown = await self.put(job, ui.UPLOAD_FAILED, None)
+                if shown:
+                    job.delete()
+                    self.panels.pop(job.id, None)
+                    return
+            await asyncio.sleep(self.poll)
+        async with self.lock(uid):
+            text = ui.DONE_ABOVE if sent else ui.UPLOAD_FAILED  # posted after the document
+            await self.quietly(self.bot.send_message(chat, text))
+            job.delete()
+            self.panels.pop(job.id, None)
 
     # ---------- background ----------
 
@@ -451,14 +947,24 @@ class App:
                 log.exception("janitor failed")
             await asyncio.sleep(300)
 
+    async def set_commands(self) -> None:
+        """Command menu for each allowed user only; the default scope stays empty for strangers."""
+        cmds = [BotCommand(command=c, description=d) for c, d in COMMANDS]
+        for uid in sorted(self.cfg.allowed_user_ids):
+            try:
+                await self.bot.set_my_commands(cmds, scope=BotCommandScopeChat(chat_id=uid))
+            except Exception as e:  # e.g. the user never started the bot
+                log.info("command menu not set for one user: %s", type(e).__name__)
+
     async def run(self) -> None:
         os.makedirs(self.cfg.jobs_dir, exist_ok=True)
         for job in jq.all_jobs(self.cfg.jobs_dir):
             if job.state == jq.STAGING:
                 job.delete()  # sessions do not survive a restart
             elif job.state in (jq.QUEUED, jq.RUNNING, jq.DONE, jq.FAILED, jq.CANCELLED):
-                self.track(job.id, None, job.spec.get("chat_id"))
+                self.track(job.id)
         asyncio.create_task(self.janitor_loop())
+        await self.set_commands()
         await self.bot.delete_webhook(drop_pending_updates=False)
         await self.dp.start_polling(self.bot, allowed_updates=["message", "callback_query"])
 

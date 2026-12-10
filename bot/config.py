@@ -36,6 +36,7 @@ class Config:
     max_files: int
     min_free_disk: int
     job_ttl: int
+    max_zip_entries: int = 200_000
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -58,4 +59,5 @@ class Config:
             max_files=_int("MAX_FILES_PER_JOB", 20),
             min_free_disk=_int("MIN_FREE_DISK_GB", 10) * 1024 * MB,
             job_ttl=_int("JOB_TTL_MIN", 60) * 60,
+            max_zip_entries=_int("MAX_ZIP_ENTRIES", 200_000),
         )
