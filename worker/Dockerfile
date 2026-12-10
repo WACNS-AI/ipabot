@@ -21,7 +21,7 @@ RUN mkdir -p /opt/cyan /tmp/cyan-src \
  && cp -r /tmp/cyan-src/cyan /tmp/cyan-src/cgen /tmp/cyan-src/LICENSE /opt/cyan/ \
  && chmod 0755 /opt/cyan/cyan/tools/Linux/aarch64/* \
  && rm -rf /tmp/cyan.tar.gz /tmp/cyan-src \
- && printf '#!/bin/sh\nexec python -m cyan "$@"\n' > /usr/local/bin/cyan \
+ && printf '#!/bin/sh\nPYTHONPATH=/opt/cyan exec python -m cyan "$@"\n' > /usr/local/bin/cyan \
  && chmod 0755 /usr/local/bin/cyan \
  && python -m compileall -q /opt/cyan
 
@@ -30,7 +30,7 @@ RUN T=/opt/cyan/cyan/tools/Linux/aarch64 \
  && python -c "import lief, PIL; assert lief.parse('/opt/cyan/cyan/extras/Cephei.framework/Cephei') is not None" \
  && $T/lipo -info /opt/cyan/cyan/extras/Cephei.framework/Cephei \
  && $T/otool -l /opt/cyan/cyan/extras/Cephei.framework/Cephei > /dev/null \
- && PYTHONPATH=/opt/cyan cyan --version
+ && cyan --version
 
 COPY common /app/common
 COPY worker /app/worker
