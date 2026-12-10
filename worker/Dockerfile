@@ -30,7 +30,7 @@ RUN T=/opt/cyan/cyan/tools/Linux/aarch64 \
  && python -c "import lief, PIL; assert lief.parse('/opt/cyan/cyan/extras/Cephei.framework/Cephei') is not None" \
  && $T/lipo -info /opt/cyan/cyan/extras/Cephei.framework/Cephei \
  && $T/otool -l /opt/cyan/cyan/extras/Cephei.framework/Cephei > /dev/null \
- && cyan --version
+ && PYTHONPATH=/opt/cyan cyan --version
 
 COPY common /app/common
 COPY worker /app/worker
