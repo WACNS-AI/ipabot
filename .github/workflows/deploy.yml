@@ -30,12 +30,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      # aiogram first, so tests/test_ui.py (escaping fuzz, 4096/1024 limits, callback_data size) runs
+      # instead of skipping itself.
+      - run: pip install --quiet aiogram==3.34.0
       - name: Unit tests
         run: python -m unittest discover -s tests -t . -v
       - name: Bot smoke test (fake Bot API)
-        run: |
-          pip install --quiet aiogram==3.34.0
-          python tests/smoke_bot.py "$PWD"
+        run: python tests/smoke_bot.py "$PWD"
 
   build:
     needs: test

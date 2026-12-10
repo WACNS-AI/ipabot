@@ -233,9 +233,7 @@ class App:
     def held(self, chat_id) -> float:
         """Seconds left of a flood wait for this chat (0 when there is none)."""
         left = self.hold_until.get(chat_id, 0.0) - time.time()
-        # A sleep can wake a few ms before the wall clock says the hold ended (timer granularity,
-        # ~16 ms on Windows). Treat that sliver as over, so a retry after waiting is not skipped.
-        if left <= 0.05:
+        if left <= 0:
             self.hold_until.pop(chat_id, None)
             return 0.0
         return left
