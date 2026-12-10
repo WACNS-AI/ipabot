@@ -137,6 +137,21 @@ registry. A push to `main`, or a manual run of the **deploy** workflow, does the
 
 ### One-time setup (owner)
 
+**The easy way:** run the setup wizard from Git Bash, in the repo folder:
+
+```
+bash scripts/setup-github.sh
+```
+
+It opens each page, tells you what to copy, checks each value, and saves it straight into the repo's GitHub
+secrets. It also:
+- finds the SSH key on your PC that can log in to the server;
+- reads the server's host key from your `known_hosts` file;
+- logs the bot out of Telegram's cloud Bot API, which is needed once before it can use the local server;
+- tries to protect `main`.
+
+The manual steps it automates are below.
+
 1. **Create the bot.** In Telegram, open **@BotFather**, send `/newbot`, and keep the token.
 2. **Get the API keys.** Go to https://my.telegram.org, open **API development tools**, create an app, and keep `api_id` and `api_hash`.
 3. **Find your user ID.** In Telegram, send any message to **@userinfobot** and keep the number it replies with.
