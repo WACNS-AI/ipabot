@@ -201,6 +201,7 @@ The manual steps it automates are below.
 ## Tests
 
 - `python -m unittest discover -s tests -t .` covers the safety checks, the queue, the worker's command building, the time limit and kill, and the clean-up.
+- `tests/e2e_worker.py` runs real patch jobs (a `.dylib`, a `.deb`, an icon, and a hostile `.ipa`) through the worker inside the real worker image, locked down as on the server. CI runs it on GitHub's arm64 runner (`worker-e2e` workflow).
 - `python tests/smoke_bot.py .` (needs `aiogram==3.34.0`) drives the bot's handlers against a fake Bot API: allow-list, size limit, file handling, options, queueing, sending the result, and error output.
 
 ## Research (2026-12-09)
