@@ -1,0 +1,186 @@
+"""End-to-end test of the worker image: runs real jobs through worker.run.process()
+with the real cyan, LIEF, lipo and ldid, inside the locked-down container.
+
+Run it in CI on an arm64 runner (see .github/workflows/worker-e2e.yml):
+
+    docker run --rm --network none --read-only --user 101:101 --tmpfs /tmp \
+      -v "$WORK":/t -v "$PWD/tests":/tests:ro ipabot-worker:e2e python /tests/e2e_worker.py /t
+
+It builds a tiny test app from Mach-O binaries that ship with cyan (no download).
+"""
+
+from __future__ import annotations
+
+import glob
+import io
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import tarfile
+import zipfile
+
+ROOT = sys.argv[1] if len(sys.argv) > 1 else "/t"
+JOBS = os.path.join(ROOT, "jobs")
+os.environ["JOBS_DIR"] = JOBS
+os.environ.setdefault("JOB_TIMEOUT_SEC", "300")
+
+from common import jobqueue as jq  # noqa: E402
+from worker import run  # noqa: E402
+
+EXTRAS = "/opt/cyan/cyan/extras"
+TOOLS = "/opt/cyan/cyan/tools/Linux/aarch64"
+MAIN_BIN = f"{EXTRAS}/Cephei.framework/Cephei"
+DYLIB = f"{EXTRAS}/CepheiPrefs.framework/CepheiPrefs"
+
+failures = 0
+
+
+def check(cond: bool, what: str) -> None:
+    global failures
+    print(("PASS " if cond else "FAIL ") + what, flush=True)
+    if not cond:
+        failures += 1
+
+
+def make_ipa(path: str) -> None:
+    info = {"CFBundleExecutable": "Test", "CFBundleIdentifier": "com.example.test", "CFBundleName": "Test",
+            "CFBundleShortVersionString": "1.0", "CFBundleVersion": "1", "MinimumOSVersion": "14.0",
+            "CFBundlePackageType": "APPL"}
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("Payload/Test.app/Info.plist", plistlib.dumps(info))
+        z.write(MAIN_BIN, "Payload/Test.app/Test")
+        # A watch app, so "remove watch app" has something to remove.
+        z.writestr("Payload/Test.app/Watch/W.app/Info.plist", plistlib.dumps({"CFBundleExecutable": "W"}))
+
+
+def make_deb(path: str) -> None:
+    """A minimal rootless-style .deb holding one tweak dylib."""
+    work = path + ".d"
+    os.makedirs(work, exist_ok=True)
+
+    def tgz(name: str, members: dict[str, bytes]) -> str:
+        out = os.path.join(work, name)
+        with tarfile.open(out, "w:gz") as t:
+            for arc, data in members.items():
+                ti = tarfile.TarInfo(arc)
+                ti.size = len(data)
+                t.addfile(ti, io.BytesIO(data))
+        return out
+
+    with open(os.path.join(work, "debian-binary"), "w") as f:
+        f.write("2.0\n")
+    ctrl = tgz("control.tar.gz", {"./control": b"Package: com.example.tweak\nVersion: 1.0\nArchitecture: iphoneos-arm64\n"})
+    with open(DYLIB, "rb") as f:
+        dylib = f.read()
+    data = tgz("data.tar.gz", {"./var/jb/Library/MobileSubstrate/DynamicLibraries/DebTweak.dylib": dylib})
+    subprocess.run(["ar", "rc", path, os.path.join(work, "debian-binary"), ctrl, data], check=True)
+    shutil.rmtree(work)
+
+
+def new_job(**spec) -> jq.Job:
+    job = jq.create(JOBS, 1, 1)
+    make_ipa(job.p("in", "app.ipa"))
+    job.spec.update(ipa="app.ipa", ipa_name="Test.ipa", **spec)
+    job.save_spec()
+    job.set_status(jq.QUEUED)
+    return job
+
+
+def result(job: jq.Job):
+    job.reload()
+    out = job.p("out", "patched.ipa")
+    print(f"   state={job.state} error={job.status.get('error')}", flush=True)
+    for line in job.status.get("log") or []:
+        print("   |", line, flush=True)
+    return job.state, (zipfile.ZipFile(out) if os.path.isfile(out) else None)
+
+
+def load_commands(z: zipfile.ZipFile) -> list[str]:
+    tmp = os.path.join(ROOT, "x")
+    shutil.rmtree(tmp, ignore_errors=True)
+    z.extract("Payload/Test.app/Test", tmp)
+    import lief
+    b = lief.parse(os.path.join(tmp, "Payload/Test.app/Test"))
+    libs = [lib.name for lib in b.libraries] if b else []
+    shutil.rmtree(tmp, ignore_errors=True)
+    return libs
+
+
+def main() -> None:
+    os.makedirs(JOBS, exist_ok=True)
+
+    print("== native pieces", flush=True)
+    import lief
+    check(lief.parse(MAIN_BIN) is not None, "lief.parse works (no segfault)")
+    for tool in ("lipo", "otool", "ldid", "install_name_tool"):
+        p = subprocess.run([f"{TOOLS}/{tool}"] + (["-info", MAIN_BIN] if tool == "lipo" else []),
+                           capture_output=True, text=True)
+        check("error while loading shared libraries" not in (p.stdout + p.stderr), f"{tool} starts")
+
+    print("== job 1: dylib + every common option", flush=True)
+    job = new_job(options={"name": "Patched", "version": "2.0", "bundle_id": "com.example.patched",
+                           "min_os": "15.0", "fakesign": True, "thin": True, "no_watch": True,
+                           "remove_supported_devices": True, "enable_documents": True})
+    shutil.copy(DYLIB, job.p("in", "Tweak.dylib"))
+    job.spec["files"] = ["Tweak.dylib"]
+    job.save_spec()
+    run.process(job)
+    state, z = result(job)
+    check(state == jq.DONE and z is not None, "job 1 done with an .ipa")
+    if z:
+        names = z.namelist()
+        info = plistlib.loads(z.read("Payload/Test.app/Info.plist"))
+        check(info.get("CFBundleDisplayName") == "Patched" or info.get("CFBundleName") == "Patched", "name")
+        check(info.get("CFBundleShortVersionString") == "2.0", "version")
+        check(info.get("CFBundleIdentifier") == "com.example.patched", "bundle id")
+        check(info.get("MinimumOSVersion") == "15.0", "minimum iOS")
+        check(info.get("UIFileSharingEnabled") is True, "documents enabled")
+        check("UISupportedDevices" not in info, "device list removed")
+        check(not any(n.startswith("Payload/Test.app/Watch/") for n in names), "watch app removed")
+        check(any(n.endswith("/Tweak.dylib") for n in names), "dylib copied into the app")
+        check(any(lib.endswith("Tweak.dylib") for lib in load_commands(z)), "dylib load command inserted")
+    check(not os.path.exists(job.p("in")), "inputs deleted")
+
+    print("== job 2: .deb tweak", flush=True)
+    job = new_job(options={})
+    make_deb(job.p("in", "tweak.deb"))
+    job.spec["files"] = ["tweak.deb"]
+    job.save_spec()
+    run.process(job)
+    state, z = result(job)
+    check(state == jq.DONE and z is not None, "job 2 done with an .ipa")
+    if z:
+        check(any(n.endswith("/DebTweak.dylib") for n in z.namelist()), "dylib from the .deb copied")
+        check(any(lib.endswith("DebTweak.dylib") for lib in load_commands(z)), "load command from the .deb inserted")
+
+    print("== job 3: icon", flush=True)
+    job = new_job(options={})
+    from PIL import Image
+    Image.new("RGB", (1024, 1024), (30, 120, 200)).save(job.p("in", "icon.png"))
+    job.spec["icon"] = "icon.png"
+    job.save_spec()
+    run.process(job)
+    state, z = result(job)
+    check(state == jq.DONE and z is not None, "job 3 done with an .ipa")
+    if z:
+        check(any(n.endswith("60x60@2x.png") for n in z.namelist()), "icon files added")
+
+    print("== job 4: hostile .ipa is rejected before cyan", flush=True)
+    job = jq.create(JOBS, 1, 1)
+    with zipfile.ZipFile(job.p("in", "app.ipa"), "w") as z:
+        z.writestr("Payload/Test.app/Info.plist", b"x")
+        z.writestr("Payload/../../escape", b"x")
+    job.spec.update(ipa="app.ipa")
+    job.save_spec()
+    run.process(job)
+    job.reload()
+    check(job.state == jq.FAILED and job.status.get("error") == "rejected before patching", "traversal rejected")
+
+    print(f"== {'ALL PASS' if failures == 0 else f'{failures} FAILED'}", flush=True)
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

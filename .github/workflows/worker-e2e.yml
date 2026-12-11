@@ -1,0 +1,39 @@
+# Builds the worker image on GitHub's arm64 runner and runs real patch jobs in it
+# (tests/e2e_worker.py), locked down the same way as on the server: no network,
+# read-only root filesystem, non-root user. Catches broken native pieces (LIEF,
+# lipo, ldid) before an image reaches the server.
+name: worker-e2e
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: worker/Dockerfile
+          platforms: linux/arm64
+          load: true
+          tags: ipabot-worker:e2e
+          cache-from: type=gha,scope=worker
+      - name: Run real jobs in the locked-down container
+        run: |
+          work=$(mktemp -d)
+          chmod 777 "$work"
+          docker run --rm --network none --read-only --user 101:101 \
+            --tmpfs /tmp:size=64m --cpus 1 --memory 2g --pids-limit 256 \
+            -v "$work":/t -v "$PWD/tests":/tests:ro \
+            ipabot-worker:e2e python /tests/e2e_worker.py /t
