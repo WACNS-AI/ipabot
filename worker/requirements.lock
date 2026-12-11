@@ -1,3 +1,5 @@
 # Hash-pinned for linux/aarch64, CPython 3.13. Regenerate with deploy/lock.sh (see README).
-lief==0.15.1 --hash=sha256:c0119306b6a38759483136de7242b7c2e0a23f1de1d4ae53f12792c279607410
+# LIEF: only the manylinux_2_33 build. The manylinux2014 build of 0.15.1 segfaults in lief.parse()
+# on arm64 (found 2026-12-10), which made every dylib/deb injection crash cyan.
+lief==0.15.1 --hash=sha256:6a08b2e512a80040429febddc777768c949bcd53f6f580e902e41ec0d9d936b8
 pillow==13.0.0 --hash=sha256:19b66ca0a4d25cc0200b381ce824c7ea090db61427315e73cfb05dbf1b35c369

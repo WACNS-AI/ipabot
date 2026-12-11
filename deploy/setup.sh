@@ -46,7 +46,10 @@ install -d -m 700 -o 101 -g 101 "$DIR/jobs"
 echo "== pull $TAG"
 sed -i '/^IMAGE_TAG=/d' .env
 echo "IMAGE_TAG=$TAG" >> .env
-compose pull
+# One image at a time: parallel pulls raced inside containerd on a shared blob.
+for svc in telegram-bot-api bot worker; do
+  compose pull --quiet "$svc"
+done
 
 echo "== start"
 compose up -d --remove-orphans

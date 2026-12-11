@@ -2,8 +2,9 @@
 FROM python:3.13.18-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
 
 # cyan needs `ar` (binutils) and `tar`; `zip`/`unzip` are optional but handle odd file names better.
+# libllvm14: cyan's bundled aarch64 `lipo` links against libLLVM-14.so.1 (without it -q/thin fails).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends binutils unzip zip \
+ && apt-get install -y --no-install-recommends binutils unzip zip libllvm14 \
  && rm -rf /var/lib/apt/lists/*
 
 # LIEF 0.15.1 is required on aarch64: newer LIEF produces broken IPAs (pyzule-rw issue #13).
@@ -20,9 +21,16 @@ RUN mkdir -p /opt/cyan /tmp/cyan-src \
  && cp -r /tmp/cyan-src/cyan /tmp/cyan-src/cgen /tmp/cyan-src/LICENSE /opt/cyan/ \
  && chmod 0755 /opt/cyan/cyan/tools/Linux/aarch64/* \
  && rm -rf /tmp/cyan.tar.gz /tmp/cyan-src \
- && printf '#!/bin/sh\nexec python -m cyan "$@"\n' > /usr/local/bin/cyan \
+ && printf '#!/bin/sh\nPYTHONPATH=/opt/cyan exec python -m cyan "$@"\n' > /usr/local/bin/cyan \
  && chmod 0755 /usr/local/bin/cyan \
  && python -m compileall -q /opt/cyan
+
+# Fail the build, not a user's job, if a native piece is broken on this architecture.
+RUN T=/opt/cyan/cyan/tools/Linux/aarch64 \
+ && python -c "import lief, PIL; assert lief.parse('/opt/cyan/cyan/extras/Cephei.framework/Cephei') is not None" \
+ && $T/lipo -info /opt/cyan/cyan/extras/Cephei.framework/Cephei \
+ && $T/otool -l /opt/cyan/cyan/extras/Cephei.framework/Cephei > /dev/null \
+ && cyan --version
 
 COPY common /app/common
 COPY worker /app/worker

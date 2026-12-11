@@ -222,6 +222,7 @@ The manual steps it automates are below.
 
 - `python -m unittest discover -s tests -t .` covers the safety checks, the queue, the worker's command building, the time limit and kill, and the clean-up.
 - With `aiogram==3.34.0` installed, the same command also runs `tests/test_ui.py` (every panel view, the callback grammar, escaping and length limits); without aiogram those tests are skipped.
+- `tests/e2e_worker.py` runs real patch jobs through the worker inside the real worker image, locked down as on the server: a `.dylib` with every common option, a `.deb`, an icon, the advanced options (Info.plist merge, entitlements, compression 1, ignore encryption check), and a hostile `.ipa`. CI runs it on GitHub's arm64 runner (`worker-e2e` workflow).
 - `python tests/smoke_bot.py .` (needs `aiogram==3.34.0`) drives the bot's handlers against a fake Bot API: allow-list (messages and buttons), the panel lifecycle, uploads (including two at once, `.plist`, refused and oversized files), removing add-ons, options, stale buttons, the queue limit, queueing, sending the result as a reply to the panel, and the failure view.
 
 ## Research (2026-12-09)
