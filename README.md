@@ -46,6 +46,10 @@ Telegram ⇄ telegram-bot-api (local mode, up to 2 GB files) ⇄ bot ──jobs 
 
 **`.cyan` files:** cyan copies `config.json` straight into its own arguments, so a crafted file could set the output path. Only the keys `cgen` writes are accepted.
 
+**`.plist` and `.entitlements` files:** at most 256 KB, no `<!ENTITY` or internal DTD, a dictionary at the top with string keys, at most 512 top-level keys and 8 levels of nesting. The bot checks this and re-writes the file as plain XML under a fixed name; the worker checks it again before passing it to cyan with `-l` or `-x`.
+
+**The app card:** the bot reads only `Payload/<X>.app/Info.plist` from the `.ipa`, after checking the zip's end record (no zip64, entry and directory-size limits), with 1 MB caps, in a thread with a 10 s time limit. Nothing is extracted, and the values are only displayed.
+
 **All values typed in chat:**
 - Checked against a strict pattern.
 - Passed to cyan as separate arguments, never through a shell.
@@ -62,38 +66,54 @@ Telegram ⇄ telegram-bot-api (local mode, up to 2 GB files) ⇄ bot ──jobs 
 
 ## Using the bot
 
-1. Send `/start` to read the limits.
-2. Send the `.ipa`.
-3. If you want, send files to inject:
+1. Send `/start` to read how it works and the limits.
+2. Send the `.ipa`. A single **panel** message appears and stays with the job: it shows the app's name, version, bundle ID, minimum iOS version and extension count (read from its `Info.plist`, display only), what you added and what will change.
+3. If you want, send add-ons at any time. Each accepted file gets a 👌 reaction and the panel moves to the bottom of the chat:
    - `.deb` or `.dylib` files;
    - a `.zip` holding `Name.framework`, `Name.appex` or `Name.bundle` folders (Telegram cannot send folders, so zip them);
-   - `.cyan` option files made with `cgen`.
-4. Press **Patch**. Turn options on or off, set the name, version, bundle id, minimum iOS version or icon, and press **Start**.
-5. The bot reports *Queued → Patching… → Uploading…* and then sends `<name>-patched.ipa`. If something fails, it sends the last lines of cyan's output.
-6. `/status` shows your job and the free disk space. `/cancel` stops the job and deletes its files.
+   - `.cyan` option files made with `cgen`;
+   - a `.plist` whose keys are merged into the app's `Info.plist`;
+   - an `.entitlements` file, applied when cyan signs the app (most sideloaders re-sign and may replace it).
+   `.plist` and `.entitlements` files must be dictionaries under 256 KB. The bot checks them and stores a clean copy as `merge.plist` / `app.entitlements`; your file name is never used as a path. Sending a new one replaces the old one.
+4. Use the panel buttons:
+   - **⚙️ Options**: tap a switch to turn it on ✅ or off ▫️.
+   - **✏️ Name & icon**: set the name, version, bundle ID or minimum iOS version (send the new value as a message), or the icon (send a photo or a `.png`/`.jpg`). **↩️ Use original** removes an override.
+   - **📎 Add-ons**: lists everything you added with its size; tap a file to remove it.
+   - **🧪 Advanced**: compression level, *Ignore encryption check*, and the Info.plist merge and entitlements uploads.
+   - **🚀 Start patching** queues the job (it is hidden while a file is still downloading). **🗑 Discard** deletes everything.
+5. The same panel then shows *Queued (position n of m) → Patching (elapsed time) → Uploading*, with **🛑 Cancel job** while it waits or runs. The result arrives as a reply to the panel, named `<new name or .ipa name>-patched.ipa`, with a caption listing the app, sizes, time taken and the changes. If something fails, the panel shows the reason, a 💡 hint and the last lines of cyan's output.
+6. `/status` brings your panel back to the bottom of the chat (or shows the queue and free disk when you have no job). `/cancel` deletes a job you are setting up, or stops a queued or running one.
 
-**Who can use it:** only Telegram user IDs listed in `ALLOWED_USER_IDS`. Anyone else gets no reply at all, and their ID is logged.
+**Who can use it:** only Telegram user IDs listed in `ALLOWED_USER_IDS`. Anyone else gets no reply at all, not even to button presses, and their ID is logged. The command menu is set only for the allowed IDs, so strangers see none.
+
+**Inline mode stays off.** Do not enable it in @BotFather: the bot only accepts private messages and button presses.
 
 ### Options → cyan flags
 
 | Button | Flag |
 |---|---|
 | Remove extensions | `-e` |
-| Remove encrypted extensions only | `-g` |
-| Remove watch app | `-w` |
+| Remove encrypted extensions (hidden while *Remove extensions* is on, which covers it) | `-g` |
+| Remove Watch app | `-w` |
 | Fake-sign | `-s` |
 | Thin to arm64 | `-q` |
-| Remove device restrictions | `-u` |
-| Enable documents | `-d` |
-| Set app name | `-n` |
-| Set version | `-v` |
-| Set bundle id | `-b` |
-| Set minimum iOS version | `-m` |
-| Set icon | `-k` |
+| No device limits | `-u` |
+| Documents | `-d` |
+| Name | `-n` |
+| Version | `-v` |
+| Bundle ID | `-b` |
+| Min iOS | `-m` |
+| Icon | `-k` |
+| Info.plist merge (🧪 Advanced) | `-l` |
+| Entitlements (🧪 Advanced) | `-x` |
+| Compression 0 / 1 / 6 / 9 (🧪 Advanced) | `-c` |
+| Ignore encryption check (🧪 Advanced) | `--ignore-encrypted` |
 | Files to inject | `-f` |
 | `.cyan` files | `-z` |
 
-cyan is always called with `--overwrite -c 6`.
+cyan is always called with `--overwrite`; `-c` defaults to 6. Every flag and value is its own argument; no shell is used.
+
+*Ignore encryption check* only turns off cyan's own refusal of an encrypted main binary: if the binary really is encrypted, the patched app will not launch. It cannot be set from a `.cyan` file, and the worker's own safety checks stay on.
 
 ## Settings
 
@@ -201,8 +221,9 @@ The manual steps it automates are below.
 ## Tests
 
 - `python -m unittest discover -s tests -t .` covers the safety checks, the queue, the worker's command building, the time limit and kill, and the clean-up.
-- `tests/e2e_worker.py` runs real patch jobs (a `.dylib`, a `.deb`, an icon, and a hostile `.ipa`) through the worker inside the real worker image, locked down as on the server. CI runs it on GitHub's arm64 runner (`worker-e2e` workflow).
-- `python tests/smoke_bot.py .` (needs `aiogram==3.34.0`) drives the bot's handlers against a fake Bot API: allow-list, size limit, file handling, options, queueing, sending the result, and error output.
+- With `aiogram==3.34.0` installed, the same command also runs `tests/test_ui.py` (every panel view, the callback grammar, escaping and length limits); without aiogram those tests are skipped.
+- `tests/e2e_worker.py` runs real patch jobs through the worker inside the real worker image, locked down as on the server: a `.dylib` with every common option, a `.deb`, an icon, the advanced options (Info.plist merge, entitlements, compression 1, ignore encryption check), and a hostile `.ipa`. CI runs it on GitHub's arm64 runner (`worker-e2e` workflow).
+- `python tests/smoke_bot.py .` (needs `aiogram==3.34.0`) drives the bot's handlers against a fake Bot API: allow-list (messages and buttons), the panel lifecycle, uploads (including two at once, `.plist`, refused and oversized files), removing add-ons, options, stale buttons, the queue limit, queueing, sending the result as a reply to the panel, and the failure view.
 
 ## Research (2026-12-09)
 

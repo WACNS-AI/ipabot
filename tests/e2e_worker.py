@@ -167,6 +167,35 @@ def main() -> None:
     if z:
         check(any(n.endswith("60x60@2x.png") for n in z.namelist()), "icon files added")
 
+    print("== job 5: advanced options (plist merge, entitlements, compression 1, ignore encryption)", flush=True)
+    from common import plistcheck
+    job = new_job(options={"compress": 1, "ignore_encrypted": True})
+    with open(job.p("in", "merge.plist"), "wb") as f:
+        f.write(plistcheck.canonical_xml({"CFBundleURLTypes": [{"CFBundleURLSchemes": ["ipabote2e"]}]}))
+    with open(job.p("in", "app.entitlements"), "wb") as f:
+        f.write(plistcheck.canonical_xml({"com.apple.security.application-groups": ["group.ipabot.e2e"]}))
+    job.spec.update(plist="merge.plist", entitlements="app.entitlements")
+    job.save_spec()
+    argv = run.build_command(job)
+    check("-l" in argv and argv[argv.index("-l") + 1].endswith("/merge.plist"), "argv has -l merge.plist")
+    check("-x" in argv and argv[argv.index("-x") + 1].endswith("/app.entitlements"), "argv has -x app.entitlements")
+    check("--ignore-encrypted" in argv and argv[argv.index("-c") + 1] == "1", "argv has --ignore-encrypted and -c 1")
+    run.process(job)
+    state, z = result(job)
+    check(state == jq.DONE and z is not None, "job 5 done with an .ipa")
+    check(job.status.get("reason") == "ok" and isinstance(job.status.get("started"), float), "status has reason and started")
+    if z:
+        info = plistlib.loads(z.read("Payload/Test.app/Info.plist"))
+        schemes = [x for t in info.get("CFBundleURLTypes", []) for x in t.get("CFBundleURLSchemes", [])]
+        check("ipabote2e" in schemes, "Info.plist merge applied")
+        tmp = os.path.join(ROOT, "x5")
+        shutil.rmtree(tmp, ignore_errors=True)
+        z.extract("Payload/Test.app/Test", tmp)
+        ents = subprocess.run([f"{TOOLS}/ldid", "-e", os.path.join(tmp, "Payload/Test.app/Test")],
+                              capture_output=True, text=True).stdout
+        shutil.rmtree(tmp, ignore_errors=True)
+        check("group.ipabot.e2e" in ents, "entitlements applied")
+
     print("== job 4: hostile .ipa is rejected before cyan", flush=True)
     job = jq.create(JOBS, 1, 1)
     with zipfile.ZipFile(job.p("in", "app.ipa"), "w") as z:

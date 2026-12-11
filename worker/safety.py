@@ -19,6 +19,7 @@ import zipfile
 from dataclasses import dataclass
 
 from common import options as opt
+from common import plistcheck
 
 
 class UnsafeInput(Exception):
@@ -158,6 +159,16 @@ def check_macho(path: str) -> None:
     with open(path, "rb") as f:
         if f.read(4) not in magics:
             raise UnsafeInput(f"{os.path.basename(path)} is not a Mach-O dylib")
+
+
+def check_plist(path: str) -> None:
+    """Refuse a plist (merge plist or entitlements) that is too big, unsafe or not a dictionary."""
+    with open(path, "rb") as f:
+        data = f.read(plistcheck.MAX_PLIST_BYTES + 1)
+    try:
+        plistcheck.load_plist_dict(data)
+    except plistcheck.PlistError as e:
+        raise UnsafeInput(f"{os.path.basename(path)}: {e}")
 
 
 # Keys cgen writes into config.json, and what each may hold. Anything else
