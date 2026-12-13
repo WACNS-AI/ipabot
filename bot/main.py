@@ -29,6 +29,12 @@ options to the staging job, or, as a reply to an .ipa, starts a job from it and 
 (run_commands). A finished job's out/thumb.jpg,
 when the worker made one, goes with the document as its thumbnail.
 
+Presets: ⭐ Save as preset (Options) keeps the job's options and its add-ons that are in the library
+(by library item id; never a file id) in <jobs>/.presets/<uid>.json, at most 10, and remembers the
+app's bundle id. A new .ipa panel (upload, forward, reply to start) gets the preset remembered for
+its bundle id, else the default preset, applied at once; each preset's cmd works in command
+messages like a library command. Library and preset commands share one namespace.
+
 Progress is cosmetic: the .ipa download percentage comes from the size of the
 Bot API server's partial file, the upload shows elapsed time. Neither side task
 ever logs or shows a path under the Bot API dir (its folder name is the token),
@@ -84,9 +90,14 @@ CODE_OF = {"icon": "k", "plist": "l", "entitlements": "x"}
 KEY_OF = {v: k for k, v in CODE_OF.items()}
 KEYS_FIELD = {"plist": "plist_keys", "entitlements": "ent_keys"}
 KIND_LABEL = {".deb": "tweak", ".dylib": "dylib", ".zip": "bundle zip", ".cyan": "options file"}
-PAGES = {"h": "home", "o": "opts", "a": "adv", "d": "details", "f": "files", "b": "library"}
-STAGING_PAGES = ("home", "opts", "adv", "details", "files", "library", "prompt", "rename")
+PAGES = {"h": "home", "o": "opts", "a": "adv", "d": "details", "f": "files", "b": "library",
+         "s": "presets"}
+STAGING_PAGES = ("home", "opts", "adv", "details", "files", "library", "presets", "prompt", "rename",
+                 "preset_name", "preset_rename")
+PROMPT_VIEWS = ("prompt", "rename", "preset_name", "preset_rename")  # shown only while awaiting
 RENAME = "c"                              # Session.awaiting code of the library rename prompt
+PRESET_NAME = ui.PRESET_PROMPT            # Session.awaiting code of the preset name prompt
+PRESET_RENAME = "pr"                      # Session.awaiting code of the preset command rename prompt
 GONE = ("message to edit not found", "message can't be edited", "message_id_invalid",
         "message not found")
 COMMANDS = (("start", "How it works and the limits"), ("status", "Bring your panel down here"),
@@ -104,13 +115,21 @@ LIBRARY_MAX = 20                          # items per user
 LIBRARY_KINDS = ("files", "cyan")
 LIBRARY_MAX_BYTES = 64 * 1024
 THUMB_MAX_BYTES = 200 * 1024              # the worker's out/thumb.jpg (Telegram's own limit)
+PRESETS = janitor.PRESETS                 # <jobs>/.presets/<uid>.json: the user's option presets
+PRESETS_MAX = ui.MAX_PRESETS              # presets per user
+PRESETS_MAX_BYTES = 64 * 1024
+PRESET_BUNDLES_MAX = 50                   # bundle ids one preset is remembered for
+# Per-app values: never saved in a preset and never replaced when one is applied (a default
+# preset must not rename every app or give it another app's bundle id).
+APP_KEYS = ("name", "version", "bundle_id")
+BUNDLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.\-]{0,154}")
 
 
 @dataclass
 class Session:
     job_id: Optional[str] = None
     awaiting: Optional[tuple[str, str]] = None   # (job_id, prompt code n v b m k l x, or c: rename)
-    renaming: Optional[str] = None               # library item id the rename prompt (code c) is for
+    renaming: Optional[str] = None               # library item (code c) or preset (code pr) id being renamed
     pending: dict = field(default_factory=dict)  # (job_id, name in in/) -> kind, while downloading
     view: str = "home"                           # last staging view shown
 
@@ -394,11 +413,13 @@ class App:
             pos = queued.index(job.id) + 1 if job.id in queued else 0
         s = self.sessions.get(spec.get("user_id"))
         pending = bool(s and any(jid == job.id for jid, _ in s.pending))
-        library = []
-        if job.state == jq.STAGING:  # the panel shows it on Home and the library view only
+        library, presets, default = [], [], None
+        if job.state == jq.STAGING:  # the panel shows them on Home, the library and presets views only
             library = self.library_shown(spec.get("user_id"))
+            presets, default = self.presets_shown(spec.get("user_id"))
         return ui.Ctx(job_id=job.id, spec=spec, status=status, file_sizes=sizes, limits=self.limits(),
                       queue_pos=pos, queue_total=total, now=time.time(), pending=pending, library=library,
+                      presets=presets, default_preset=default,
                       plist_keys=spec.get("plist_keys"), ent_keys=spec.get("ent_keys"),
                       download=self.downloads.get(job.id),
                       upload_started=self.upload_started.get(job.id))
@@ -520,9 +541,13 @@ class App:
         s = self.session(job.spec.get("user_id"))
         if s.awaiting == (job.id, RENAME) and s.renaming:
             return ui.View("rename", prompt_key=s.renaming, notice=notice)
+        if s.awaiting == (job.id, PRESET_RENAME) and s.renaming:
+            return ui.View("preset_rename", prompt_key=s.renaming, notice=notice)
+        if s.awaiting == (job.id, PRESET_NAME):
+            return ui.View("preset_name", notice=notice)
         if s.awaiting and s.awaiting[0] == job.id:
             return ui.View("prompt", prompt_key=s.awaiting[1], notice=notice)
-        name = s.view if s.view in STAGING_PAGES and s.view not in ("prompt", "rename") else "home"
+        name = s.view if s.view in STAGING_PAGES and s.view not in PROMPT_VIEWS else "home"
         return ui.View(name, notice=notice)
 
     async def notify(self, m: Message, note: ui.Html, fallback: Optional[str] = None) -> None:
@@ -671,11 +696,13 @@ class App:
 
     async def receive_ipa(self, m: Message, file_id: str, safe: str, size: int,
                           shown: Optional[str] = None, keep_staging: bool = False,
-                          show_home: bool = True) -> Optional[tuple[str, bool]]:
+                          show_home: bool = True, auto_preset: bool = True) -> Optional[tuple[str, bool]]:
         """safe: the ASCII-safe name, for notices. shown: the readable (Unicode) name kept as
         ipa_name for the panel and the result's file name; the file on disk is always in/app.ipa.
 
         keep_staging (reply to start): an existing staging job is kept and nothing is downloaded.
+        auto_preset: a new job gets the preset for its app, or the default preset (a reply command
+        message carries its own setup, so it passes False).
         Returns (job id, created) when the user has a staging job with its .ipa (created: this
         call made it) or a kept staging job (created False); None otherwise.
         """
@@ -700,7 +727,8 @@ class App:
         if busy:
             await self.reply(m, ui.ALREADY_BUSY)
             return None
-        ok = await self.download_ipa(uid, job, file_id, safe, size, show_home=show_home)
+        ok = await self.download_ipa(uid, job, file_id, safe, size, show_home=show_home,
+                                     auto_preset=auto_preset)
         await self.react(m, "👌" if ok else "👎")
         return (job.id, True) if ok else None
 
@@ -726,11 +754,13 @@ class App:
         return job
 
     async def download_ipa(self, uid: int, job: jq.Job, file_id: str, safe: str, size: int,
-                           show_home: bool = True) -> bool:
+                           show_home: bool = True, auto_preset: bool = False) -> bool:
         """Fetch the job's .ipa into in/app.ipa and read its app card.
 
         Returns True when the job is still the user's staging job and has its .ipa. On a failed
         download the job is deleted and its panel says so. show_home: bump the Home panel.
+        auto_preset: apply the preset remembered for the app's bundle id, else the default preset
+        (never for Patch again or a reply command message: they carry their own setup).
         """
         path = job.p("in", "app.ipa")
         ok, info = True, None
@@ -771,8 +801,9 @@ class App:
                 real_size = size
             cur.spec.update(ipa="app.ipa", ipa_size=real_size, info=info)
             cur.save_spec()
+            note = self.auto_preset(s, cur) if auto_preset else None
             if show_home:
-                await self.show(cur, ui.View("home"), bump=True)
+                await self.show(cur, ui.View("home", notice=note), bump=True)
         return True
 
     @staticmethod
@@ -931,8 +962,13 @@ class App:
                 # The rename prompt takes the text, even a single '/name' (that is the new name);
                 # a message naming several commands can't be a name: it runs as commands.
                 reaction = await self.rename_command(s, job, s.renaming, text)
+            elif (job is not None and aw == (job.id, PRESET_RENAME) and s.renaming
+                    and (names is None or len(names) == 1)):
+                reaction = await self.rename_preset(s, job, s.renaming, text)
             elif names is not None:
                 pass  # a command message (it wins over an open value prompt); handled below
+            elif job is not None and aw == (job.id, PRESET_NAME):
+                reaction = await self.save_preset(s, job, text)
             elif job is not None and aw and aw[0] == job.id and aw[1] in opt.VALUE_CODES:
                 key = opt.VALUE_CODES[aw[1]]
                 value = opt.validate_value(key, text)
@@ -978,9 +1014,13 @@ class App:
                  "kind": KIND_LABEL.get(os.path.splitext(it["stored_name"])[1].lower(), "file")}
                 for it in self.load_library(uid)]
 
+    def listing(self, uid) -> str:
+        """The /library reply: library commands, preset commands, option commands, the how-to."""
+        return ui.library_listing(self.library_shown(uid), self.presets_shown(uid)[0])
+
     async def cmd_library(self, m: Message) -> None:
-        """/library: the owner's library commands and the option commands, with the how-to."""
-        await self.quietly(m.answer(ui.library_listing(self.library_shown(m.from_user.id))))
+        """/library: the owner's library and preset commands and the option commands, with the how-to."""
+        await self.quietly(m.answer(self.listing(m.from_user.id)))
 
     async def rename_command(self, s: Session, job: jq.Job, iid: str, text: str) -> str:
         """The rename prompt's answer: a new command name for library item iid.
@@ -994,7 +1034,8 @@ class App:
             s.awaiting, s.renaming = None, None
             await self.show(job, ui.View("library"))
             return "👎"
-        new, problem = cmds.check_rename(text, [it["cmd"] for it in items if it is not item])
+        taken = [it["cmd"] for it in items if it is not item] + [p["cmd"] for p in self.load_presets(uid)[0]]
+        new, problem = cmds.check_rename(text, taken)
         if new is None:
             err = ui.notice(f"cmd_{problem}", input=text)  # cmd_bad, cmd_reserved or cmd_taken
             await self.show(job, ui.View("rename", prompt_key=iid, error=err))
@@ -1030,29 +1071,39 @@ class App:
             await self.reply(m, ui.ALREADY_BUSY)
             return
         if not has_staging and not replied_ipa:
-            await self.reply(m, ui.library_listing(self.library_shown(uid)))
+            await self.reply(m, self.listing(uid))
             return
         want_go = "go" in names
         if has_staging:
             async with self.lock(uid):
                 job = self.staging_job(uid)
                 job_id = job.id if job is not None else None
+                if job is not None and not job.spec.get("ipa"):
+                    # Still receiving: this message is the job's setup, so the preset auto-apply
+                    # on arrival (download_ipa) leaves it alone.
+                    job.spec["own_setup"] = True
+                    job.save_spec()
             auto = want_go
         else:
             # Reply to start: the replied .ipa starts a job (a staging job opened meanwhile is kept).
             src_name = src.file_name or "app.ipa"
             got = await self.receive_ipa(m, src.file_id, self.safe_name(src_name), src.file_size or 0,
-                                         ui.display_file_name(src_name), keep_staging=True, show_home=False)
+                                         ui.display_file_name(src_name), keep_staging=True, show_home=False,
+                                         auto_preset=False)
             if got is None:
                 return
             job_id, created = got
             auto = created or want_go
         if job_id is None:
-            await self.reply(m, ui.library_listing(self.library_shown(uid)))
+            await self.reply(m, self.listing(uid))
             return
 
-        by_cmd = {it["cmd"]: it for it in self.load_library(uid)}
+        library = self.load_library(uid)
+        presets, default = self.load_presets(uid)
+        by_cmd = {it["cmd"]: it for it in library}
+        by_preset = {p["cmd"]: p for p in presets}
         unknown, alone, wanted_items, option_cmds, seen = [], [], [], [], set()
+        preset_cmds, gone_presets = [], []
         for n in names:
             if n in seen:
                 continue
@@ -1065,10 +1116,23 @@ class App:
                 alone.append(n)  # /start, /cancel, /library ...: only on their own, never inside a list
             elif n in by_cmd:
                 wanted_items.append((n, by_cmd[n]))
+            elif n in by_preset:
+                preset_cmds.append((n, by_preset[n]))
             else:
                 unknown.append(n)
+        # A preset expands to its options (below) and its library items (each once, by id). One whose
+        # items are no longer all in the library is named as failed: no instant start.
+        wanted_ids = {item["id"] for _, item in wanted_items}
+        for n, p in preset_cmds:
+            found, gone = self.preset_items(uid, presets, default, p, library)
+            if gone:
+                gone_presets.append(n)
+            for item in found:
+                if item["id"] not in wanted_ids:
+                    wanted_ids.add(item["id"])
+                    wanted_items.append((item["cmd"], item))
 
-        applied, failed, problems, no_bundle = [], [], [], False
+        applied, failed, problems, no_bundle = [], list(gone_presets), [], False
         to_fetch, coming = [], []
         async with self.lock(uid):
             s = self.session(uid)
@@ -1080,6 +1144,19 @@ class App:
             spec = job.spec
             o = dict(spec.get("options") or {})
             touched = self.clean_touched(spec.get("touched"))
+            for n, p in preset_cmds:
+                o.update(p["options"])  # its per-app values were never saved: the job keeps its own
+                for k in self.clean_touched(p["touched"]):
+                    # The preset's hand-set choices, offs included (toggles are stored only when
+                    # on), as the preset's apply button gives them.
+                    if k in p["options"]:
+                        o[k] = p["options"][k]
+                    else:
+                        o.pop(k, None)
+                    if k not in touched:
+                        touched.append(k)
+                if n not in failed:
+                    applied.append(n)
             for n in option_cmds:
                 key = cmds.option_key(n)
                 if n == cmds.RANDOM_ID:
@@ -1378,6 +1455,11 @@ class App:
                 return ui.LIB_STALE_ALERT, True
             s.awaiting, s.renaming = (job.id, RENAME), item["id"]
             await self.show(job, ui.View("rename", prompt_key=item["id"]))
+        elif verb == "ps":  # save as preset: the name prompt takes the next text
+            s.awaiting, s.renaming = (job.id, PRESET_NAME), None
+            await self.show(job, ui.View("preset_name"))
+        elif verb in ("pa", "pd", "px", "pr"):
+            return await self.preset_verb(s, job, verb, args[0])
         elif verb == "rb":  # random bundle-id suffix on the app's own bundle id
             info = spec.get("info") if isinstance(spec.get("info"), dict) else {}
             value = ui.random_bundle_id(info.get("bundle_id"))
@@ -1720,6 +1802,8 @@ class App:
         # Command names: a stored one is kept when it is valid, not reserved and not taken by an
         # earlier item; the rest (items saved before commands existed) get one derived from their
         # file name, in file order, and the library is written back once (best effort).
+        # A stored library command wins over a preset's (load_presets re-derives that one); a new
+        # one avoids the presets' commands too.
         used, migrate = set(), []
         for it in out:
             c = it["cmd"]
@@ -1727,8 +1811,9 @@ class App:
                 used.add(c)
             else:
                 migrate.append(it)
+        avoid = self.raw_preset_cmds(uid) if migrate else set()
         for it in migrate:
-            it["cmd"] = cmds.derive(it["stored_name"], used)
+            it["cmd"] = cmds.derive(it["stored_name"], used | avoid)
             used.add(it["cmd"])
         if migrate:
             self.save_library(uid, out)
@@ -1777,11 +1862,13 @@ class App:
         if len(items) >= LIBRARY_MAX:
             return ui.notice("lib_full", max_items=LIBRARY_MAX), None
         ids = {it["id"] for it in items}
-        iid = secrets.token_hex(3)
+        # A newer version of a saved tweak keeps its id (presets point at it) and its command (the
+        # user may have renamed it).
+        iid = old["id"] if old is not None else secrets.token_hex(3)
         while iid in ids:
             iid = secrets.token_hex(3)
-        # A newer version of a saved tweak keeps its command (the user may have renamed it).
-        cmd = old["cmd"] if old is not None else cmds.derive(name, [it["cmd"] for it in items])
+        cmd = (old["cmd"] if old is not None else
+               cmds.derive(name, [it["cmd"] for it in items] + [p["cmd"] for p in self.load_presets(uid)[0]]))
         items.append({"id": iid, "name": name, "stored_name": name, "kind": kind, "size": size,
                       "file_id": fid, "saved_at": time.time(), "cmd": cmd})
         if not self.save_library(uid, items):
@@ -1901,6 +1988,365 @@ class App:
             log.warning("library add failed: %s", type(e).__name__)
         finally:
             if owned:
+                s.pending.pop((job.id, target), None)
+
+    # ---------- presets ----------
+
+    def presets_path(self, uid: int) -> str:
+        return os.path.join(self.cfg.jobs_dir, PRESETS, f"{int(uid)}.json")
+
+    def read_presets_file(self, uid) -> Optional[dict]:
+        """The raw presets file (a dict for this user), or None."""
+        if not isinstance(uid, int) or isinstance(uid, bool):
+            return None
+        try:
+            with open(self.presets_path(uid), encoding="utf-8") as f:
+                r = json.loads(f.read(PRESETS_MAX_BYTES + 1))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(r, dict) or r.get("user_id") != uid or not isinstance(r.get("presets"), list):
+            return None
+        return r
+
+    def raw_preset_cmds(self, uid) -> set:
+        """The presets' command names as stored (for load_library, which must not call load_presets)."""
+        r = self.read_presets_file(uid)
+        return {p["cmd"] for p in (r or {}).get("presets", [])
+                if isinstance(p, dict) and cmds.is_valid(p.get("cmd"))}
+
+    def load_presets(self, uid) -> tuple[list[dict], Optional[str]]:
+        """The user's presets (oldest first) and the default preset's id (or None).
+
+        Entries that don't check out are left out; options are cleaned (per-app values dropped);
+        item ids are kept by shape only (apply reports and prunes the ones no longer in the
+        library). A command that is invalid, reserved or taken by a library item or an earlier
+        preset is derived again from the name, and the file is written back once.
+        """
+        r = self.read_presets_file(uid)
+        if r is None:
+            return [], None
+        out, ids, seen_bundles = [], set(), set()
+        for p in r["presets"]:
+            if not isinstance(p, dict):
+                continue
+            pid, name = p.get("id"), ui.clean_preset_name(p.get("name"))
+            if not isinstance(pid, str) or not ui.LIB_ID_RE.fullmatch(pid) or pid in ids or name is None:
+                continue
+            o = p.get("options")
+            o = opt.clean_options(o if isinstance(o, dict) else {})
+            items = []
+            for i in p.get("items") if isinstance(p.get("items"), list) else []:
+                if isinstance(i, str) and ui.LIB_ID_RE.fullmatch(i) and i not in items:
+                    items.append(i)
+            items = items[:LIBRARY_MAX]
+            raw_labels = p.get("labels") if isinstance(p.get("labels"), dict) else {}
+            labels = {i: raw_labels[i][:256] for i in items
+                      if isinstance(raw_labels.get(i), str) and raw_labels[i]}
+            bundles = []
+            for b in p.get("bundles") if isinstance(p.get("bundles"), list) else []:
+                if (isinstance(b, str) and BUNDLE_RE.fullmatch(b) and b not in seen_bundles
+                        and len(bundles) < PRESET_BUNDLES_MAX):
+                    bundles.append(b)
+                    seen_bundles.add(b)  # one preset per app: the first one wins
+            try:
+                created = float(p.get("created") or 0)
+            except (TypeError, ValueError):
+                created = 0.0
+            ids.add(pid)
+            out.append({"id": pid, "name": name, "cmd": p.get("cmd"),
+                        "options": {k: v for k, v in o.items() if k not in APP_KEYS},
+                        "touched": self.clean_touched(p.get("touched")), "items": items, "labels": labels,
+                        "bundles": bundles, "created": created if math.isfinite(created) else 0.0})
+            if len(out) >= PRESETS_MAX:
+                break
+        used, migrate = {it["cmd"] for it in self.load_library(uid)}, []
+        for p in out:
+            c = p["cmd"]
+            if cmds.is_valid(c) and c not in cmds.RESERVED and c not in used:
+                used.add(c)
+            else:
+                migrate.append(p)
+        for p in migrate:
+            p["cmd"] = cmds.derive_preset(p["name"], used)
+            used.add(p["cmd"])
+        default = r.get("default") if r.get("default") in ids else None
+        if migrate:
+            self.save_presets(uid, out, default)
+        return out, default
+
+    def save_presets(self, uid: int, presets: list[dict], default: Optional[str]) -> bool:
+        """Written atomically, mode 0600; no presets removes the file. False on failure."""
+        path = self.presets_path(uid)
+        if not presets:
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                log.warning("could not save the presets: %s", type(e).__name__)
+                return False
+            return True
+        ids = {p["id"] for p in presets}
+        data = {"user_id": uid, "default": default if default in ids else None,
+                "presets": presets[:PRESETS_MAX]}
+        return self.write_private(path, data, "presets")
+
+    def presets_shown(self, uid) -> tuple[list[dict], Optional[str]]:
+        """The presets as ui shows them (no file ids exist in a preset) and the default's id."""
+        presets, default = self.load_presets(uid)
+        return ([{k: p[k] for k in ("id", "name", "cmd", "options", "items", "bundles")} for p in presets],
+                default)
+
+    def find_preset(self, uid, pid: str) -> tuple[list[dict], Optional[str], Optional[dict]]:
+        presets, default = self.load_presets(uid)
+        return presets, default, next((p for p in presets if p["id"] == pid), None)
+
+    async def preset_verb(self, s: Session, job: jq.Job, verb: str,
+                          pid: str) -> tuple[Optional[str], bool]:
+        """The presets view's buttons: pa apply, pd default on/off, px delete, pr rename its
+        command. Caller holds the lock."""
+        uid = job.spec.get("user_id")
+        s.awaiting, s.renaming = None, None
+        presets, default, p = self.find_preset(uid, pid)
+        if p is None:
+            await self.show(job, ui.View("presets"))
+            return ui.PRESET_STALE_ALERT, True
+        if verb == "pa":
+            note = self.apply_preset(s, job, presets, default, p, None)
+            s.view = "home"
+            await self.show(job, self.current_view(job, note))  # Home (or Receiving)
+        elif verb == "pr":
+            s.awaiting, s.renaming = (job.id, PRESET_RENAME), pid
+            await self.show(job, ui.View("preset_rename", prompt_key=pid))
+        else:
+            if verb == "pd":
+                on = default != pid
+                note = ui.notice("preset_default", name=p["name"], on=on)
+                default = pid if on else None
+            else:  # px: no confirm (jobs keep their options; the library keeps its items)
+                presets = [x for x in presets if x is not p]
+                default = None if default == pid else default
+                note = ui.notice("preset_deleted", name=p["name"])
+            if not self.save_presets(uid, presets, default):
+                await self.show(job, ui.View("presets"))
+                return ui.LIB_UPDATE_FAILED_ALERT, True
+            await self.show(job, ui.View("presets", notice=note))
+        return None, False
+
+    async def save_preset(self, s: Session, job: jq.Job, text: str) -> str:
+        """The preset name prompt's answer: save the job's options and its add-ons that are in the
+        library as a preset (the same name replaces that preset) and remember the app's bundle id.
+
+        Caller holds the lock. Returns the reaction for the user's message.
+        """
+        spec = job.spec
+        uid = spec.get("user_id")
+        name = ui.clean_preset_name(text)
+        if name is None:
+            await self.show(job, ui.View("preset_name", error=ui.notice("preset_bad_name", input=text)))
+            return "👎"
+        presets, default = self.load_presets(uid)
+        library = self.load_library(uid)
+        o = {k: v for k, v in opt.clean_options(spec.get("options") or {}).items() if k not in APP_KEYS}
+        items, labels, not_saved = [], {}, []
+        for n in list(spec.get("files") or []) + list(spec.get("cyan") or []):
+            try:
+                size = os.path.getsize(job.p("in", n)) if self.safe_in_name(n) else -1
+            except OSError:
+                size = -1
+            hit = next((it for it in library if it["stored_name"] == n and it["size"] == size), None)
+            if hit is None:
+                not_saved.append(n)
+            elif hit["id"] not in items:
+                items.append(hit["id"])
+                labels[hit["id"]] = hit["name"]
+        s.awaiting = None
+        if not o and not items:
+            await self.show(job, ui.View("opts", notice=ui.notice("preset_empty")))
+            return "👎"
+        old = next((p for p in presets if p["name"].casefold() == name.casefold()), None)
+        if old is None and len(presets) >= PRESETS_MAX:
+            await self.show(job, ui.View("presets", notice=ui.notice("preset_full", max_items=PRESETS_MAX)))
+            return "👎"
+        info = spec.get("info") if isinstance(spec.get("info"), dict) else {}
+        bundle = info.get("bundle_id")
+        bundle = bundle if isinstance(bundle, str) and BUNDLE_RE.fullmatch(bundle) else None
+        if old is None:
+            ids = {p["id"] for p in presets}
+            pid = secrets.token_hex(3)
+            while pid in ids:
+                pid = secrets.token_hex(3)
+            taken = [it["cmd"] for it in library] + [p["cmd"] for p in presets]
+            entry = {"id": pid, "cmd": cmds.derive_preset(name, taken), "bundles": [], "created": time.time()}
+            presets.append(entry)
+        else:
+            entry = old
+        entry.update(name=name, options=o, touched=self.clean_touched(spec.get("touched")), items=items,
+                     labels=labels)
+        if bundle is not None:  # one preset per app: this one now
+            for p in presets:
+                p["bundles"] = [b for b in p["bundles"] if b != bundle]
+            entry["bundles"] = ([bundle] + entry["bundles"])[:PRESET_BUNDLES_MAX]
+        if not self.save_presets(uid, presets, default):
+            await self.show(job, ui.View("opts"))
+            await self.quietly(self.bot.send_message(spec.get("chat_id"), ui.LIB_UPDATE_FAILED_ALERT))
+            return "👎"
+        s.view = "presets"
+        await self.show(job, ui.View("presets", notice=ui.notice(
+            "preset_saved", name=name, cmd=entry["cmd"], replaced=old is not None, bundle=bundle,
+            not_saved=not_saved)))
+        return "👌"
+
+    async def rename_preset(self, s: Session, job: jq.Job, pid: str, text: str) -> str:
+        """The preset rename prompt's answer: a new command name for preset pid (the library rename's
+        rules; library and preset commands share one namespace). Caller holds the lock."""
+        uid = job.spec.get("user_id")
+        presets, default, p = self.find_preset(uid, pid)
+        if p is None:
+            s.awaiting, s.renaming = None, None
+            await self.show(job, ui.View("presets"))
+            return "👎"
+        taken = [it["cmd"] for it in self.load_library(uid)] + [x["cmd"] for x in presets if x is not p]
+        new, problem = cmds.check_rename(text, taken)
+        if new is None:
+            err = ui.notice(f"cmd_{problem}", input=text)  # cmd_bad, cmd_reserved or cmd_taken
+            await self.show(job, ui.View("preset_rename", prompt_key=pid, error=err))
+            return "👎"
+        if new != p["cmd"]:
+            p["cmd"] = new
+            if not self.save_presets(uid, presets, default):
+                await self.show(job, ui.View("preset_rename", prompt_key=pid))
+                await self.quietly(self.bot.send_message(job.spec.get("chat_id"), ui.LIB_UPDATE_FAILED_ALERT))
+                return "👎"
+        s.awaiting, s.renaming = None, None
+        await self.show(job, ui.View("presets", notice=ui.notice("preset_renamed", cmd=new, name=p["name"])))
+        return "👌"
+
+    def preset_items(self, uid, presets: list[dict], default: Optional[str], p: dict,
+                     library: list[dict]) -> tuple[list[dict], list[str]]:
+        """(the preset's library items, names of the ones no longer in the library). The missing ids
+        are dropped from the preset (written back, best effort)."""
+        by_id = {it["id"]: it for it in library}
+        found = [by_id[i] for i in p["items"] if i in by_id]
+        gone = [i for i in p["items"] if i not in by_id]
+        names = [p["labels"].get(i) or "a saved tweak" for i in gone]
+        if gone:
+            p["items"] = [i for i in p["items"] if i in by_id]
+            p["labels"] = {i: n for i, n in p["labels"].items() if i in by_id}
+            self.save_presets(uid, presets, default)
+        return found, names
+
+    def apply_preset(self, s: Session, job: jq.Job, presets: list[dict], default: Optional[str],
+                     p: dict, why: Optional[str], keep_job: bool = False) -> ui.Html:
+        """Set the job's options to the preset's (its per-app values stay) and start fetching its
+        library items (one task, the same fetch as a library add). Caller holds the lock.
+
+        keep_job (auto-apply): the job's own options and touched keys win over the preset's. A job
+        with a tweak keeps Thin on unless the preset (or the user) set Thin by hand.
+
+        Returns the 'Applied' notice; the fetch task shows it again, with anything that could not be
+        added, once its items are in.
+        """
+        spec = job.spec
+        uid = spec.get("user_id")
+        cur = opt.clean_options(spec.get("options") or {})
+        touched = self.clean_touched(p["touched"])  # the preset's own choices (Thin included)
+        o = dict(p["options"])
+        if keep_job:
+            # Auto-apply: what the user set by hand while the .ipa was arriving stays on top of the
+            # preset; a value the job only got by default (Thin, turned on by an added tweak)
+            # gives way to the preset's own choice for that key.
+            job_touched = self.clean_touched(spec.get("touched"))
+            for k, v in cur.items():
+                if k in touched and k not in job_touched:
+                    continue
+                o[k] = v
+            for k in job_touched:
+                if k not in cur:
+                    o.pop(k, None)  # turned off by hand
+            touched += [k for k in job_touched if k not in touched]
+        else:
+            o.update({k: cur[k] for k in APP_KEYS if k in cur})
+            if not spec.get("ipa"):
+                spec["own_setup"] = True  # set up by hand while receiving: no auto-apply on arrival
+        has_tweak = bool(spec.get("files")) or any(
+            jid == job.id and k == "files" for (jid, _), k in s.pending.items())
+        if has_tweak and "thin" not in touched:
+            o["thin"] = True  # Thin by default with tweaks, as when the tweak was added
+        spec["options"] = opt.clean_options(o)
+        spec["touched"] = touched
+        job.save_spec()
+        found, missing = self.preset_items(uid, presets, default, p, self.load_library(uid))
+        in_job = set(spec.get("files") or []) | set(spec.get("cyan") or [])
+        reserved = []
+        for item in found:
+            if item["stored_name"] in in_job or (job.id, item["stored_name"]) in s.pending:
+                continue  # already there, or on its way
+            if self.library_reserve(s, job, item) is not None:
+                missing.append(item["name"])  # over the limit, too big or low disk
+            else:
+                reserved.append(item)
+        if reserved:
+            task = asyncio.create_task(self.fetch_preset_items(uid, job, reserved, p["name"], why, missing))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+        return ui.notice("preset_applied", name=p["name"], why=why, missing=missing)
+
+    def auto_preset(self, s: Session, job: jq.Job) -> Optional[ui.Html]:
+        """A new .ipa panel: apply the preset remembered for the app's bundle id, else the default
+        preset. Returns the notice, or None when there is none. Caller holds the lock.
+
+        Skipped when the user already set the job up while its .ipa was arriving (a command message
+        or a preset applied by hand: spec["own_setup"]); that setup is theirs, as for a reply command.
+        """
+        if job.spec.get("own_setup"):
+            return None
+        uid = job.spec.get("user_id")
+        presets, default = self.load_presets(uid)
+        if not presets:
+            return None
+        info = job.spec.get("info") if isinstance(job.spec.get("info"), dict) else {}
+        bundle = info.get("bundle_id")
+        p = next((x for x in presets if bundle and bundle in x["bundles"]), None)
+        why = "bundle"
+        if p is None:
+            p = next((x for x in presets if x["id"] == default), None)
+            why = "default"
+        if p is None:
+            return None
+        return self.apply_preset(s, job, presets, default, p, why, keep_job=True)
+
+    async def fetch_preset_items(self, uid: int, job: jq.Job, items: list[dict], name: str,
+                                 why: Optional[str], missing: list[str]) -> None:
+        """Fetch a preset's reserved library items one by one, then show Home with the 'Applied'
+        notice (and what could not be added). The lock is never held across a download."""
+        s = self.session(uid)
+        owned = {it["stored_name"] for it in items}
+        missing = list(missing)
+        try:
+            for item in items:
+                state, _ = await self.fetch_library_now(uid, job, item)
+                owned.discard(item["stored_name"])
+                if state == "gone":
+                    return
+                if state != "ok":
+                    missing.append(item["name"])
+            async with self.lock(uid):
+                cur = self.staging_job(uid)
+                if cur is None or cur.id != job.id:
+                    return
+                note = ui.notice("preset_applied", name=name, why=why, missing=missing)
+                if (s.awaiting and s.awaiting[0] == cur.id) or not cur.spec.get("ipa"):
+                    view = self.current_view(cur, note)  # keep a prompt (or Receiving) on screen
+                else:
+                    view = ui.View("home", notice=note)
+                await self.show(cur, view)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("preset add failed: %s", type(e).__name__)
+        finally:
+            for target in owned:  # reservations not handled: release them
                 s.pending.pop((job.id, target), None)
 
     # ---------- job tracking ----------
@@ -2090,7 +2536,14 @@ class App:
                     return
             await asyncio.sleep(self.poll)
         async with self.lock(uid):
-            text = ui.DONE_ABOVE if sent else ui.UPLOAD_FAILED  # posted after the document
+            # posted after the document; the checks go with it (the caption points at them)
+            text = ui.UPLOAD_FAILED
+            if sent:
+                try:
+                    text = ui.done_above(self.ctx(job))
+                except Exception as e:
+                    log.warning("render failed: %s", type(e).__name__)
+                    text = ui.DONE_ABOVE
             await self.quietly(self.bot.send_message(chat, text, reply_markup=again))
             job.delete()
             self.forget_panel(job.id)

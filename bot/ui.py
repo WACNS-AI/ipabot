@@ -10,7 +10,7 @@ over Telegram's limits.
 Callback data: '<tag>:<verb>[:<a>[:<b>]]', tag = the last 6 hex characters of the
 job id. parse_cb() checks the shape, the verb whitelist and the arguments;
 valid_args() adds the range check that needs the current number of add-ons.
-Library items are addressed by their 6-hex id only (never by a Telegram file id).
+Library items and presets are addressed by their 6-hex id only (never by a Telegram file id).
 """
 
 from __future__ import annotations
@@ -35,7 +35,8 @@ TARGET_TEXT = 3800
 MAX_CAPTION = 1024
 MB = 1024 * 1024
 
-VIEWS = ("home", "opts", "adv", "details", "files", "library", "prompt", "rename", "discard", "again", "receiving",
+VIEWS = ("home", "opts", "adv", "details", "files", "library", "prompt", "rename", "presets", "preset_name",
+         "preset_rename", "discard", "again", "receiving",
          "queued",
          "running", "cancelling", "kill", "uploading", "done", "failed", "cancelled")
 
@@ -244,16 +245,18 @@ def display_file_name(s) -> str:
 # ---------- callbacks ----------
 
 CB_RE = re.compile(r"([0-9a-f]{6}):([a-z]{1,3}!?)(?::([0-9a-z]{1,6}))?(?::([0-9a-z]{1,6}))?")
-_PAGES = ("h", "o", "a", "d", "f", "q", "b")  # b: the tweak library
+_PAGES = ("h", "o", "a", "d", "f", "q", "b", "s")  # b: the tweak library, s: the presets
 _UPLOADS = ("k", "l", "x")
 _INDEX_RE = re.compile(r"0|[1-9][0-9]{0,3}")
 _H4_RE = re.compile(r"[0-9a-f]{4}")
 LIB_ID_RE = re.compile(r"[0-9a-f]{6}")
-# ra: Patch again; ra!: confirm replacing a job; rb: random bundle-id suffix
-_NO_ARGS = ("go", "x", "x!", "k", "k!", "ra", "ra!", "rb")
+# ra: Patch again; ra!: confirm replacing a job; rb: random bundle-id suffix; ps: save as preset
+_NO_ARGS = ("go", "x", "x!", "k", "k!", "ra", "ra!", "rb", "ps")
 # sv: save add-on i to the library; lb: add library item to the job; lr: remove library item;
 # lc: rename a library item's command
-VERBS = ("p", "t", "v", "u", "clr", "rm", "c", "sv", "lb", "lr", "lc") + _NO_ARGS
+# pa: apply preset; pd: toggle the default preset; px: delete preset; pr: rename a preset's command
+ID_VERBS = ("lb", "lr", "lc", "pa", "pd", "px", "pr")
+VERBS = ("p", "t", "v", "u", "clr", "rm", "c", "sv") + ID_VERBS + _NO_ARGS
 
 
 def tag_of(job_id: str) -> str:
@@ -277,7 +280,7 @@ def _static_ok(verb: str, args: list[str]) -> bool:
     if len(args) != 1:
         return False
     a = args[0]
-    if verb in ("lb", "lr", "lc"):
+    if verb in ID_VERBS:
         return bool(LIB_ID_RE.fullmatch(a))
     if verb == "p":
         return a in _PAGES
@@ -295,7 +298,8 @@ def _static_ok(verb: str, args: list[str]) -> bool:
 def valid_args(verb: str, args: list[str], n_items: int) -> bool:
     """Per-verb argument check; for rm and sv the index must also be < n_items.
 
-    lb/lr/lc only check the id's shape: the caller looks it up in the user's library.
+    lb/lr/lc and pa/pd/px/pr only check the id's shape: the caller looks it up in the user's
+    library or presets.
     """
     if verb not in VERBS or not isinstance(args, list) or not _static_ok(verb, args):
         return False
@@ -327,7 +331,9 @@ class View:
     name: str
     notice: Optional[str] = None      # one-time line on top; an Html from notice() is kept as is
     prompt_key: Optional[str] = None  # n v b m k l x (or name, version, bundle_id, min_os, icon, plist, entitlements);
-    #                                   for View('rename'): the library item's 6-hex id
+    #                                   for View('rename'): the library item's 6-hex id;
+    #                                   for View('preset_rename'): the preset's 6-hex id;
+    #                                   View('prompt', prompt_key='preset') is View('preset_name')
     error: Optional[str] = None       # prompt error line; an Html from notice('invalid') is kept as is
 
 
@@ -348,6 +354,9 @@ class Ctx:
     upload_started: Optional[float] = None  # when send_document started (same clock as now)
     # the user's tweak library: [{"id": 6 hex, "name", "kind", "size"}, ...]; never pass file ids here
     library: list = field(default_factory=list)
+    # the user's presets: [{"id": 6 hex, "name", "cmd", "options", "items": [library ids], "bundles"}, ...]
+    presets: list = field(default_factory=list)
+    default_preset: Optional[str] = None    # the default preset's id, or None
 
 
 _LIMIT_DEFAULTS = {"max_upload_mb": 1536, "max_unpacked_mb": 4096, "timeout_min": 10,
@@ -443,6 +452,89 @@ def _library(ctx: Ctx) -> list[dict]:
         if isinstance(it, dict) and isinstance(it.get("id"), str) and LIB_ID_RE.fullmatch(it["id"]):
             out.append(it)
     return out[:MAX_LIBRARY]
+
+
+MAX_PRESETS = 10
+PRESET_NAME_MAX = 24
+
+
+def _presets(ctx: Ctx) -> list[dict]:
+    """The presets that can be shown: dicts with a 6-hex id, at most MAX_PRESETS (untrusted here)."""
+    items = ctx.presets if isinstance(ctx.presets, list) else []
+    out = [p for p in items
+           if isinstance(p, dict) and isinstance(p.get("id"), str) and LIB_ID_RE.fullmatch(p["id"])]
+    return out[:MAX_PRESETS]
+
+
+def clean_preset_name(text) -> Optional[str]:
+    """A typed preset name: control and bidi characters dropped, spaces collapsed, 1-24 characters;
+    None when nothing is left or it is longer."""
+    v = " ".join(_clean(text).split()) if isinstance(text, str) else ""
+    return v if 1 <= len(v) <= PRESET_NAME_MAX else None
+
+
+def _preset_name(p) -> str:
+    """Raw preset name for display (untrusted: escape at render time)."""
+    n = p.get("name") if isinstance(p, dict) else None
+    n = " ".join(_clean(n).split()) if isinstance(n, str) else ""
+    return n or "preset"
+
+
+def preset_summary(p, library=None) -> str:
+    """Plain one-line summary of a preset: its changes, its add-ons (by library name, else by the
+    preset's own 'labels' {id: name}), the apps it is remembered for. library: the Ctx.library item
+    dicts (names only; file ids are never read)."""
+    p = p if isinstance(p, dict) else {}
+    o = opt.clean_options(p.get("options") if isinstance(p.get("options"), dict) else {})
+    parts = [", ".join(_change_plain(o)) or "no changes"]
+    ids = [i for i in (p.get("items") if isinstance(p.get("items"), list) else [])
+           if isinstance(i, str) and LIB_ID_RE.fullmatch(i)]
+    if ids:
+        by_id = {it["id"]: it.get("name") for it in _library(Ctx(library=library if isinstance(library, list) else []))}
+        labels = p.get("labels") if isinstance(p.get("labels"), dict) else {}
+        names = []
+        for i in ids:  # the library's name, else the name the preset kept when it was saved
+            n = by_id.get(i) if isinstance(by_id.get(i), str) else labels.get(i)
+            if isinstance(n, str) and _clean(n).strip():
+                names.append(_mid(n, 30))
+        word = _n(len(ids), "add-on")
+        parts.append(f"{word}: {', '.join(names)}" if names else word)
+    bundles = p.get("bundles") if isinstance(p.get("bundles"), list) else []
+    n_b = len([b for b in bundles if isinstance(b, str) and b])
+    if n_b:
+        parts.append(f"for {_n(n_b, 'app')}")
+    return " · ".join(parts)
+
+
+_KNOWN_SUFFIXES = (".framework", ".dylib")
+
+
+def _already_line(info: dict) -> str:
+    """'⚠️ Already contains: …' (HTML, one line) when the app card found injected items, else ''."""
+    known = info.get("known") if isinstance(info.get("known"), list) else []
+    names, seen = [], set()
+    for k in known:
+        if not isinstance(k, str):
+            continue
+        n = _clean(k).strip().replace("\\", "/").rsplit("/", 1)[-1]
+        for suf in _KNOWN_SUFFIXES:
+            if n.lower().endswith(suf) and len(n) > len(suf):
+                n = n[:-len(suf)]
+        if n and n.lower() not in seen:
+            seen.add(n.lower())
+            names.append(n)
+    loose = _int(info.get("loose_dylibs"), 1, 1 << 30)
+    if not names and loose is None:
+        return ""
+    what = ", ".join(names)
+    extra = f"{loose} extra .dylib file{'s' if loose != 1 else ''}" if loose is not None else ""
+    if names:
+        what = e(clip(what, 120)) + (f", {extra}" if extra else "")
+        head = f"⚠️ <b>Already contains:</b> {what}"
+    else:
+        head = f"⚠️ <b>Already contains {extra}</b>"
+    return (f"{head} — <i>patching an already-patched app can break it. Use the original .ipa if you "
+            "have it.</i>")
 
 
 def item_cmd(it) -> Optional[str]:
@@ -548,6 +640,9 @@ def _home(ctx: Ctx, tag: str, notice) -> tuple[str, InlineKeyboardMarkup]:
         n_ext = info.get("n_ext") if isinstance(info.get("n_ext"), int) else 0
         watch = " · includes a Watch app" if info.get("has_watch") is True else ""
         head.append(f"🧩 {_n(n_ext, 'extension')}{watch}")
+        already = _already_line(info)
+        if already:
+            head.append(already)
     elif not s.get("ipa"):  # the .ipa is still arriving: nothing has been read yet
         head = [f"📥 <b>Receiving</b> <code>{_short(s.get('ipa_name') or 'app.ipa', 100)}</code>",
                 f"<i>{_mb(s.get('ipa_size'))} MB — large apps take a moment.</i>"]
@@ -583,6 +678,7 @@ def _home(ctx: Ctx, tag: str, notice) -> tuple[str, InlineKeyboardMarkup]:
         start = _btn("⏬ Receiving…", tag, "p:h")
     n_lib = len(_library(ctx))
     lib = [_btn(f"📚 Library ({n_lib})", tag, "p:b")] if n_lib else []
+    lib.append(_btn(f"⭐ Presets ({len(_presets(ctx))})", tag, "p:s"))
     kb = _kb([[_btn("⚙️ Options", tag, "p:o"), _btn("✏️ Name & icon", tag, "p:d")],
               [_btn(f"📎 Add-ons ({_n_addons(ctx)})", tag, "p:f"), _btn("🧪 Advanced", tag, "p:a")],
               lib, [start], [_btn("🗑 Discard", tag, "x")]])
@@ -614,7 +710,7 @@ def _opts_view(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
         rows += [[_toggle(tag, "w", o)], [_toggle(tag, "s", o), _toggle(tag, "q", o)]]
     rows += [[_toggle(tag, "u", o), _toggle(tag, "d", o)],
              [_toggle(tag, "p", o), _toggle(tag, "gm", o)], [_toggle(tag, "fs", o), _toggle(tag, "lg", o)],
-             [_btn("⬅️ Back", tag, "p:h")]]
+             [_btn("⭐ Save as preset", tag, "ps")], [_btn("⬅️ Back", tag, "p:h")]]
     return text, _kb(rows)
 
 
@@ -706,6 +802,8 @@ def prompt_code(key) -> Optional[str]:
         return key
     return _PROMPT_CODES.get(key) if isinstance(key, str) else None
 
+
+PRESET_PROMPT = "preset"  # View('prompt', prompt_key=PRESET_PROMPT): the preset name prompt
 
 RENAME_RULE = ("2–20 characters: lowercase letters, digits or _, starting with a letter. "
                "Not one of the bot's own commands, and not one another item already uses.")
@@ -809,6 +907,68 @@ def _library_view(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
         text = f"{head}\n\n<i>Nothing saved yet — tap 💾 next to an add-on to keep it.</i>"
     rows.append([_btn("⬅️ Back", tag, "p:h")])
     return text, _kb(rows)
+
+
+def _presets_view(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
+    items = _presets(ctx)
+    default = ctx.default_preset if isinstance(ctx.default_preset, str) else None
+    head = f"⭐ <b>Your presets</b> ({len(items)} of {MAX_PRESETS})"
+    foot = ("<i>Tap ⭐ to apply one to this job, ☆ to make it your default (applied to every new "
+            ".ipa; ★ marks it, tap ★ again to turn that off), ✏️ to rename its command, 🗑 to delete "
+            "it. A preset is applied by itself to the apps it was saved for.</i>")
+    rows = []
+    if items:
+        lines = []
+        for i, p in enumerate(items, 1):
+            star = "★ " if p["id"] == default else ""
+            lines.append(f"{i}. {star}{_cmd_html(p)}<b>{_short(_preset_name(p), PRESET_NAME_MAX)}</b> — "
+                         f"<i>{e(clip(preset_summary(p, ctx.library), 240))}</i>")
+        lines = fit_lines(lines, TARGET_TEXT - ulen(head) - ulen(foot) - 4)
+        text = "\n".join([head, ""] + lines + ["", foot])
+        for p in items:
+            is_def = p["id"] == default
+            rows.append([_btn(f"⭐ {_mid(_preset_name(p), PRESET_NAME_MAX)}", tag, f"pa:{p['id']}"),
+                         _btn("★" if is_def else "☆", tag, f"pd:{p['id']}"),
+                         _btn("✏️", tag, f"pr:{p['id']}"), _btn("🗑", tag, f"px:{p['id']}")])
+    else:
+        text = (f"{head}\n\n<i>No presets yet — set up a job, then tap</i> ⚙️ <b>Options</b> → "
+                "⭐ <b>Save as preset</b>.")
+    rows.append([_btn("⬅️ Back", tag, "p:h")])
+    return text, _kb(rows)
+
+
+PRESET_NAME_RULE = f"1–{PRESET_NAME_MAX} characters."
+
+
+def _preset_name_prompt(ctx: Ctx, tag: str, error) -> tuple[str, InlineKeyboardMarkup]:
+    """The 'name your preset' prompt: what will be saved, and the rule."""
+    o, info = _opts(ctx), _info(ctx)
+    lines = ["⭐ <b>Save as preset</b>"]
+    if error:
+        lines.append(_notice_html(error))
+    changes = ", ".join(_change_plain(o)) or "no changes"
+    lines += [f"Options: <i>{e(clip(changes, 600))}</i>",
+              "Add-ons: <i>the ones in your 📚 Library (save the others there first)</i>"]
+    if info.get("bundle_id"):
+        lines.append(f"Applied by itself to <code>{_short(info['bundle_id'], 64)}</code> next time.")
+    lines += ["", "Send a name for it.", f"<i>{e(PRESET_NAME_RULE)}</i>"]
+    return "\n".join(lines), _kb([[_btn("⬅️ Back", tag, "p:o")]])
+
+
+def _preset_rename(ctx: Ctx, tag: str, pid, error) -> tuple[str, InlineKeyboardMarkup]:
+    """The rename prompt of preset pid's command (a stale or junk id says the preset is gone)."""
+    p = next((x for x in _presets(ctx) if x["id"] == pid), None) if isinstance(pid, str) else None
+    lines = ["✏️ <b>Rename a preset's command</b>"]
+    if error:
+        lines.append(_notice_html(error))
+    if p is None:
+        lines += ["", "<i>That preset no longer exists.</i>"]
+    else:
+        c = item_cmd(p)
+        now = f"<code>/{c}</code>" if c else "<i>none yet</i>"
+        lines += [f"⭐ <b>{_short(_preset_name(p), PRESET_NAME_MAX)}</b>", f"Now: {now}", "",
+                  "Send the new command name.", f"<i>{e(RENAME_RULE)}</i>"]
+    return "\n".join(lines), _kb([[_btn("⬅️ Back", tag, "p:s")]])
 
 
 def again_kb(tag: str) -> InlineKeyboardMarkup:
@@ -929,6 +1089,160 @@ def _stage_lines(ctx: Ctx) -> list[str]:
     return [f"{m} {label}" for m, label in zip(marks, labels)]
 
 
+# ---------- checks after patching (status['warnings'] of a done job) ----------
+
+MAX_WARNINGS = 20
+# code -> (title, why: plain, hint: HTML). Display order is the order here; unknown codes come last.
+CHECKS = {
+    "missing_dep": ("Missing library", "a file it needs isn't in the app, so it will likely crash on launch",
+                    "Add the missing .dylib or .framework too — it usually comes with the tweak."),
+    "jb_path": ("Jailbreak-only path", "it loads a file that only exists on jailbroken devices, so it "
+                "likely won't load", "Look for a version of the tweak made for sideloading "
+                "(non-jailbroken devices)."),
+    "no_arm64": ("No arm64 code", "it can't run on an iPhone or iPad", "Get the iOS (arm64) build of this tweak."),
+    "encrypted": ("Encrypted framework", "it won't load until it's decrypted", "Patch a decrypted .ipa."),
+    "arm64e": ("arm64e code", "it may not load on iOS 26",
+               "Tap 🔁 Patch again, turn on <i>Thin to arm64</i> in ⚙️ Options, then start."),
+    "missing_weak": ("Missing optional library", "usually fine, but a feature may not work",
+                     "Add it too if something doesn't work."),
+    "dup": ("Already in the app", "it was already in the app and was replaced",
+            "If this app was patched before, patch the original .ipa instead."),
+}
+_OTHER_CHECK = ("Check", "something looked unusual", "If the app misbehaves, try again with fewer add-ons.")
+# detail of an arm64e warning for a file with no plain arm64 slice (worker/preflight.ARM64E_ONLY):
+# Thin can't fix that file, so its tip differs.
+ARM64E_ONLY = "no arm64 build"
+ARM64E_ONLY_TIP = "Thin can't fix this file: get an arm64 build of this tweak."
+
+
+def _group_tip(code: str, group: list[dict]) -> str:
+    """The 💡 tip (HTML) for one group of checks: an arm64e group whose files all lack an arm64
+    build gets the arm64-build tip, a mixed one both tips; every other group its CHECKS tip."""
+    tip = CHECKS.get(code, _OTHER_CHECK)[2]
+    if code != "arm64e":
+        return tip
+    only = [w.get("detail") == ARM64E_ONLY for w in group]
+    if all(only):
+        return ARM64E_ONLY_TIP
+    if any(only):
+        return f"{tip} {ARM64E_ONLY_TIP.replace('this file', 'files with no arm64 build')}"
+    return tip
+
+
+def check_hint(code) -> str:
+    """HTML hint for a check code (status['warnings'][i]['code']); a generic one for unknown codes."""
+    return CHECKS.get(code, _OTHER_CHECK)[2] if isinstance(code, str) else _OTHER_CHECK[2]
+
+
+def warnings_of(status) -> list[dict]:
+    """status['warnings'], whitelisted: at most MAX_WARNINGS dicts {code, name, detail} of raw strings
+    (name and detail clipped to 60 characters; escape at render time)."""
+    w = (status or {}).get("warnings") if isinstance(status, dict) else None
+    out = []
+    for x in w if isinstance(w, list) else []:
+        if not isinstance(x, dict):
+            continue
+        code = x.get("code") if isinstance(x.get("code"), str) and x.get("code") in CHECKS else "other"
+        name = _mid(x.get("name"), 60).strip() if isinstance(x.get("name"), str) else ""
+        detail = _mid(x.get("detail"), 60).strip() if isinstance(x.get("detail"), str) else ""
+        out.append({"code": code, "name": name or "a file", "detail": detail})
+        if len(out) >= MAX_WARNINGS:
+            break
+    return out
+
+
+def _check_item(w: dict) -> str:
+    """One warning as an HTML bullet."""
+    name, detail, code = f"<code>{e(w['name'])}</code>", w["detail"], w["code"]
+    d = f"<code>{e(detail)}</code>" if detail else ""
+    if code in ("missing_dep", "missing_weak") and d:
+        return f"• {name} needs {d}"
+    if code == "jb_path" and d:
+        return f"• {name} loads {d}"
+    return f"• {name}" + (f" — {d}" if d else "")
+
+
+def _checks_head(n: int) -> str:
+    return f"⚠️ <b>{n} check{'s' if n != 1 else ''} to look at</b>"
+
+
+def _grouped(ws: list[dict]) -> list[tuple[str, list[dict]]]:
+    order = list(CHECKS) + ["other"]
+    groups: dict = {}
+    for w in ws:
+        groups.setdefault(w["code"], []).append(w)
+    return [(c, groups[c]) for c in order if c in groups]
+
+
+def _more_checks(k: int) -> str:
+    return f"<i>…and {k} more check{'s' if k != 1 else ''}</i>"
+
+
+def _fit_checks(ws: list[dict], room: int) -> list[str]:
+    """The grouped check lines (title, items, 💡 tip per group) within room, cut by check, not by
+    line: whole groups while they fit, then the first group that doesn't fit keeps its title and as
+    many items as fit (its tip too if there is room), and '…and k more checks' counts the hidden
+    checks. A title is never shown without at least one of its items. [] when nothing fits."""
+    blocks = []
+    for code, group in _grouped(ws):
+        title, why, _tip = CHECKS.get(code, _OTHER_CHECK)
+        blocks.append((f"<b>{e(title)}</b> — <i>{e(why)}.</i>", [_check_item(w) for w in group],
+                       f"💡 {_group_tip(code, group)}"))
+
+    def size(ls: list[str]) -> int:
+        return sum(ulen(x) for x in ls) + max(len(ls) - 1, 0)
+
+    every = [x for t, items, tip in blocks for x in (t, *items, tip)]
+    if size(every) <= room:
+        return every
+    room -= ulen(_more_checks(len(ws))) + 1  # the marker always follows a cut
+    kept: list[str] = []
+    shown = 0
+    for title, items, tip in blocks:
+        whole = [title, *items, tip]
+        if size(kept + whole) <= room:
+            kept += whole
+            shown += len(items)
+            continue
+        part = None
+        for j in range(len(items) - 1, 0, -1):  # fewer items, tip kept
+            if size(kept + [title, *items[:j], tip]) <= room:
+                part, shown_j = [title, *items[:j], tip], j
+                break
+        if part is None:
+            for j in range(len(items), 0, -1):  # no room for the tip
+                if size(kept + [title, *items[:j]]) <= room:
+                    part, shown_j = [title, *items[:j]], j
+                    break
+        if part is not None:
+            kept, shown = kept + part, shown + shown_j
+        break
+    if room < 0 or not kept:
+        return []
+    return kept + [_more_checks(len(ws) - shown)]
+
+
+def _checks_html(ws: list[dict], budget: int) -> str:
+    """'⚠️ N checks to look at' and the grouped list in an expandable blockquote, within budget."""
+    if not ws:
+        return ""
+    head = _checks_head(len(ws))
+    wrap = ("<blockquote expandable>", "</blockquote>")
+    room = budget - ulen(head) - 1 - ulen(wrap[0]) - ulen(wrap[1])
+    kept = _fit_checks(ws, room) if room > 0 else []
+    if not kept:
+        return head if ulen(head) <= budget else ""
+    return f"{head}\n{wrap[0]}{chr(10).join(kept)}{wrap[1]}"
+
+
+def _checks_plain(ws: list[dict]) -> str:
+    """'Missing library: a.dylib, b.dylib; arm64e code: c.dylib' (plain, for the caption)."""
+    out = []
+    for code, group in _grouped(ws):
+        out.append(f"{CHECKS.get(code, _OTHER_CHECK)[0]}: {', '.join(w['name'] for w in group)}")
+    return "; ".join(out)
+
+
 def _download(ctx: Ctx) -> Optional[tuple[int, int]]:
     """(got, total) bytes from ctx.download when valid (total > 0), got clamped to total."""
     d = ctx.download
@@ -963,10 +1277,16 @@ def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
         text, kb = _files(ctx, tag)
     elif name == "library":
         text, kb = _library_view(ctx, tag)
-    elif name == "prompt":
+    elif name == "prompt" and view.prompt_key != PRESET_PROMPT:
         text, kb = _prompt(ctx, tag, view.prompt_key, view.error)
     elif name == "rename":
         text, kb = _rename_prompt(ctx, tag, view.prompt_key, view.error)
+    elif name == "presets":
+        text, kb = _presets_view(ctx, tag)
+    elif name == "preset_name" or (name == "prompt" and view.prompt_key == PRESET_PROMPT):
+        text, kb = _preset_name_prompt(ctx, tag, view.error)
+    elif name == "preset_rename":
+        text, kb = _preset_rename(ctx, tag, view.prompt_key, view.error)
     elif name == "discard":
         n = _n_addons(ctx)
         also = f" and {_n(n, 'add-on')}" if n else ""
@@ -1025,6 +1345,9 @@ def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
         took = f" in {_dur(el)}" if el is not None else ""
         text = (f"✅ <b>Done</b>{took}\n"
                 f"📦 <code>{e(out_name(ctx.spec))}</code> · {_mb(st.get('size'))} MB — it's right below.")
+        checks = _checks_html(warnings_of(st), TARGET_TEXT - ulen(text) - 2)
+        if checks:
+            text += f"\n\n{checks}"
         kb = again_kb(tag)
     elif name == "failed":
         text = _failed(ctx)
@@ -1058,20 +1381,29 @@ def caption(ctx: Ctx) -> str:
     head += f"\n{_mb(s.get('ipa_size'))} MB → {_mb(st.get('size'))} MB"
     if el is not None:
         head += f" · ⏱ {_dur(el)}"
+    ws = warnings_of(st)
+    if ws:
+        head += f"\n{_checks_head(len(ws))} — <i>the panel has the details.</i>"
     names = ", ".join(n for n, _ in _addons(ctx)) or "none"
     changes = ", ".join(_change_plain(o)) or "none"
+    checks = _checks_plain(ws)
     pre, mid, post = "\n<blockquote expandable><b>Add-ons</b>: ", "\n<b>Changes</b>: ", "</blockquote>"
-    room = MAX_CAPTION - ulen(head) - ulen(pre) - ulen(mid) - ulen(post)
-    if room >= 40:
-        b_ch = min(ulen(e(changes)), room // 2)
-        b_names = room - b_ch
-        n_html, c_html = e(clip(names, b_names)), e(clip(changes, b_ch))
-        # give the unused part of the names budget back to the changes
-        c_html = e(clip(changes, room - ulen(n_html)))
-        text = f"{head}{pre}{n_html}{mid}{c_html}{post}"
+    ck = "\n<b>Checks</b>: " if checks else ""
+    room = MAX_CAPTION - ulen(head) - ulen(pre) - ulen(mid) - ulen(ck) - ulen(post)
+    if room >= (60 if checks else 40):
+        # checks get up to a third, changes up to half of the rest, names the remainder; then the
+        # unused part of each budget is given back (names -> changes -> checks)
+        b_ck = min(ulen(e(checks)), room // 3) if checks else 0
+        b_ch = min(ulen(e(changes)), (room - b_ck) // 2)
+        n_html = e(clip(names, room - b_ck - b_ch))
+        c_html = e(clip(changes, room - b_ck - ulen(n_html)))
+        k_html = e(clip(checks, room - ulen(n_html) - ulen(c_html))) if checks else ""
+        text = f"{head}{pre}{n_html}{mid}{c_html}{ck}{k_html}{post}"
         if ulen(text) <= MAX_CAPTION:
             return text
-    return head if ulen(head) <= MAX_CAPTION else f"✅ <b>{_short(_display(ctx), 64)}</b>"
+    if ulen(head) <= MAX_CAPTION:
+        return head
+    return f"✅ <b>{_short(_display(ctx), 64)}</b>"
 
 
 _HINTS = {
@@ -1092,8 +1424,14 @@ _DEFAULT_HINT = "A tweak may not match this app version. Try again with fewer ad
 
 
 def hint(reason) -> str:
-    """HTML hint for a worker reason code (ok, timeout, too_big, rejected, encrypted, oom, ...)."""
-    return _HINTS.get(reason, _DEFAULT_HINT) if isinstance(reason, str) else _DEFAULT_HINT
+    """HTML hint for a worker reason code (ok, timeout, too_big, rejected, encrypted, oom, ...), or
+    for a check code (missing_dep, jb_path, arm64e, ...). 'encrypted' is both: it gives the failure
+    hint here; check_hint('encrypted') gives the check's."""
+    if not isinstance(reason, str):
+        return _DEFAULT_HINT
+    if reason in _HINTS:
+        return _HINTS[reason]
+    return CHECKS[reason][2] if reason in CHECKS else _DEFAULT_HINT
 
 
 _ADDED_WHAT = {"l": "Info.plist merge", "plist": "Info.plist merge",
@@ -1141,6 +1479,13 @@ def notice(kind: str, /, **kw) -> Html:
     cmd_not_started (a command message that would have started did not; after the other notices)
     cmd_waiting (a starting command message waits for files)   cmd_still_receiving (it gave up)
     saved: cmd= (the item's command, shown with the how-to)   more: n= ('…and n more')
+    preset_saved: name=, cmd=, replaced= (bool), bundle= (the app it is remembered for, or None),
+      not_saved= (add-on file names that are not in the library, so not saved)
+    preset_applied: name=, why= None | 'bundle' | 'default', missing= (names, or a count, of its
+      library items that are gone or couldn't be fetched)
+    preset_default: name=, on= (bool)   preset_deleted: name=   preset_full: max_items=
+    preset_bad_name: input=   preset_empty (nothing to save)   preset_renamed: cmd=, name=
+    (a preset command's rename errors use cmd_bad / cmd_reserved / cmd_taken)
     """
     name = _short(kw.get("name") or "file", 100)
     if kind in ("added", "replaced"):
@@ -1215,10 +1560,12 @@ def notice(kind: str, /, **kw) -> Html:
         typed = _cmds_html([kw.get("input")], show=1)  # '/name' as a command
         if kind == "cmd_reserved":
             return Html(f"⚠️ {typed} <i>is one of the bot's own commands — pick another name.</i>")
-        return Html(f"⚠️ {typed} <i>is already used by another item in your library — pick another "
-                    "name.</i>")
+        return Html(f"⚠️ {typed} <i>is already used by another item or preset in your library — pick "
+                    "another name.</i>")
     if kind == "cmd_renamed":
         return Html(f"✏️ <i>Renamed:</i> {_cmds_html([kw.get('cmd')])} <i>now adds</i> <code>{name}</code>")
+    if kind.startswith("preset_"):
+        return _preset_notice(kind, kw)
     cmd_list = _cmds_html(kw.get("cmds", kw.get("names")))
     if kind == "cmd_applied":
         return Html(f"✅ <i>Applied</i> {cmd_list} <i>to your current job.</i>")
@@ -1242,6 +1589,66 @@ def notice(kind: str, /, **kw) -> Html:
     raise ValueError(f"unknown notice {kind!r}")
 
 
+def _name_list(names, show: int = 5) -> str:
+    """'<code>a.deb</code>, <code>b.dylib</code> and 2 more' for raw (untrusted) names."""
+    names = [n for n in _names(names) if isinstance(n, str) and _clean(n).strip()]
+    shown = ", ".join(f"<code>{e(_mid(n, 40))}</code>" for n in names[:show])
+    return shown + (f" and {len(names) - show} more" if len(names) > show else "")
+
+
+def _preset_notice(kind: str, kw: dict) -> Html:
+    pname = f"<b>{_short(' '.join(_clean(kw.get('name') or 'preset').split()) or 'preset', PRESET_NAME_MAX)}</b>"
+    if kind == "preset_saved":
+        older = " <i>(replaced the older one)</i>" if kw.get("replaced") is True else ""
+        cmd = kw.get("cmd")
+        use = (f" — {_cmds_html([cmd], show=1)} <i>applies it</i>"
+               if cmds.is_valid(cmd) and cmd not in cmds.RESERVED else "")
+        lines = [f"⭐ <i>Saved preset</i> {pname}{older}{use}"]
+        bundle = kw.get("bundle")
+        if isinstance(bundle, str) and bundle.strip():
+            lines.append(f"<i>It's applied by itself to</i> <code>{_short(bundle, 64)}</code> "
+                         "<i>next time.</i>")
+        skipped = _name_list(kw.get("not_saved"))
+        if skipped:
+            lines.append(f"⚠️ <i>Not saved:</i> {skipped} — <i>save them to</i> 📚 <i>first.</i>")
+        return Html("\n".join(lines))
+    if kind == "preset_applied":
+        why = kw.get("why")
+        if why == "default":
+            line = f"⭐ <i>Applied your default preset</i> {pname}"
+        elif why == "bundle":
+            line = f"⭐ <i>Applied</i> {pname} — <i>your preset for this game</i>"
+        else:
+            line = f"⭐ <i>Applied</i> {pname}"
+        missing = kw.get("missing")
+        if isinstance(missing, int) and not isinstance(missing, bool):
+            if missing > 0:
+                line += f"\n⚠️ <i>{_n(missing, 'add-on')} of it couldn't be added — save them to</i> 📚 <i>again.</i>"
+        else:
+            gone = _name_list(missing)
+            if gone:
+                line += f"\n⚠️ <i>Couldn't add</i> {gone} — <i>save them to</i> 📚 <i>again.</i>"
+        return Html(line)
+    if kind == "preset_default":
+        if kw.get("on") is True:
+            return Html(f"★ {pname} <i>is now your default — applied to every new .ipa.</i>")
+        return Html(f"☆ {pname} <i>is no longer your default.</i>")
+    if kind == "preset_deleted":
+        return Html(f"🗑 <i>Deleted preset</i> {pname}")
+    if kind == "preset_full":
+        return Html(f"⚠️ <i>You have {e(kw.get('max_items') or MAX_PRESETS)} presets — the limit. Delete "
+                    "one in</i> ⭐ <b>Presets</b> <i>first.</i>")
+    if kind == "preset_bad_name":
+        typed = e(clip(_clean(kw.get("input") or "").strip(), 40))
+        return Html(f"⚠️ <code>{typed}</code> <i>won't work: a preset name is {e(PRESET_NAME_RULE)}</i>"
+                    if typed else f"⚠️ <i>A preset name is {e(PRESET_NAME_RULE)}</i>")
+    if kind == "preset_empty":
+        return Html("⚠️ <i>Nothing to save yet — pick options or add tweaks from</i> 📚 <i>first.</i>")
+    if kind == "preset_renamed":
+        return Html(f"✏️ <i>Renamed:</i> {_cmds_html([kw.get('cmd')])} <i>now applies</i> {pname}")
+    raise ValueError(f"unknown notice {kind!r}")
+
+
 HOWTO = "↩️ Reply to an .ipa with /igg /thin — combine as many as you like."
 
 
@@ -1252,10 +1659,12 @@ def howto(example=None) -> str:
     return e(HOWTO)
 
 
-def library_listing(library) -> str:
-    """The /library reply (HTML, no keyboard): the owner's library commands, the option commands and
-    the how-to. library: the same item dicts as Ctx.library; file ids are never read."""
+def library_listing(library, presets=None) -> str:
+    """The /library reply (HTML, no keyboard): the owner's library commands, preset commands, the
+    option commands and the how-to. library: the same item dicts as Ctx.library; presets: as
+    Ctx.presets; file ids are never read."""
     items = _library(Ctx(library=library if isinstance(library, list) else []))
+    pres = _presets(Ctx(presets=presets if isinstance(presets, list) else []))
     head = f"📚 <b>Your commands</b> ({len(items)} of {MAX_LIBRARY} library items)"
     if items:
         lib = []
@@ -1270,10 +1679,25 @@ def library_listing(library) -> str:
     first = next((item_cmd(it) for it in items if item_cmd(it)), None)
     foot = [howto(first),
             "<i>With a job open, send them without replying; add /go to start it. "
-            "Tap ✏️ in 📚 Library to rename a command.</i>"]
-    fixed = ulen(head) + sum(ulen(x) + 1 for x in opts + foot) + 6
+            "Tap ✏️ in 📚 Library or ⭐ Presets to rename a command.</i>"]
+    pre: list[str] = []
+    if pres:
+        pre = []
+        for p in pres:
+            c = item_cmd(p)
+            what = (f"<b>{_short(_preset_name(p), PRESET_NAME_MAX)}</b> — "
+                    f"<i>{e(clip(preset_summary(p, library), 160))}</i>")
+            pre.append(f"/{c} — {what}" if c else f"<i>(no command)</i> {what}")
+    fixed = ulen(head) + sum(ulen(x) + 1 for x in opts + foot) + 10
+    if pre:
+        p_head = f"⭐ <b>Presets</b> ({len(pres)} of {MAX_PRESETS})"
+        fixed += ulen(p_head) + 1
+        # the library keeps at least half of the room; the presets take what they need of the rest
+        p_budget = max((TARGET_TEXT - fixed) // 2, TARGET_TEXT - fixed - sum(ulen(x) + 1 for x in lib))
+        pre = [p_head] + fit_lines(pre, p_budget)
+        fixed += sum(ulen(x) + 1 for x in pre[1:])
     lib = fit_lines(lib, TARGET_TEXT - fixed)
-    return "\n".join([head, ""] + lib + [""] + opts + [""] + foot)
+    return "\n".join([head, ""] + lib + [""] + (pre + [""] if pre else []) + opts + [""] + foot)
 
 
 
@@ -1339,6 +1763,8 @@ LIB_STALE_ALERT = "⌛ That item is no longer in your library."
 LIB_SAVE_FAILED_ALERT = "⚠️ Couldn't save that to your library. Try again later."
 LIB_NO_SOURCE_ALERT = "⚠️ Couldn't save that to your library — send the file again first."
 LIB_UPDATE_FAILED_ALERT = "⚠️ Couldn't update your library. Try again later."
+PRESET_STALE_ALERT = "⌛ That preset no longer exists."
+PRESET_UPDATE_FAILED_ALERT = "⚠️ Couldn't update your presets. Try again later."
 RB_UNKNOWN_ALERT = "Couldn't read the app's bundle ID — type one instead."
 ALREADY_QUEUED_TOAST = "✅ Already queued"
 ALREADY_RUNNING_TOAST = "🛠 Already patching — settings are locked."
@@ -1346,6 +1772,13 @@ NOTHING_TO_CANCEL = "🤷 Nothing to cancel."
 SEND_IPA_FIRST = "📦 Send the <code>.ipa</code> first — then add tweaks to it."
 ALREADY_BUSY = "⏳ You already have a job in progress. Wait for it, or /cancel it."
 DONE_ABOVE = "✅ <b>Done</b> — your app is above."
+
+
+def done_above(ctx: Ctx) -> str:
+    """The last-resort Done message (no panel edit worked): DONE_ABOVE, plus the checks when the
+    worker left any (the caption says the details are here)."""
+    checks = _checks_html(warnings_of(ctx.status), TARGET_TEXT - ulen(DONE_ABOVE) - 2)
+    return f"{DONE_ABOVE}\n\n{checks}" if checks else DONE_ABOVE
 UPLOAD_FAILED = ("⚠️ <b>Patched, but the file couldn't be sent.</b>\n"
                  "<i>It may be too big for Telegram — try Compression 9 (smaller file) or fewer add-ons.</i>")
 

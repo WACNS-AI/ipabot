@@ -27,7 +27,7 @@ os.environ["JOBS_DIR"] = JOBS
 os.environ.setdefault("JOB_TIMEOUT_SEC", "300")
 
 from common import jobqueue as jq  # noqa: E402
-from worker import run  # noqa: E402
+from worker import preflight, run  # noqa: E402
 
 EXTRAS = "/opt/cyan/cyan/extras"
 TOOLS = "/opt/cyan/cyan/tools/Linux/aarch64"
@@ -143,6 +143,13 @@ def result(job: jq.Job, case: str):
         check(type(job.status.get("unpacked_mb")) is int, f"{case}: unpacked_mb is an integer")
         check("stage" not in job.status and "progress" not in job.status,
               f"{case}: no stage or progress left in the final status")
+        warnings = job.status.get("warnings")
+        check(isinstance(warnings, list) and len(warnings) <= preflight.MAX_WARNINGS
+              and all(isinstance(w, dict) and set(w) == {"code", "name", "detail"}
+                      and w["code"] in preflight.CODES for w in warnings),
+              f"{case}: warnings is a list of {{code, name, detail}}")
+        for w in warnings or []:  # fixture names only (no user files here)
+            print(f"   WARNING {case}: {w.get('code')} {w.get('name')!r} {w.get('detail')!r}", flush=True)
     return job.state, (zipfile.ZipFile(out) if os.path.isfile(out) else None)
 
 
@@ -159,6 +166,48 @@ def check_thumb(job: jq.Job, case: str) -> None:
     print(f"   THUMB {case}: {dims[0]}x{dims[1]} {size} bytes", flush=True)
     check(fmt == "JPEG" and size <= 200 * 1024 and max(dims) <= 320,
           f"{case}: thumbnail is a JPEG within 320 px and 200 KB")
+
+
+def describe(label: str, data: bytes) -> None:
+    """Print a fixture binary's slices, dependencies and rpaths (our own parser), for the CI log."""
+    slices = preflight.parse_macho(data) or []
+    print(f"   FIXTURE {label}: {len(data)} bytes, slices={[s.arch for s in slices]}", flush=True)
+    ms = preflight.main_slice(slices)
+    if ms is not None:
+        print(f"   FIXTURE {label}: deps={ms.deps} rpaths={ms.rpaths} cryptid={ms.cryptid}", flush=True)
+
+
+def arm64_slice(data: bytes) -> bytes:
+    """The fixture's arm64 slice as a thin file (an arm64e-only fixture is relabelled arm64)."""
+    from test_preflight import set_subtype, thin_slice
+    try:
+        return thin_slice(data, "arm64")
+    except ValueError:
+        return set_subtype(thin_slice(data, "arm64e"), 0)
+
+
+def with_missing_dep(thin: bytes, dep: str) -> bytes:
+    """The thin dylib plus a load command for `dep` (in the header padding; LIEF when no room)."""
+    from test_preflight import add_dylib_load
+    out = add_dylib_load(thin, dep)
+    if out is not None:
+        return out
+    import lief
+    tmp = os.path.join(ROOT, "lief-in.dylib")
+    with open(tmp, "wb") as f:
+        f.write(thin)
+    b = lief.parse(tmp)
+    b.add_library(dep)
+    b.write(tmp + ".out")
+    with open(tmp + ".out", "rb") as f:
+        out = f.read()
+    os.remove(tmp)
+    os.remove(tmp + ".out")
+    return out
+
+
+def warning_codes(job: jq.Job) -> list:
+    return [(w.get("code"), w.get("name"), w.get("detail")) for w in job.status.get("warnings") or []]
 
 
 def load_commands(z: zipfile.ZipFile) -> list[str]:
@@ -182,6 +231,11 @@ def main() -> None:
         p = subprocess.run([f"{TOOLS}/{tool}"] + (["-info", MAIN_BIN] if tool == "lipo" else []),
                            capture_output=True, text=True)
         check("error while loading shared libraries" not in (p.stdout + p.stderr), f"{tool} starts")
+
+    print("== fixtures", flush=True)
+    for label, path in (("main", MAIN_BIN), ("dylib", DYLIB)):
+        with open(path, "rb") as f:
+            describe(label, f.read())
 
     print("== job 1: dylib + every common option", flush=True)
     job = new_job(options={"name": "Patched", "version": "2.0", "bundle_id": "com.example.patched",
@@ -311,6 +365,68 @@ def main() -> None:
         check("ipabotgame" in schemes, "the user's other plist keys still merged")
     check_thumb(job, "job 6")
 
+    print("== job 7: injected dylib needs a library that is not in the app -> missing_dep", flush=True)
+    with open(DYLIB, "rb") as f:
+        arm = arm64_slice(f.read())
+    needs = with_missing_dep(arm, "@rpath/Missing.framework/Missing")
+    describe("needs", needs)
+    parsed = preflight.main_slice(preflight.parse_macho(needs) or [])
+    check(parsed is not None and ("@rpath/Missing.framework/Missing", False) in parsed.deps,
+          "fixture: the extra load command is there")
+    job = new_job(options={"thin": True})
+    with open(job.p("in", "Needs.dylib"), "wb") as f:
+        f.write(needs)
+    job.spec["files"] = ["Needs.dylib"]
+    job.save_spec()
+    run.process(job)
+    state, z = result(job, "job 7")
+    check(state == jq.DONE, "job 7 done (a check never fails a job)")
+    check(any(c == "missing_dep" and n.endswith("Needs.dylib") and "Missing.framework" in d
+              for c, n, d in warning_codes(job)), "job 7: missing_dep for Needs.dylib")
+
+    print("== job 8: fat arm64 + arm64e dylib with Thin off -> arm64e", flush=True)
+    from test_preflight import ARM64E_SUB, fat_macho, set_subtype
+    fat = fat_macho([arm, set_subtype(arm, ARM64E_SUB)])
+    check([s.arch for s in preflight.parse_macho(fat) or []] == ["arm64", "arm64e"],
+          "fixture: fat file has arm64 and arm64e slices")
+    job = new_job(options={})
+    with open(job.p("in", "Fat.dylib"), "wb") as f:
+        f.write(fat)
+    job.spec["files"] = ["Fat.dylib"]
+    job.save_spec()
+    run.process(job)
+    state, z = result(job, "job 8")
+    check(state == jq.DONE, "job 8 done")
+    check(any(c == "arm64e" and n.endswith("Fat.dylib") for c, n, _ in warning_codes(job)),
+          "job 8: arm64e for Fat.dylib")
+
+    print("== job 8e: arm64e-only dylib with Thin on -> arm64e (Thin can't thin it)", flush=True)
+    only_e = set_subtype(arm, ARM64E_SUB)
+    check([s.arch for s in preflight.parse_macho(only_e) or []] == ["arm64e"],
+          "fixture: arm64e-only file")
+    job = new_job(options={"thin": True})
+    with open(job.p("in", "OnlyE.dylib"), "wb") as f:
+        f.write(only_e)
+    job.spec["files"] = ["OnlyE.dylib"]
+    job.save_spec()
+    run.process(job)
+    state, z = result(job, "job 8e")
+    check(state == jq.DONE, "job 8e done")
+    check(any(c == "arm64e" and n.endswith("OnlyE.dylib") and d == preflight.ARM64E_ONLY
+              for c, n, d in warning_codes(job)), "job 8e: arm64e (no arm64 build) for OnlyE.dylib")
+
+    print("== job 9: a clean job adds no warnings", flush=True)
+    job = new_job(options={"name": "Clean"})
+    # The test app's main binary is a cyan fixture; whatever it carries itself is the baseline.
+    baseline, complete = preflight.scan(job.p("in", "app.ipa"))
+    print(f"   baseline: {[(w['code'], w['name'], w['detail']) for w in baseline]}", flush=True)
+    check(complete and all(w["name"] == "Test" for w in baseline),
+          "job 9: the baseline only concerns the fixture main binary")
+    run.process(job)
+    state, z = result(job, "job 9")
+    check(state == jq.DONE, "job 9 done")
+    check(job.status.get("warnings") == baseline, "job 9: no warnings beyond the baseline")
+
     print("== job 4: hostile .ipa is rejected before cyan", flush=True)
     job = jq.create(JOBS, 1, 1)
     with zipfile.ZipFile(job.p("in", "app.ipa"), "w") as z:
@@ -322,6 +438,7 @@ def main() -> None:
     job.reload()
     show_timings("job 4", job)
     check(job.state == jq.FAILED and job.status.get("error") == "rejected before patching", "traversal rejected")
+    check("warnings" not in job.status, "a failed job has no warnings")
     check(job.status.get("reason") == "rejected" and "check" in (job.status.get("timings") or {})
           and "progress" not in job.status, "rejected job has reason and check time, no progress")
 

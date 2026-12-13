@@ -43,8 +43,26 @@ def lib_items(hostile: str = "", n: int = 20) -> list:
     return items + [{"id": "ZZZ", "name": "bad id"}, "not a dict"]
 
 
+def preset_items(hostile: str = "", n: int = 10) -> list:
+    """A full set of presets with long (or hostile) names, every option on, malformed entries."""
+    items = [{"id": f"{0xabc000 + i:06x}", "name": ((hostile or "P") * 40)[:30] + f"{i:02d}",
+              "cmd": ("p" + "y" * 17 + f"{i:02d}") if i % 3 else (hostile or None),
+              "options": all_on_options(name=(hostile or "N") * 64), "file_id": FAKE_FILE_ID,
+              "items": [f"{j:06x}" for j in range(20)] + ["ZZZ", 5, FAKE_FILE_ID],
+              "bundles": [(hostile or "b") * 150] * 30, "created": 1.0} for i in range(n)]
+    return items + [{"id": "ZZZ", "name": "bad id"}, "not a dict", {"id": None}]
+
+
+def warning_items(hostile: str = "", n: int = 25) -> list:
+    """More warnings than shown, with every code, unknown codes, long and hostile fields, junk."""
+    codes = list(ui.CHECKS) + ["what<ever>", None, 5]
+    out = [{"code": codes[i % len(codes)], "name": ((hostile or "W") * 200) + f"{i}.dylib",
+            "detail": "@rpath/" + (hostile or "d") * 200} for i in range(n)]
+    return ["junk", None, {"code": "dup"}, {"code": "dup", "name": 5, "detail": ["x"]}] + out
+
+
 def max_ctx(hostile: str = "", long_amp: bool = False) -> "ui.Ctx":
-    """20 add-ons with 100-character names, every option on, a 20x300 log."""
+    """20 add-ons with 100-character names, every option on, a 20x300 log, 10 presets, 20+ warnings."""
     files, cyan = [], []
     for i in range(20):
         base = (hostile or "x") * 100
@@ -55,23 +73,25 @@ def max_ctx(hostile: str = "", long_amp: bool = False) -> "ui.Ctx":
         "ipa": "app.ipa", "ipa_name": (hostile or "A") * 100 + ".ipa", "ipa_size": 1536 * 1024 * 1024,
         "info": {"name": (hostile or "N") * 64, "bundle_id": (hostile or "b") * 64,
                  "version": (hostile or "1") * 64, "build": (hostile or "9") * 64,
-                 "min_os": (hostile or "1") * 64, "n_ext": 12, "has_watch": True},
+                 "min_os": (hostile or "1") * 64, "n_ext": 12, "has_watch": True,
+                 "known": [(hostile or "K") * 200 + ".framework"] * 3 + ["iGameGod.framework", 5, None],
+                 "loose_dylibs": 7},
         "files": files, "cyan": cyan, "icon": "icon.png", "plist": "merge.plist",
         "entitlements": "app.entitlements", "options": all_on_options(),
     }
     status = {"state": "failed", "started": 1000.0, "finished": 1600.0, "size": 900 * 1024 * 1024,
               "error": (hostile or "E") * 400, "reason": "encrypted",
-              "log": [(fill[:300]) for _ in range(20)]}
+              "log": [(fill[:300]) for _ in range(20)], "warnings": warning_items(hostile)}
     sizes = {n: 123456789 for n in files + cyan}
     limits = {"max_upload_mb": 1536, "max_unpacked_mb": 4096, "timeout_min": 10, "max_files": 20,
               "max_queue": 3, "ttl_min": 60}
     return ui.Ctx(job_id=JOB_ID, spec=spec, status=status, file_sizes=sizes, limits=limits,
                   queue_pos=2, queue_total=3, now=1300.0, pending=False, plist_keys=512, ent_keys=40,
-                  library=lib_items(hostile))
+                  library=lib_items(hostile), presets=preset_items(hostile), default_preset="abc001")
 
 
-VIEW_NAMES = ("home", "opts", "adv", "details", "files", "library", "discard", "again", "receiving", "queued", "running",
-              "cancelling", "kill", "uploading", "done", "failed", "cancelled")
+VIEW_NAMES = ("home", "opts", "adv", "details", "files", "library", "presets", "preset_name", "discard", "again",
+              "receiving", "queued", "running", "cancelling", "kill", "uploading", "done", "failed", "cancelled")
 PROMPT_KEYS = ("n", "v", "b", "m", "k", "l", "x", "name", "min_os", "entitlements")
 
 
@@ -91,6 +111,13 @@ def every_view(ctx):
         for err in (None, ui.notice("cmd_bad", input=EVIL * 30), EVIL * 100):
             t, kb = ui.render(ui.View("rename", prompt_key=lib_id, error=err, notice=EVIL * 50), ctx)
             out.append((f"rename:{lib_id}", t, kb))
+    for pid in ("abc001", "abc000", "abcdef", None):  # abcdef: not a preset
+        for err in (None, ui.notice("cmd_taken", input=EVIL * 30), EVIL * 100):
+            t, kb = ui.render(ui.View("preset_rename", prompt_key=pid, error=err, notice=EVIL * 50), ctx)
+            out.append((f"preset_rename:{pid}", t, kb))
+    for err in (None, ui.notice("preset_bad_name", input=EVIL * 30), EVIL * 100):
+        t, kb = ui.render(ui.View("prompt", prompt_key=ui.PRESET_PROMPT, error=err, notice=EVIL * 50), ctx)
+        out.append(("prompt:preset", t, kb))
     return out
 
 
@@ -177,10 +204,14 @@ class Limits(unittest.TestCase):
         cap = ui.caption(ctx)
         self.assertIn("<blockquote expandable>", cap)
         self.assertLessEqual(len(cap), ui.MAX_CAPTION)
+        self.assertIn("<b>Checks</b>: Missing library: ", cap)
         ctx.spec["files"], ctx.spec["cyan"] = ["a.dylib"], []
+        ctx.status["warnings"] = []
         cap = ui.caption(ctx)
         self.assertIn("a.dylib", cap)
         self.assertIn("Compression 9", cap)
+        self.assertNotIn("to look at", cap)
+        self.assertNotIn("<b>Checks</b>", cap)
 
     def test_failed_log_is_fitted_and_escaped(self):
         ctx = max_ctx()
@@ -238,7 +269,7 @@ class Callbacks(unittest.TestCase):
                         self.assertTrue(ui.valid_args(verb, args, n_items))
                         seen.add(verb)
         self.assertTrue({"p", "t", "v", "u", "clr", "rm", "c", "go", "x", "x!", "k", "k!", "ra", "ra!",
-                         "sv", "lb", "lr", "lc", "rb"} <= seen, seen)
+                         "sv", "lb", "lr", "lc", "rb", "ps", "pa", "pd", "px", "pr"} <= seen, seen)
 
     def test_rm_binds_name(self):
         ctx = max_ctx()
@@ -285,6 +316,8 @@ class Callbacks(unittest.TestCase):
                "A1B2C3:go", "a1b2c3:go\n", "a1b2c3:go:1", "a1b2c3:zz", "a1b2c3:p", "a1b2c3:p:z",
                "a1b2c3:c:5", "a1b2c3:c:06", "a1b2c3:t:s:2", "a1b2c3:v:z", "a1b2c3:u:n", "a1b2c3:clr:q",
                "a1b2c3:k!:1", "a1b2c3:x!!", "", "a1b2c3:", "a" * 65, "a1b2c3:go" + " " * 56,
+               "a1b2c3:ps:1", "a1b2c3:pa", "a1b2c3:pa:abc", "a1b2c3:pd:ABCDEF", "a1b2c3:px:abcdef:1",
+               "a1b2c3:pr:abcdeg", "a1b2c3:pa:abcdef0", "a1b2c3:p:t",
                None, 5, b"a1b2c3:go"]
         for d in bad:
             with self.subTest(data=d):
@@ -302,6 +335,12 @@ class Callbacks(unittest.TestCase):
         self.assertEqual(ui.parse_cb("a1b2c3:t:i:1"), ("a1b2c3", "t", ["i", "1"]))
         self.assertEqual(ui.parse_cb("a1b2c3:c:0"), ("a1b2c3", "c", ["0"]))
         self.assertEqual(ui.parse_cb("a1b2c3:clr:k"), ("a1b2c3", "clr", ["k"]))
+        self.assertEqual(ui.parse_cb("a1b2c3:p:s"), ("a1b2c3", "p", ["s"]))
+        self.assertEqual(ui.parse_cb("a1b2c3:ps"), ("a1b2c3", "ps", []))
+        for verb in ("pa", "pd", "px", "pr"):
+            self.assertEqual(ui.parse_cb(f"a1b2c3:{verb}:0f9e8d"), ("a1b2c3", verb, ["0f9e8d"]))
+            self.assertTrue(ui.valid_args(verb, ["0f9e8d"], 0))
+            self.assertFalse(ui.valid_args(verb, ["0f9e8"], 0))
         self.assertEqual(ui.tag_of(JOB_ID), TAG)
 
 
@@ -1347,6 +1386,440 @@ class Commands(unittest.TestCase):
             tag, verb, args = ui.parse_cb(d)
             self.assertEqual((tag, verb), (TAG, "lc"))
             self.assertTrue(ui.valid_args(verb, args, 0))
+
+
+
+def plain_spec(**kw):
+    spec = {"ipa": "app.ipa", "ipa_name": "Game.ipa", "ipa_size": 5 * 1024 * 1024,
+            "info": {"name": "Game", "bundle_id": "com.example.game", "n_ext": 0},
+            "files": [], "cyan": [], "options": {}}
+    spec.update(kw)
+    return spec
+
+
+@unittest.skipUnless(HAVE_AIOGRAM, "aiogram is not installed")
+class Checks(unittest.TestCase):
+    """Pre-flight: the 'already contains' card line and the checks on Done and in the caption."""
+
+    def ctx(self, warnings=None, **info):
+        spec = plain_spec()
+        spec["info"].update(info)
+        st = {"state": "done", "started": 1.0, "finished": 61.0, "size": 4 * ui.MB}
+        if warnings is not None:
+            st["warnings"] = warnings
+        return ui.Ctx(job_id=JOB_ID, spec=spec, status=st)
+
+    def test_card_line(self):
+        text, _ = ui.render(ui.View("home"), self.ctx(known=["iGameGod.framework", "iGameGodLoader.dylib",
+                                                             "CydiaSubstrate.framework", "iGameGod"]))
+        line = next(x for x in text.split("\n") if "Already contains" in x)
+        self.assertIn("iGameGod, iGameGodLoader, CydiaSubstrate", line)
+        self.assertEqual(line.count("iGameGod,"), 1)  # deduplicated
+        self.assertIn("patching an already-patched app can break it", line)
+        self.assertIn("Use the original .ipa if you have it.", line)
+        text, _ = ui.render(ui.View("home"), self.ctx(known=["Cephei.framework"], loose_dylibs=2))
+        self.assertIn("Cephei, 2 extra .dylib files", text)
+        text, _ = ui.render(ui.View("home"), self.ctx(known=[], loose_dylibs=1))
+        self.assertIn("Already contains 1 extra .dylib file</b>", text)
+        for info in ({}, {"known": []}, {"known": "iGameGod"}, {"known": [5, None, ""]},
+                     {"loose_dylibs": 0}, {"loose_dylibs": True}, {"loose_dylibs": "3"}):
+            text, _ = ui.render(ui.View("home"), self.ctx(**info))
+            with self.subTest(info=repr(info)):
+                self.assertNotIn("Already contains", text)
+
+    def test_card_line_hostile(self):
+        for hostile in (EVIL, "&", "\U0001F600"):
+            text, _ = ui.render(ui.View("home"), self.ctx(known=[hostile * 300 + ".framework"] * 20,
+                                                          loose_dylibs=10 ** 6))
+            with self.subTest(hostile=hostile.encode("unicode_escape").decode("ascii")):
+                check_html(self, text, "card")
+                line = next(x for x in text.split("\n") if "Already contains" in x)
+                self.assertLess(ui.ulen(line), 400)
+
+    def test_done_without_warnings_is_unchanged(self):
+        for w in (None, [], "junk", [None, "x", 5]):
+            text, kb = ui.render(ui.View("done"), self.ctx(warnings=w))
+            with self.subTest(w=repr(w)):
+                self.assertNotIn("check", text.lower())
+                self.assertNotIn("blockquote", text)
+                self.assertEqual(callbacks(kb), [f"{TAG}:ra"])
+
+    def test_done_lists_checks(self):
+        ws = [{"code": "missing_dep", "name": "Tweak.dylib", "detail": "@rpath/libfoo.dylib"},
+              {"code": "missing_weak", "name": "Tweak.dylib", "detail": "@rpath/libbar.dylib"},
+              {"code": "jb_path", "name": "Tweak.dylib", "detail": "/Library/Frameworks/X.framework/X"},
+              {"code": "arm64e", "name": "Frameworks/Y.dylib", "detail": ""},
+              {"code": "dup", "name": "CydiaSubstrate.framework", "detail": ""},
+              {"code": "encrypted", "name": "Z.framework", "detail": ""},
+              {"code": "no_arm64", "name": "Old.dylib"},
+              {"code": "missing_dep", "name": "Other.dylib", "detail": "@rpath/libfoo.dylib"}]
+        text, _ = ui.render(ui.View("done"), self.ctx(warnings=ws))
+        check_html(self, text, "done")
+        self.assertIn("⚠️ <b>8 checks to look at</b>\n<blockquote expandable>", text)
+        self.assertIn("<code>Tweak.dylib</code> needs <code>@rpath/libfoo.dylib</code>", text)
+        self.assertIn("<code>Tweak.dylib</code> loads <code>/Library/Frameworks/X.framework/X</code>", text)
+        for code, (title, _why, tip) in ui.CHECKS.items():
+            with self.subTest(code=code):
+                self.assertIn(f"<b>{ui.e(title)}</b>", text)
+                self.assertIn(tip, text)
+                self.assertEqual(ui.check_hint(code), tip)
+        # grouped: one title per code, in CHECKS order
+        self.assertEqual(text.count("<b>Missing library</b>"), 1)
+        self.assertLess(text.index("Missing library</b>"), text.index("arm64e code</b>"))
+        self.assertIn("Thin to arm64", ui.check_hint("arm64e"))
+        text, _ = ui.render(ui.View("done"), self.ctx(warnings=ws[:1]))
+        self.assertIn("⚠️ <b>1 check to look at</b>", text)
+        text, _ = ui.render(ui.View("done"), self.ctx(warnings=[{"code": "new_one", "name": "A"}]))
+        self.assertIn("<b>Check</b>", text)
+        self.assertIn("<code>A</code>", text)
+
+    def test_arm64e_only_tip(self):
+        thin_tip = ui.CHECKS["arm64e"][2]
+        only = {"code": "arm64e", "name": "Frameworks/X.dylib", "detail": ui.ARM64E_ONLY}
+        fat = {"code": "arm64e", "name": "Frameworks/Y.dylib", "detail": ""}
+        text, _ = ui.render(ui.View("done"), self.ctx(warnings=[only]))
+        check_html(self, text, "done")
+        self.assertIn("<code>Frameworks/X.dylib</code> — <code>no arm64 build</code>", text)
+        self.assertIn(f"💡 {ui.ARM64E_ONLY_TIP}", text)
+        self.assertNotIn("Thin to arm64", text)
+        text, _ = ui.render(ui.View("done"), self.ctx(warnings=[fat]))
+        self.assertIn(f"💡 {thin_tip}", text)
+        self.assertNotIn("Thin can't fix", text)
+        text, _ = ui.render(ui.View("done"), self.ctx(warnings=[fat, only]))
+        check_html(self, text, "done")
+        self.assertIn(thin_tip, text)
+        self.assertIn("Thin can't fix files with no arm64 build", text)
+        # the bot's copy of the worker's detail string stays in step
+        try:
+            from worker import preflight
+        except ImportError:  # pragma: no cover
+            return
+        self.assertEqual(ui.ARM64E_ONLY, preflight.ARM64E_ONLY)
+
+    def test_cut_checks_by_check_not_by_line(self):
+        # escape-heavy names: not all 20 checks fit, so the list is cut per check
+        codes = list(ui.CHECKS)
+        ws = [{"code": codes[i % len(codes)], "name": "&<" * 30, "detail": "&<" * 30} for i in range(20)]
+        text, _ = ui.render(ui.View("done"), self.ctx(warnings=ws))
+        self.assertLessEqual(ui.ulen(text), ui.MAX_TEXT)
+        check_html(self, text, "done")
+        self.assertIn("20 checks to look at", text)
+        quote = text.split("<blockquote expandable>", 1)[1].split("</blockquote>", 1)[0]
+        lines = quote.split("\n")
+        m = re.fullmatch(r"<i>…and (\d+) more checks?</i>", lines[-1])
+        self.assertIsNotNone(m, lines[-1])
+        shown = sum(1 for x in lines if x.startswith("• "))
+        self.assertGreater(shown, 0)
+        self.assertEqual(shown + int(m.group(1)), 20)
+        # every title shown is followed by at least one of its items
+        titles = {f"<b>{ui.e(t)}</b>" for t, _w, _h in list(ui.CHECKS.values()) + [ui._OTHER_CHECK]}
+        for i, x in enumerate(lines[:-1]):
+            if any(x.startswith(t + " — ") for t in titles):
+                with self.subTest(title=x):
+                    self.assertTrue(lines[i + 1].startswith("• "))
+        # nothing hidden: no marker
+        text, _ = ui.render(ui.View("done"), self.ctx(warnings=ws[:3]))
+        self.assertNotIn("more check", text)
+        self.assertEqual(ui._more_checks(1), "<i>…and 1 more check</i>")
+
+    def test_fit_checks_small_rooms(self):
+        ws = [{"code": "dup", "name": "a" * 50, "detail": ""}, {"code": "dup", "name": "b" * 50, "detail": ""},
+              {"code": "arm64e", "name": "c", "detail": ""}]
+        every = ui._fit_checks(ws, 10 ** 6)
+        for room in range(0, sum(ui.ulen(x) + 1 for x in every) + 2):
+            kept = ui._fit_checks(ws, room)
+            with self.subTest(room=room):
+                self.assertLessEqual(sum(ui.ulen(x) for x in kept) + max(len(kept) - 1, 0), room)
+                if kept and kept != every:
+                    shown = sum(1 for x in kept if x.startswith("• "))
+                    self.assertGreater(shown, 0)
+                    self.assertEqual(kept[-1], ui._more_checks(3 - shown))
+
+    def test_hint_answers_check_codes(self):
+        self.assertIn("Ignore encryption check", ui.hint("encrypted"))  # the failure reason wins
+        self.assertIn("decrypted", ui.check_hint("encrypted"))
+        self.assertEqual(ui.hint("missing_dep"), ui.CHECKS["missing_dep"][2])
+        self.assertEqual(ui.check_hint(None), ui.check_hint("nope"))
+
+    def test_warnings_whitelist(self):
+        ws = ui.warnings_of({"warnings": warning_items(EVIL, n=40)})
+        self.assertEqual(len(ws), ui.MAX_WARNINGS)
+        for w in ws:
+            self.assertEqual(set(w), {"code", "name", "detail"})
+            self.assertIn(w["code"], list(ui.CHECKS) + ["other"])
+            self.assertLessEqual(len(w["name"]), 60)
+            self.assertLessEqual(len(w["detail"]), 60)
+        self.assertEqual(ui.warnings_of({"warnings": [{"code": "dup", "name": 5}]})[0]["name"], "a file")
+        for st in (None, {}, {"warnings": "x"}, {"warnings": {"a": 1}}, "junk"):
+            self.assertEqual(ui.warnings_of(st), [])
+
+    def test_twenty_hostile_warnings_fit(self):
+        for hostile in ("", EVIL, "&", "<", "\U0001F600"):
+            ctx = max_ctx(hostile)
+            ctx.status["state"] = "done"
+            text, _ = ui.render(ui.View("done", notice=EVIL * 50), ctx)
+            cap = ui.caption(ctx)
+            with self.subTest(hostile=hostile.encode("unicode_escape").decode("ascii")):
+                self.assertLessEqual(ui.ulen(text), ui.MAX_TEXT)
+                check_html(self, text, "done")
+                self.assertIn("20 checks to look at", text)
+                self.assertLessEqual(ui.ulen(cap), ui.MAX_CAPTION)
+                check_html(self, cap, "caption")
+                self.assertIn("20 checks to look at", cap)
+
+    def test_caption_checks(self):
+        ws = [{"code": "arm64e", "name": "Y.dylib"}, {"code": "missing_dep", "name": "T.dylib",
+                                                       "detail": "@rpath/a.dylib"}]
+        cap = ui.caption(self.ctx(warnings=ws))
+        check_html(self, cap, "caption")
+        self.assertIn("⚠️ <b>2 checks to look at</b>", cap)
+        self.assertIn("<b>Checks</b>: Missing library: T.dylib; arm64e code: Y.dylib</blockquote>", cap)
+        cap0 = ui.caption(self.ctx(warnings=[]))
+        self.assertNotIn("Checks", cap0)
+        self.assertEqual(cap0, ui.caption(self.ctx()))
+
+    def test_done_above_carries_the_checks(self):
+        # the last-resort message when no panel edit worked: the caption points at these details
+        for w in (None, [], "junk"):
+            self.assertEqual(ui.done_above(self.ctx(warnings=w)), ui.DONE_ABOVE)
+        text = ui.done_above(self.ctx(warnings=[{"code": "arm64e", "name": "Y.dylib"}]))
+        self.assertTrue(text.startswith(ui.DONE_ABOVE + "\n\n"))
+        self.assertIn("1 check to look at", text)
+        for hostile in ("", EVIL, "&", "\U0001F600"):
+            ctx = max_ctx(hostile)
+            text = ui.done_above(ctx)
+            with self.subTest(hostile=hostile.encode("unicode_escape").decode("ascii")):
+                self.assertLessEqual(ui.ulen(text), ui.MAX_TEXT)
+                check_html(self, text, "done_above")
+                self.assertIn("20 checks to look at", text)
+
+
+@unittest.skipUnless(HAVE_AIOGRAM, "aiogram is not installed")
+class Presets(unittest.TestCase):
+    """Presets: the home button, Save in Options, the presets view, prompts, notices, /library."""
+
+    def lib(self):
+        return [{"id": "00ab12", "name": "iGameGod.deb", "kind": "tweak", "size": 2 * ui.MB, "cmd": "igg",
+                 "file_id": FAKE_FILE_ID}]
+
+    def presets(self):
+        return [{"id": "0a0a0a", "name": "Game  setup", "cmd": "gamer", "file_id": FAKE_FILE_ID,
+                 "options": {"thin": True, "promotion": True, "bogus": 1},
+                 "items": ["00ab12", "ffffff"], "bundles": ["com.example.game"], "created": 1.0},
+                {"id": "0b0b0b", "name": "Plain", "options": {}, "items": [], "bundles": []}]
+
+    def ctx(self, presets=None, default=None, **spec):
+        return ui.Ctx(job_id=JOB_ID, spec=plain_spec(**spec), library=self.lib(),
+                      presets=self.presets() if presets is None else presets, default_preset=default)
+
+    def test_home_button(self):
+        for presets, label in ((None, "⭐ Presets (2)"), ([], "⭐ Presets (0)"),
+                               (preset_items(EVIL), "⭐ Presets (10)")):
+            _, kb = ui.render(ui.View("home"), self.ctx(presets=presets))
+            btn = {b.text: b.callback_data for row in kb.inline_keyboard for b in row}
+            with self.subTest(n=label[-3:-1]):
+                self.assertEqual(btn.get(label), f"{TAG}:p:s")
+
+    def test_save_in_options(self):
+        _, kb = ui.render(ui.View("opts"), self.ctx())
+        btn = {b.text: b.callback_data for row in kb.inline_keyboard for b in row}
+        self.assertEqual(btn["⭐ Save as preset"], f"{TAG}:ps")
+        self.assertEqual(kb.inline_keyboard[-1][0].callback_data, f"{TAG}:p:h")
+
+    def test_presets_view(self):
+        text, kb = ui.render(ui.View("presets"), self.ctx(default="0a0a0a"))
+        check_html(self, text, "presets")
+        self.assertIn("⭐ <b>Your presets</b> (2 of 10)", text)
+        self.assertIn("1. ★ <b>/gamer</b> <b>Game setup</b> — <i>Thin to arm64, 120 Hz (ProMotion) · "
+                      "2 add-ons: iGameGod.deb · for 1 app</i>", text)
+        self.assertIn("2. <b>Plain</b> — <i>no changes</i>", text)
+        self.assertNotIn(FAKE_FILE_ID, text)
+        self.assertEqual([[b.callback_data for b in row] for row in kb.inline_keyboard],
+                         [[f"{TAG}:pa:0a0a0a", f"{TAG}:pd:0a0a0a", f"{TAG}:pr:0a0a0a", f"{TAG}:px:0a0a0a"],
+                          [f"{TAG}:pa:0b0b0b", f"{TAG}:pd:0b0b0b", f"{TAG}:pr:0b0b0b", f"{TAG}:px:0b0b0b"],
+                          [f"{TAG}:p:h"]])
+        self.assertEqual([b.text for b in kb.inline_keyboard[0]], ["⭐ Game setup", "★", "✏️", "🗑"])
+        self.assertEqual(kb.inline_keyboard[1][1].text, "☆")
+        text, kb = ui.render(ui.View("presets"), self.ctx(presets=[None, {"id": "x"}]))
+        self.assertIn("No presets yet", text)
+        self.assertIn("Save as preset", text)
+        self.assertEqual(callbacks(kb), [f"{TAG}:p:h"])
+
+    def test_presets_view_limits(self):
+        for hostile in ("", EVIL, "&", "\U0001F600"):
+            ctx = max_ctx(hostile)
+            text, kb = ui.render(ui.View("presets", notice=EVIL * 50), ctx)
+            with self.subTest(hostile=hostile.encode("unicode_escape").decode("ascii")):
+                self.assertLessEqual(ui.ulen(text), ui.MAX_TEXT)
+                check_html(self, text, "presets")
+                self.assertNotIn(FAKE_FILE_ID, text)
+                self.assertEqual(len(kb.inline_keyboard), 11)  # 10 presets (junk dropped) + Back
+                for d in callbacks(kb):
+                    self.assertLessEqual(len(d.encode("utf-8")), 64)
+                    self.assertIsNotNone(ui.parse_cb(d))
+                for row in kb.inline_keyboard:
+                    self.assertLessEqual(len(row[0].text), 2 + ui.PRESET_NAME_MAX)
+
+    def test_preset_buttons_tell_presets_apart(self):
+        # names up to PRESET_NAME_MAX are shown whole, so two that share their start differ
+        ps = [{"id": "0c0c0c", "name": "Free Fire no recoil v1", "options": {}, "items": [], "bundles": []},
+              {"id": "0d0d0d", "name": "Free Fire no recoil v2", "options": {}, "items": [], "bundles": []},
+              {"id": "0e0e0e", "name": "X" * ui.PRESET_NAME_MAX, "options": {}, "items": [], "bundles": []}]
+        _, kb = ui.render(ui.View("presets"), self.ctx(presets=ps))
+        labels = [row[0].text for row in kb.inline_keyboard[:3]]
+        self.assertEqual(labels, ["⭐ Free Fire no recoil v1", "⭐ Free Fire no recoil v2",
+                                  "⭐ " + "X" * ui.PRESET_NAME_MAX])
+        # a longer stored name is cut in the middle: its distinguishing end is kept
+        ps = [{"id": "0c0c0c", "name": "A" * 40 + " v1", "options": {}, "items": [], "bundles": []},
+              {"id": "0d0d0d", "name": "A" * 40 + " v2", "options": {}, "items": [], "bundles": []}]
+        _, kb = ui.render(ui.View("presets"), self.ctx(presets=ps))
+        a, b = kb.inline_keyboard[0][0].text, kb.inline_keyboard[1][0].text
+        self.assertNotEqual(a, b)
+        self.assertTrue(a.endswith("v1") and b.endswith("v2"))
+        self.assertLessEqual(len(a), 2 + ui.PRESET_NAME_MAX)
+
+    def test_presets_footer_matches_the_star_buttons(self):
+        text, kb = ui.render(ui.View("presets"), self.ctx())  # no default: every row shows ☆
+        self.assertEqual({row[1].text for row in kb.inline_keyboard[:-1]}, {"☆"})
+        self.assertIn("☆ to make it your default", text)
+        self.assertNotIn("★ to make it your default", text)
+        self.assertIn("tap ★ again to turn that off", text)
+
+    def test_name_prompt(self):
+        ctx = self.ctx(options={"thin": True})
+        a = ui.render(ui.View("preset_name"), ctx)
+        b = ui.render(ui.View("prompt", prompt_key=ui.PRESET_PROMPT), ctx)
+        self.assertEqual(a[0], b[0])
+        text, kb = a
+        check_html(self, text, "name prompt")
+        self.assertIn("⭐ <b>Save as preset</b>", text)
+        self.assertIn("Options: <i>Thin to arm64</i>", text)
+        self.assertIn("<code>com.example.game</code>", text)
+        self.assertIn("Send a name for it.", text)
+        self.assertIn("1–24 characters", text)
+        self.assertEqual(callbacks(kb), [f"{TAG}:p:o"])
+        self.assertIsNone(ui.prompt_code(ui.PRESET_PROMPT))  # never mistaken for a value prompt
+        err = ui.notice("preset_bad_name", input=EVIL * 10)
+        text, _ = ui.render(ui.View("preset_name", error=err), ctx)
+        check_html(self, text, "name prompt error")
+        self.assertIn(err, text)
+
+    def test_rename_prompt(self):
+        ctx = self.ctx()
+        text, kb = ui.render(ui.View("preset_rename", prompt_key="0a0a0a"), ctx)
+        check_html(self, text, "rename")
+        self.assertIn("✏️ <b>Rename a preset's command</b>", text)
+        self.assertIn("⭐ <b>Game setup</b>", text)
+        self.assertIn("Now: <code>/gamer</code>", text)
+        self.assertIn("Send the new command name.", text)
+        self.assertEqual(callbacks(kb), [f"{TAG}:p:s"])
+        text, _ = ui.render(ui.View("preset_rename", prompt_key="0b0b0b"), ctx)
+        self.assertIn("Now: <i>none yet</i>", text)
+        for key in ("ffffff", None, "", "<b>", 5):
+            text, kb = ui.render(ui.View("preset_rename", prompt_key=key, error=EVIL), ctx)
+            with self.subTest(key=repr(key)):
+                check_html(self, text, "rename missing")
+                self.assertIn("no longer exists", text)
+                self.assertEqual(callbacks(kb), [f"{TAG}:p:s"])
+
+    def test_clean_name(self):
+        self.assertEqual(ui.clean_preset_name("  My   game\t setup "), "My game setup")
+        self.assertEqual(ui.clean_preset_name("x" * 24), "x" * 24)
+        self.assertEqual(ui.clean_preset_name("a\u202eb"), "ab")
+        for bad in ("", "   ", "x" * 25, None, 5, "\u202e\x00"):
+            with self.subTest(bad=repr(bad)):
+                self.assertIsNone(ui.clean_preset_name(bad))
+
+    def test_summary(self):
+        p = self.presets()[0]
+        self.assertEqual(ui.preset_summary(p, self.lib()),
+                         "Thin to arm64, 120 Hz (ProMotion) · 2 add-ons: iGameGod.deb · for 1 app")
+        self.assertEqual(ui.preset_summary(p), "Thin to arm64, 120 Hz (ProMotion) · 2 add-ons · for 1 app")
+        p["labels"] = {"ffffff": "Kept.dylib", "00ab12": "Old name.deb"}
+        self.assertEqual(ui.preset_summary(p, self.lib()),
+                         "Thin to arm64, 120 Hz (ProMotion) · 2 add-ons: iGameGod.deb, Kept.dylib · for 1 app")
+        p["labels"] = {"ffffff": EVIL * 50}
+        self.assertLess(len(ui.preset_summary(p, [])), 200)
+        for junk in (None, "x", {}, {"options": "x", "items": "y", "bundles": 5, "labels": 5}):
+            self.assertEqual(ui.preset_summary(junk), "no changes")
+
+    def test_notices(self):
+        n = ui.notice
+        t = n("preset_saved", name="Game", cmd="game", bundle="com.example.game",
+              not_saved=["a.deb", "b.dylib"])
+        self.assertIn("⭐ <i>Saved preset</i> <b>Game</b> — <code>/game</code> <i>applies it</i>", t)
+        self.assertIn("<code>com.example.game</code>", t)
+        self.assertIn("<i>Not saved:</i> <code>a.deb</code>, <code>b.dylib</code> — <i>save them to</i> 📚", t)
+        t = n("preset_saved", name="Game", cmd="thin", replaced=True)
+        self.assertNotIn("/thin", t)  # a reserved name is never offered
+        self.assertIn("replaced the older one", t)
+        self.assertNotIn("Not saved", t)
+        self.assertEqual(n("preset_applied", name="Game"), "⭐ <i>Applied</i> <b>Game</b>")
+        self.assertEqual(n("preset_applied", name="Game", why="bundle"),
+                         "⭐ <i>Applied</i> <b>Game</b> — <i>your preset for this game</i>")
+        self.assertEqual(n("preset_applied", name="Game", why="default"),
+                         "⭐ <i>Applied your default preset</i> <b>Game</b>")
+        self.assertIn("<i>Couldn't add</i> <code>a.deb</code>", n("preset_applied", name="G", missing=["a.deb"]))
+        self.assertIn("1 add-on of it couldn't be added", n("preset_applied", name="G", missing=1))
+        self.assertNotIn("⚠️", n("preset_applied", name="G", missing=0))
+        self.assertIn("is now your default", n("preset_default", name="G", on=True))
+        self.assertIn("no longer your default", n("preset_default", name="G", on=False))
+        self.assertEqual(n("preset_deleted", name="G"), "🗑 <i>Deleted preset</i> <b>G</b>")
+        self.assertIn("10 presets", n("preset_full", max_items=10))
+        self.assertIn("1–24 characters", n("preset_bad_name", input=""))
+        self.assertIn("<code>xx</code>", n("preset_bad_name", input="xx"))
+        self.assertIn("Nothing to save", n("preset_empty"))
+        self.assertEqual(n("preset_renamed", cmd="aim", name="G"),
+                         "✏️ <i>Renamed:</i> <code>/aim</code> <i>now applies</i> <b>G</b>")
+        self.assertIn("or preset", n("cmd_taken", input="igg"))
+        with self.assertRaises(ValueError):
+            n("preset_nope")
+
+    def test_notices_hostile(self):
+        many = [EVIL * 30] * 30
+        for kind, kw in (("preset_saved", dict(name=EVIL * 30, cmd=EVIL, bundle=EVIL * 60, not_saved=many)),
+                         ("preset_applied", dict(name=EVIL * 30, why=EVIL, missing=many)),
+                         ("preset_default", dict(name=EVIL * 30, on=True)),
+                         ("preset_deleted", dict(name=EVIL * 30)),
+                         ("preset_full", dict(max_items=EVIL)),
+                         ("preset_bad_name", dict(input=EVIL * 30)),
+                         ("preset_renamed", dict(cmd=EVIL * 30, name=EVIL * 30))):
+            t = ui.notice(kind, **kw)
+            with self.subTest(kind=kind):
+                self.assertIsInstance(t, ui.Html)
+                check_html(self, t, kind)
+                self.assertLess(ui.ulen(t), 1200)
+                text, _ = ui.render(ui.View("home", notice=t), max_ctx(EVIL))
+                self.assertLessEqual(ui.ulen(text), ui.MAX_TEXT)
+
+    def test_alerts_plain(self):
+        for a in (ui.PRESET_STALE_ALERT, ui.PRESET_UPDATE_FAILED_ALERT):
+            self.assertNotIn("<", a)
+            self.assertLessEqual(len(a), 200)
+
+    def test_listing(self):
+        t = ui.library_listing(self.lib(), self.presets())
+        check_html(self, t, "listing")
+        self.assertIn("⭐ <b>Presets</b> (2 of 10)", t)
+        self.assertIn("/gamer — <b>Game setup</b> — <i>Thin to arm64, 120 Hz (ProMotion) · 2 add-ons: "
+                      "iGameGod.deb · for 1 app</i>", t)
+        self.assertIn("<i>(no command)</i> <b>Plain</b>", t)
+        self.assertLess(t.index("/igg — "), t.index("⭐ <b>Presets</b>"))
+        self.assertLess(t.index("⭐ <b>Presets</b>"), t.index("⚙️ <b>Options</b>"))
+        self.assertNotIn(FAKE_FILE_ID, t)
+        self.assertNotIn("⭐ <b>Presets</b>", ui.library_listing(self.lib()))
+        self.assertEqual(ui.library_listing(self.lib()), ui.library_listing(self.lib(), []))
+
+    def test_listing_limits(self):
+        for hostile in ("", EVIL, "&", "\U0001F600"):
+            t = ui.library_listing(lib_items(hostile), preset_items(hostile))
+            with self.subTest(hostile=hostile.encode("unicode_escape").decode("ascii")):
+                self.assertLessEqual(ui.ulen(t), ui.MAX_TEXT)
+                check_html(self, t, "listing")
+                self.assertNotIn(FAKE_FILE_ID, t)
+                self.assertIn("(10 of 10)", t)
+                self.assertIn("/noglass", t)
+                self.assertIn("combine as many as you like", t)
 
 
 if __name__ == "__main__":

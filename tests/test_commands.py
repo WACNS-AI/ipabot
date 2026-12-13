@@ -46,6 +46,28 @@ class DeriveTest(unittest.TestCase):
         self.assertEqual(got, base[:18] + "10")
 
 
+class DerivePresetTest(unittest.TestCase):
+    def test_names(self):
+        self.assertEqual(cmd.derive_preset("Free Fire"), "freefire")
+        self.assertEqual(cmd.derive_preset("PUBG 2"), "pubg2")
+        self.assertEqual(cmd.derive_preset("2048 Game"), "game")
+        self.assertEqual(cmd.derive_preset("iGameGod setup"), "igamegodsetup")  # no file-name rules
+        self.assertEqual(cmd.derive_preset("A very long preset name x"), "averylongpresetnamex")
+
+    def test_fallback(self):
+        for name in ("", "x", "123", "\u0644\u0639\u0628\u0629", "!!", None):
+            self.assertEqual(cmd.derive_preset(name), "preset", repr(name))
+
+    def test_unique_and_not_reserved(self):
+        self.assertEqual(cmd.derive_preset("Thin"), "thin2")
+        self.assertEqual(cmd.derive_preset("Go"), "go2")
+        self.assertEqual(cmd.derive_preset("igg", ["igg"]), "igg2")  # a library command is taken
+        self.assertEqual(cmd.derive_preset("", ["preset", "preset2"]), "preset3")
+        got = cmd.derive_preset("Supercalifragilisticexpialidocious", ["supercalifragilistic"])
+        self.assertEqual(got, "supercalifragilisti2")
+        self.assertTrue(cmd.is_valid(got))
+
+
 class ReservedTest(unittest.TestCase):
     def test_reserved(self):
         for name in ("start", "help", "status", "cancel", "library", "go", "thin", "noext", "noenc",

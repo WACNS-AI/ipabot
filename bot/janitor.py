@@ -1,6 +1,7 @@
 """Disk clean-up: old job folders, Patch again recipes and the local Bot API server's file cache.
 
-The tweak library (<jobs>/.library) is never swept: it holds what each user chose to keep.
+The tweak library (<jobs>/.library) and the presets (<jobs>/.presets) are never swept: they hold
+what each user chose to keep.
 """
 
 from __future__ import annotations
@@ -21,6 +22,9 @@ RECIPE_TTL = 7 * 86400
 # <jobs>/.library/<uid>.json: each user's saved tweaks (Telegram file ids). Kept until the user
 # removes an item; sweep_jobs never touches the folder.
 LIBRARY = ".library"
+# <jobs>/.presets/<uid>.json: each user's saved option presets (no file ids). Kept until the user
+# deletes a preset; sweep_jobs never touches the folder.
+PRESETS = ".presets"
 
 # Folders the local Bot API server keeps downloaded and uploaded files in, under
 # <work dir>/<bot token>/. Its own database files (*.binlog) sit next to them and
@@ -68,8 +72,8 @@ def sweep_jobs(jobs_dir: str, ttl: int, timeout: int, now: float | None = None,
             path = os.path.join(jobs_dir, name)
             if name == RECIPES:
                 continue  # swept by sweep_recipes, on its own (longer) clock
-            if name == LIBRARY:
-                continue  # the users' saved tweaks: never swept
+            if name in (LIBRARY, PRESETS):
+                continue  # the users' saved tweaks and presets: never swept
             if jq.is_job_id(name) and os.path.isfile(os.path.join(path, "job.json")):
                 continue
             try:

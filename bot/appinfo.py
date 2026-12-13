@@ -3,6 +3,10 @@
 Stdlib only. Never extracts to disk and never reads the main binary: the only
 member opened is Payload/<X>.app/Info.plist, after the archive's end record has
 been vetted so zipfile never indexes a hostile central directory.
+
+The pre-flight check (A1) looks at member names only: known injected items
+already in the app (as fixed labels, never a string from the zip) and the count
+of loose .dylib files in the .app or its Frameworks/ folder.
 """
 import os
 import re
@@ -25,6 +29,19 @@ _ZIP64_LOCATOR_LEN = 20
 _EOCD_STRUCT = struct.Struct("<4s4H2LH")
 
 _INFO_RE = re.compile(r"^(Payload/[^/]+\.app/)Info\.plist$")
+# Path components (lowercase) of items a patched app already carries -> the label the card shows.
+KNOWN_ITEMS = {
+    "igamegod.framework": "iGameGod",
+    "igamegodloader.dylib": "iGameGod",
+    "cydiasubstrate.framework": "CydiaSubstrate",
+    "libsubstrate.dylib": "CydiaSubstrate",
+    "ellekit.framework": "ElleKit",
+    "libellekit.dylib": "ElleKit",
+    "orion.framework": "Orion",
+    "cephei.framework": "Cephei",
+}
+_KNOWN_ORDER = ("iGameGod", "CydiaSubstrate", "ElleKit", "Orion", "Cephei")
+
 _BIDI = frozenset(
     ["‎", "‏"]
     + [chr(c) for c in range(0x202A, 0x202F)]
@@ -130,8 +147,15 @@ def _read_info(path, max_entries):
         watch = prefix + "Watch/"
         exts = set()
         has_watch = False
+        known = set()
+        loose = 0
         for i in infos:
             name = i.filename
+            if name.startswith(prefix):
+                hit, is_loose = _scan_member(name[len(prefix):])
+                if hit is not None:
+                    known.add(hit)
+                loose += is_loose
             if name.startswith(plugins):
                 first = name[len(plugins):].split("/", 1)
                 if len(first) == 2 and first[0].endswith(".appex") and len(first[0]) > 6:
@@ -153,11 +177,42 @@ def _read_info(path, max_entries):
         "min_os": _clean(plist.get("MinimumOSVersion")),
         "n_ext": len(exts),
         "has_watch": has_watch,
+        "known": [k for k in _KNOWN_ORDER if k in known],
+        "loose_dylibs": loose,
     }
+
+
+def _scan_member(rel):
+    """(known label or None, 1 if a loose .dylib else 0) for a member path inside the .app.
+
+    Loose: a .dylib right in the .app or in its Frameworks/ folder, not a known item and not
+    Apple's Swift runtime (libswift*.dylib, which older apps ship in Frameworks/).
+    """
+    if not rel or rel.endswith("/"):
+        parts = [p for p in rel.split("/") if p]
+        is_dir = True
+    else:
+        parts = rel.split("/")
+        is_dir = False
+    label = None
+    for p in parts:
+        label = KNOWN_ITEMS.get(p.lower())
+        if label is not None:
+            break
+    if is_dir or label is not None:
+        return label, 0
+    low = parts[-1].lower()
+    if (low.endswith(".dylib") and len(low) > 6 and not low.startswith("libswift")
+            and (len(parts) == 1 or (len(parts) == 2 and parts[0] == "Frameworks"))):
+        return None, 1
+    return None, 0
 
 
 def read_info(path, max_entries):
     """Return the app card fields for the .ipa at path, or None.
+
+    Fields: name, bundle_id, version, build, min_os, n_ext, has_watch, known (labels of
+    injected items already in the app, e.g. ['iGameGod', 'CydiaSubstrate']) and loose_dylibs.
 
     Any problem at all (not a zip, zip64, too many entries, no or several
     Info.plist, oversized or encrypted entry, bad plist) gives None.

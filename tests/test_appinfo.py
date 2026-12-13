@@ -27,6 +27,8 @@ EXPECTED = {
     "min_os": "15.0",
     "n_ext": 0,
     "has_watch": False,
+    "known": [],
+    "loose_dylibs": 0,
 }
 
 
@@ -134,6 +136,55 @@ class AppInfoTest(unittest.TestCase):
         self.assertEqual(info["n_ext"], 2)
         self.assertTrue(info["has_watch"])
         self.assertEqual(info["name"], "My App")
+
+    def test_known_items_detected(self):
+        p = self.zip_bytes({
+            "Payload/A.app/Info.plist": xml(BASE),
+            "Payload/A.app/Frameworks/CydiaSubstrate.framework/": b"",
+            "Payload/A.app/Frameworks/CydiaSubstrate.framework/CydiaSubstrate": b"x",
+            "Payload/A.app/Frameworks/iGameGod.framework/iGameGod": b"x",
+            "Payload/A.app/iGameGodLoader.dylib": b"x",
+            "Payload/A.app/Frameworks/libellekit.dylib": b"x",
+            "Payload/A.app/Frameworks/Cephei.framework/Cephei": b"x",
+        })
+        info = self.read(p)
+        self.assertEqual(info["known"], ["iGameGod", "CydiaSubstrate", "ElleKit", "Cephei"])
+        self.assertEqual(info["loose_dylibs"], 0)  # known items are not counted again
+        self.assertEqual(info["name"], "My App")
+
+    def test_known_items_case_and_orion_substrate(self):
+        p = self.zip_bytes({
+            "Payload/A.app/Info.plist": xml(BASE),
+            "Payload/A.app/Frameworks/ORION.framework/Orion": b"x",
+            "Payload/A.app/Frameworks/libsubstrate.dylib": b"x",
+            "Payload/A.app/Frameworks/ElleKit.framework/ElleKit": b"x",
+        })
+        self.assertEqual(self.read(p)["known"], ["CydiaSubstrate", "ElleKit", "Orion"])
+
+    def test_loose_dylibs_counted(self):
+        p = self.zip_bytes({
+            "Payload/A.app/Info.plist": xml(BASE),
+            "Payload/A.app/Speed.dylib": b"x",
+            "Payload/A.app/Frameworks/Menu.dylib": b"x",
+            "Payload/A.app/Frameworks/libswiftCore.dylib": b"x",      # Apple's Swift runtime
+            "Payload/A.app/Frameworks/Real.framework/inner.dylib": b"x",  # inside a framework
+            "Payload/A.app/PlugIns/W.appex/Ext.dylib": b"x",           # not the app's own folder
+            "Payload/A.app/Frameworks/dir.dylib/": b"",                # a folder
+            "Payload/A.app/.dylib": b"x",
+            "Payload/B.dylib": b"x",                                   # outside the .app
+        })
+        info = self.read(p)
+        self.assertEqual(info["loose_dylibs"], 2)
+        self.assertEqual(info["known"], [])
+
+    def test_known_labels_are_fixed_strings(self):
+        # Hostile look-alike names never reach the card: only the fixed labels are returned.
+        p = self.zip_bytes({
+            "Payload/A.app/Info.plist": xml(BASE),
+            "Payload/A.app/Frameworks/iGameGod.framework.evil/x": b"x",
+            "Payload/A.app/Frameworks/<b>iGameGod</b>.framework/x": b"x",
+        })
+        self.assertEqual(self.read(p)["known"], [])
 
     def test_strips_control_and_bidi_and_cuts(self):
         d = dict(BASE)
