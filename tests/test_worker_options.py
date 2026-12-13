@@ -302,13 +302,15 @@ class _WorkerBase(unittest.TestCase):
         from worker import run
         self.run = run
         self.root = tempfile.mkdtemp()
-        self._saved = (run.JOBS_DIR, run.CYAN, run.TIMEOUT, run.TICK)
+        self._saved = (run.JOBS_DIR, run.CYAN, run.TIMEOUT, run.TICK, run.PROGRESS_EVERY,
+                       run.SCAN_EVERY)
         run.JOBS_DIR = self.root
         run.TIMEOUT = 60  # other tests shorten it
         run.TICK = 0.1
 
     def tearDown(self):
-        self.run.JOBS_DIR, self.run.CYAN, self.run.TIMEOUT, self.run.TICK = self._saved
+        (self.run.JOBS_DIR, self.run.CYAN, self.run.TIMEOUT, self.run.TICK,
+         self.run.PROGRESS_EVERY, self.run.SCAN_EVERY) = self._saved
 
     def job(self, **spec):
         job = jq.create(self.root, 1, 1)
@@ -373,7 +375,10 @@ class WorkerStatusTest(_WorkerBase):
     def run_with(self, outcome, tail, write_out=False, timings=None):
         job = self.job()
 
-        def fake(j, cmd, started=None, tm=None):
+        def fake(j, cmd, started=None, tm=None, report=None):
+            self.assertIsInstance(report, safety.ZipReport)
+            j.set_status(jq.RUNNING, started=started, stage="patch",
+                         progress={"done": 1, "item": "Tweak.dylib"})
             if write_out:
                 with open(j.p("out", "patched.ipa"), "wb") as f:
                     f.write(b"ipa!")
@@ -385,6 +390,8 @@ class WorkerStatusTest(_WorkerBase):
         with mock.patch.object(self.run, "run_tool", fake):
             self.run.process(job)
         job.reload()
+        self.assertNotIn("progress", job.status)
+        self.assertNotIn("stage", job.status)
         self.assertIsInstance(job.status["started"], float)
         self.assertGreaterEqual(job.status["started"], t0 - 1)
         self.assertGreaterEqual(job.status["finished"], job.status["started"])
@@ -428,6 +435,7 @@ class WorkerStatusTest(_WorkerBase):
             zf.writestr("x", b"y")
         self.run.process(job)
         job.reload()
+        self.assertNotIn("progress", job.status)
         self.assertEqual(job.status["reason"], "rejected")
         self.assertEqual(job.status["error"], "rejected before patching")
         self.assertIn("started", job.status)
@@ -534,6 +542,192 @@ open(sys.argv[1], "wb").write(b"ipa!")
 """
 
 
+# Real "[*] ..." lines from the e2e CI log, and the item each one names (None: not an injection).
+INJECT_LINES = [
+    ("[*] extracting ipa..", None),
+    ("[*] extracted ipa", None),
+    ("[*] extracted tweak.deb", None),
+    ("[*] injected Tweak.dylib", "Tweak.dylib"),
+    ("[*] auto-injected Cephei.framework", "Cephei.framework"),
+    ("\x1b[96m[*]\x1b[0m injected \x1b[96mDebTweak.dylib\x1b[0m", "DebTweak.dylib"),
+    ("  [*] Injected /var/jb/Library/MobileSubstrate/DynamicLibraries/X.dylib  ", "X.dylib"),
+    ("[*] restored entitlements", None),
+    ('[*] changed name to "Patched"', None),
+    ("[*] fakesigned 3 item(s)", None),
+    ("[*] updated app icon", None),
+    ("[*] set plist keys: CFBundleURLTypes", None),
+    ("[*] merged new entitlements", None),
+    ("[*] injecting Tweak.dylib", None),
+    ("[*] generating ipa with compression level 6..", None),
+    ("[*] generated ipa at /jobs/x/out/patched.ipa", None),
+    ("[*] deleting temporary directory..", None),
+    ("[!] Test.app is encrypted", None),
+    ("", None),
+]
+
+
+class ProgressMathTest(unittest.TestCase):
+    def setUp(self):
+        from worker import run
+        self.run = run
+
+    def test_pct(self):
+        pct = self.run.pct
+        self.assertEqual(pct(0, 100), 0)
+        self.assertEqual(pct(42, 100), 42)
+        self.assertEqual(pct(999, 1000), 99)
+        self.assertEqual(pct(100, 100), 99)  # never 100 while running
+        self.assertEqual(pct(5000, 100), 99)
+        self.assertEqual(pct(-5, 100), 0)
+        self.assertEqual(pct(1, 3), 33)
+        for total in (0, -1):  # no division by zero
+            self.assertEqual(pct(0, total), 0)
+            self.assertEqual(pct(10, total), 99)
+        for args in ((3, 7), (10 ** 12, 4 * 10 ** 12)):
+            self.assertIsInstance(pct(*args), int)
+
+    def test_pack_estimate(self):
+        est = self.run.pack_estimate
+        self.assertEqual(est({"compress": 0}, 5000, 300), 5000)
+        for options in ({}, None, {"compress": 6}, {"compress": 1}, {"compress": 9},
+                        {"compress": False}, {"compress": "0"}, "junk"):
+            self.assertEqual(est(options, 5000, 300), 300, options)
+        self.assertEqual(est({"compress": 0}, 0, 300), 0)
+        self.assertEqual(est({}, 5000, 0), 0)
+
+
+class InjectItemTest(unittest.TestCase):
+    def setUp(self):
+        from worker import run
+        self.run = run
+
+    def test_real_lines(self):
+        for line, item in INJECT_LINES:
+            self.assertEqual(self.run.injected_item(line), item, repr(line))
+
+    def test_hostile_names(self):
+        f = self.run.injected_item
+        self.assertEqual(f("[*] injected evil\u202egnp.dylib"), "evilgnp.dylib")
+        self.assertEqual(f("[*] injected a\u2066b\u2069c\u200bd\ufeff.dylib"), "abcd.dylib")
+        self.assertEqual(f("[*] injected x\x00y\x07z\x1b.dylib"), "xyz.dylib")
+        self.assertEqual(f("[*] injected bad\nname\r\t.dylib"), "bad name .dylib")
+        self.assertEqual(f("[*] injected a\u2028b.dylib"), "a b.dylib")
+        self.assertEqual(f("[*] injected ..\\..\\Windows\\Evil.dylib"), "Evil.dylib")
+        self.assertEqual(f("[*] injected <b>&amp;</b>.dylib"), "b>.dylib")  # "/" is a path separator
+        self.assertEqual(f("[*] injected \u202e\u202e"), "")
+        self.assertEqual(f("[*] injected "), None)  # stripped to "[*] injected": no item, no count
+        for name in (f("[*] injected " + "A" * 500 + ".dylib"),
+                     f("[*] injected " + "\u00e9" * 200),
+                     f("[*] auto-injected " + "x/" * 100 + "y" * 100)):
+            self.assertLessEqual(len(name), 60)
+            self.assertGreater(len(name), 0)
+        for line, _ in INJECT_LINES:
+            item = f(line)
+            if item:
+                self.assertFalse(any(ord(c) < 32 or 0x7f <= ord(c) < 0xa0 for c in item), item)
+                self.assertNotIn("/", item)
+
+
+class ScanSizesTest(unittest.TestCase):
+    def test_per_top_folder(self):
+        from worker import run
+        root = tempfile.mkdtemp()
+        for rel, size in (("tmp/a/b/c.bin", 300), ("tmp/d.bin", 200), ("out/x.ipa", 50),
+                          ("in/app.ipa", 7), ("status.json", 3)):
+            path = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(b"x" * size)
+        os.makedirs(os.path.join(root, "empty"))
+        total, per = run.scan_sizes(root)
+        self.assertEqual(total, 560)
+        self.assertEqual(per, {"tmp": 500, "out": 50, "in": 7})
+        self.assertEqual(total, jq.dir_size(root))
+        total, _ = run.scan_sizes(root, stop_after=100)
+        self.assertGreater(total, 100)
+        self.assertEqual(run.scan_sizes(os.path.join(root, "missing")), (0, {}))
+
+    @unittest.skipUnless(os.name == "posix", "symlinks")
+    def test_no_symlinks(self):
+        from worker import run
+        root = tempfile.mkdtemp()
+        other = tempfile.mkdtemp()
+        with open(os.path.join(other, "big"), "wb") as f:
+            f.write(b"x" * 1000)
+        os.makedirs(os.path.join(root, "tmp"))
+        os.symlink(other, os.path.join(root, "tmp", "link"))
+        os.symlink(os.path.join(other, "big"), os.path.join(root, "tmp", "file"))
+        self.assertEqual(run.scan_sizes(root), (0, {}))
+
+
+class StatusReporterTest(unittest.TestCase):
+    def setUp(self):
+        from worker import run
+        self.run = run
+        self.writes = []
+        self.now = 100.0
+        self._saved = run.PROGRESS_EVERY
+        run.PROGRESS_EVERY = 3.0
+        test = self
+
+        class FakeJob:
+            def set_status(self, state, **extra):
+                test.writes.append((test.now, state, extra))
+
+        self.rep = run.StatusReporter(FakeJob(), 12.5, clock=lambda: self.now)
+
+    def tearDown(self):
+        self.run.PROGRESS_EVERY = self._saved
+
+    def step(self, dt, stage, progress):
+        self.now += dt
+        return self.rep.update(stage, progress)
+
+    def test_throttled(self):
+        self.assertFalse(self.step(0, None, {}))  # still checking: nothing to write
+        self.assertTrue(self.step(1, "unpack", {"pct": 0}))
+        self.assertFalse(self.step(1, "unpack", {"pct": 10}))  # 1 s after the last write
+        self.assertFalse(self.step(1, "unpack", {"pct": 20}))  # 2 s
+        self.assertTrue(self.step(1, "unpack", {"pct": 30}))  # 3 s
+        self.assertFalse(self.step(5, "unpack", {"pct": 30}))  # unchanged: no write
+        self.assertTrue(self.step(0.1, "patch", {}))  # a stage change is written at once
+        self.assertFalse(self.step(0.5, "patch", {"done": 1, "item": "A.dylib"}))
+        self.assertTrue(self.step(2.5, "patch", {"done": 2, "item": "B.dylib"}))
+        self.assertTrue(self.step(0.2, "pack", {"pct": 0}))
+        self.assertFalse(self.step(2.9, "pack", {"pct": 50}))
+        self.assertTrue(self.step(0.1, "pack", {"pct": 51}))
+        self.assertEqual([(w[2]["stage"], w[2].get("progress")) for w in self.writes], [
+            ("unpack", {"pct": 0}), ("unpack", {"pct": 30}), ("patch", None),
+            ("patch", {"done": 2, "item": "B.dylib"}), ("pack", {"pct": 0}), ("pack", {"pct": 51})])
+        for _, state, extra in self.writes:
+            self.assertEqual(state, jq.RUNNING)
+            self.assertEqual(extra["started"], 12.5)
+        gaps = [t - pt for (t, _, e), (pt, _, pe) in zip(self.writes[1:], self.writes)
+                if e["stage"] == pe["stage"]]  # progress-only writes
+        self.assertEqual(len(gaps), 3)
+        self.assertTrue(all(g >= 3.0 for g in gaps), gaps)
+
+    def test_os_error_ignored(self):
+        class Broken:
+            def set_status(self, state, **extra):
+                raise OSError("gone")
+
+        rep = self.run.StatusReporter(Broken(), 1.0, clock=lambda: self.now)
+        self.assertTrue(rep.update("unpack", {"pct": 5}))
+        self.assertEqual(rep.stage, "unpack")
+
+    def test_stage_writes_capped(self):
+        for stage in ("unpack", "patch", "pack", "patch", "pack", "unpack"):
+            self.step(10, stage, {})
+        self.assertEqual(len(self.writes), 4)
+
+    def test_progress_is_copied(self):
+        progress = {"pct": 1}
+        self.step(0, "unpack", progress)
+        progress["pct"] = 2
+        self.assertEqual(self.writes[-1][2]["progress"], {"pct": 1})
+
+
 class StageTest(unittest.TestCase):
     def test_stage_of_real_lines(self):
         from worker import run
@@ -555,6 +749,43 @@ class StageTest(unittest.TestCase):
         self.assertEqual(t, {"unpack": 2.3, "patch": 0.7, "pack": 2.1})
         self.assertEqual(run._timings({"unpack": 1.0, "pack": 2.0}, 5.0), {"unpack": 1.0, "pack": 3.0})
         self.assertEqual(run._timings({}, 5.0), {})
+
+
+def dedupe(items):
+    """Consecutive repeats collapsed (progress-only writes repeat the stage)."""
+    return [x for i, x in enumerate(items) if i == 0 or items[i - 1] != x]
+
+
+PROGRESS_CYAN = r"""
+import os, sys, time
+C, R = "\x1b[96m", "\x1b[0m"
+out = sys.argv[sys.argv.index("-o") + 1]
+d = os.path.join(os.environ["TMPDIR"], "tmpabc", "Payload")
+os.makedirs(d)
+print(f"{C}[*]{R} extracting ipa..")
+for i in range(4):
+    time.sleep(0.6)
+    with open(os.path.join(d, f"f{i}"), "wb") as f:
+        f.write(b"\0" * 200_000)
+time.sleep(0.6)
+print("[*] extracted ipa")
+print("[*] extracted tweak.deb")
+time.sleep(0.6)
+print(f"[*] injected {C}Tweak.dylib{R}")
+time.sleep(0.6)
+print("[*] auto-injected Cephei.\u202eframework")
+time.sleep(0.8)
+print("[*] fakesigned 3 item(s)")
+print(f"[*] generating ipa with compression level {C}0{R}..")
+for i in range(4):
+    time.sleep(0.6)
+    with open(out + ".tmp", "ab") as f:
+        f.write(b"\0" * 200_000)
+time.sleep(0.6)
+os.replace(out + ".tmp", out)
+print(f"[*] generated ipa at {out}")
+print("[*] deleting temporary directory..")
+"""
 
 
 @unittest.skipUnless(os.name == "posix", "needs process groups")
@@ -583,7 +814,7 @@ class RealToolStageTest(_WorkerBase):
         with mock.patch.object(jq.Job, "set_status", spy):
             outcome, tail = self.run.run_tool(job, [script, out], time.time(), timings)
         self.assertEqual(outcome, "ok")
-        self.assertEqual(seen, ["unpack", "patch", "pack"])
+        self.assertEqual(dedupe(seen), ["unpack", "patch", "pack"])
         self.assertEqual(set(timings), {"unpack", "patch", "pack"})
         for v in timings.values():
             self.assertGreaterEqual(v, 0.4)
@@ -604,10 +835,81 @@ class RealToolStageTest(_WorkerBase):
             self.run.process(job)
         job.reload()
         self.assertEqual(job.state, jq.DONE, job.status)
-        self.assertEqual(seen, [(jq.RUNNING, "check"), (jq.RUNNING, "unpack"), (jq.RUNNING, "patch"),
-                                (jq.RUNNING, "pack"), (jq.DONE, None)])
+        self.assertEqual(dedupe(seen), [(jq.RUNNING, "check"), (jq.RUNNING, "unpack"),
+                                        (jq.RUNNING, "patch"), (jq.RUNNING, "pack"), (jq.DONE, None)])
         self.assertEqual(set(job.status["timings"]), {"check", "unpack", "patch", "pack"})
         self.assertEqual(job.status["out_mb"], 0)
+
+    def test_progress_written(self):
+        self.run.PROGRESS_EVERY = 0.3
+        self.run.SCAN_EVERY = 0.2
+        script = self.fake_cyan(PROGRESS_CYAN)
+        job = self.job(options={"compress": 0})
+        writes = []
+        real_set = jq.Job.set_status
+
+        def spy(j, state, **extra):
+            writes.append((time.monotonic(), state, extra))
+            return real_set(j, state, **extra)
+
+        # A big input next to app.ipa: unpack % must count the job's tmp/ only, not the whole job
+        # folder (in production in/app.ipa alone is a good part of the unpacked size).
+        with open(job.p("in", "big.bin"), "wb") as f:
+            f.write(b"\0" * 600_000)
+        report = safety.ZipReport(entries=4, unpacked=1_000_000)
+        with mock.patch.object(jq.Job, "set_status", spy):
+            outcome, _ = self.run.run_tool(job, [script, "-o", job.p("out", "patched.ipa")],
+                                           time.time(), {}, report=report)
+        self.assertEqual(outcome, "ok")
+        for _, state, extra in writes:
+            self.assertEqual(state, jq.RUNNING)
+            self.assertEqual(set(extra) - {"progress"}, {"started", "stage"})
+        stages = [e["stage"] for _, _, e in writes]
+        self.assertEqual(dedupe(stages), ["unpack", "patch", "pack"])
+
+        def pcts(stage):
+            return [e["progress"]["pct"] for _, _, e in writes
+                    if e["stage"] == stage and "progress" in e]
+
+        for stage in ("unpack", "pack"):
+            values = pcts(stage)
+            self.assertGreaterEqual(len(set(values)), 3, (stage, values))
+            self.assertEqual(values, sorted(values), (stage, values))
+            self.assertTrue(all(isinstance(v, int) and 0 <= v <= 99 for v in values), values)
+            self.assertGreaterEqual(max(values), 60, (stage, values))
+            self.assertLess(values[0], 20, (stage, values))
+        patch = [e.get("progress") for _, _, e in writes if e["stage"] == "patch"]
+        self.assertIn({"done": 1, "item": "Tweak.dylib"}, patch)
+        self.assertEqual(patch[-1], {"done": 2, "item": "Cephei.framework"})
+        # Progress-only writes keep their distance.
+        for (t, _, e), (pt, _, pe) in zip(writes[1:], writes):
+            if e["stage"] == pe["stage"]:
+                self.assertGreaterEqual(t - pt, 0.3 - 0.05)
+        job.reload()
+        self.assertEqual(job.status["stage"], "pack")
+
+    def test_process_terminal_status_has_no_progress(self):
+        self.run.PROGRESS_EVERY = 0.3
+        self.run.SCAN_EVERY = 0.2
+        self.run.CYAN = self.fake_cyan(PROGRESS_CYAN)
+        job = self.job(options={"compress": 0})
+        seen = []
+        real_set = jq.Job.set_status
+
+        def spy(j, state, **extra):
+            seen.append((state, extra))
+            return real_set(j, state, **extra)
+
+        with mock.patch.object(jq.Job, "set_status", spy):
+            self.run.process(job)
+        job.reload()
+        self.assertEqual(job.state, jq.DONE, job.status)
+        self.assertTrue(any("progress" in e for s, e in seen if s == jq.RUNNING))
+        self.assertNotIn("progress", job.status)
+        self.assertNotIn("stage", job.status)
+        for state, extra in seen:
+            if state != jq.RUNNING:
+                self.assertNotIn("progress", extra)
 
     def test_sigkill_is_oom(self):
         script = self.fake_cyan("import os\nprint('[*] extracting ipa..', flush=True)\nos.kill(os.getpid(), 9)\n")

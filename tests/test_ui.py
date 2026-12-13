@@ -446,7 +446,7 @@ class Content(unittest.TestCase):
             with self.subTest(stage=stage):
                 check_html(self, text, stage)
                 self.assertIn("<b>Patching</b>", text)
-                self.assertIn("⏱ 5m 00s · max 10 min", text)
+                self.assertIn("⏱ 5:00 · max 10 min", text)
                 self.assertIn("You can leave", text)
                 for j, label in enumerate(labels):
                     mark = "✅" if j < i else "▶️" if j == i else "▫️"
@@ -629,6 +629,178 @@ class Content(unittest.TestCase):
         t = ui.welcome({"max_upload_mb": 2048, "max_unpacked_mb": 1023})
         self.assertIn("Upload: 2 GB per file", t)
         self.assertIn("Unpacked app: 1023 MB", t)
+
+
+def progress_ctx(hostile: str = "", stage: str = "patch", progress=None) -> "ui.Ctx":
+    ctx = max_ctx(hostile)
+    ctx.status = {"state": "running", "started": 1000.0, "stage": stage,
+                  "progress": progress if progress is not None else {}}
+    ctx.download = {"got": 210 * ui.MB, "total": 500 * ui.MB}
+    ctx.upload_started = 1288.0
+    return ctx
+
+
+HOSTILE_ITEMS = (EVIL * 40, "<script>&amp;" * 30, "\x1b[31mTweak.dylib\x1b[0m", "a\u202eb.dylib",
+                 "\ud800bad.dylib", "x" * 5000 + ".dylib", "&" * 200, "", "   ")
+
+
+@unittest.skipUnless(HAVE_AIOGRAM, "aiogram is not installed")
+class Progress(unittest.TestCase):
+    def test_bar_edges(self):
+        self.assertEqual(ui.bar(0), "▱" * 10 + " 0%")
+        self.assertEqual(ui.bar(42), "▰" * 4 + "▱" * 6 + " 42%")
+        self.assertEqual(ui.bar(61), "▰" * 6 + "▱" * 4 + " 61%")
+        self.assertEqual(ui.bar(99), "▰" * 9 + "▱" + " 99%")
+        self.assertEqual(ui.bar(100), "▰" * 10 + " 100%")
+        self.assertEqual(ui.bar(-5), "▱" * 10 + " 0%")
+        self.assertEqual(ui.bar(250), "▰" * 10 + " 100%")
+        self.assertEqual(ui.bar(50, width=4), "▰▰▱▱ 50%")
+        self.assertEqual(ui.bar(50, width=0), ui.bar(50))
+        self.assertEqual(ui.bar(50, width="x"), ui.bar(50))
+        for bad in (None, "42", 42.0, float("nan"), float("inf"), True, False, [42], {"pct": 1}):
+            with self.subTest(bad=repr(bad)):
+                self.assertEqual(ui.bar(bad), "")
+
+    def test_running_target_panel(self):
+        ctx = progress_ctx(stage="patch", progress={"done": 2, "item": "Tweak.dylib"})
+        ctx.spec["options"] = {}
+        text, _ = ui.render(ui.View("running"), ctx)
+        check_html(self, text, "patch")
+        self.assertIn("✅ Checking files", text)
+        self.assertIn("✅ Unpacking — 100%", text)
+        self.assertIn("▶️ Injecting — 2 done · latest: Tweak.dylib", text)
+        self.assertIn("▫️ Packing (compression 6)\n", text)
+        self.assertNotIn("Packing (compression 6) —", text)
+        # the same m:ss clock as the uploading view
+        clock = ui.Ctx(**{**vars(ctx), "now": 1042.0})
+        self.assertIn("\n⏱ 0:42 · max 10 min\n", ui.render(ui.View("running"), clock)[0])
+        clock.status = {k: v for k, v in ctx.status.items() if k != "started"}
+        self.assertIn("\n⏱ 0:00 · max 10 min\n", ui.render(ui.View("running"), clock)[0])
+
+        ctx.status.update(stage="unpack", progress={"pct": 37})
+        text, _ = ui.render(ui.View("running"), ctx)
+        self.assertIn("▶️ Unpacking — ▰▰▰▱▱▱▱▱▱▱ 37%", text)
+        self.assertNotIn("100%", text)
+
+        ctx.status.update(stage="pack", progress={"pct": 61})
+        text, _ = ui.render(ui.View("running"), ctx)
+        self.assertIn("✅ Unpacking — 100%", text)
+        self.assertIn("▶️ Packing (compression 6) — ▰▰▰▰▰▰▱▱▱▱ 61%", text)
+        self.assertIn("✅ Injecting 20 add-ons", text)
+
+        ctx.status.update(stage="check", progress={"pct": 50})
+        text, _ = ui.render(ui.View("running"), ctx)
+        self.assertNotIn("%", text)
+
+        ctx.status.update(stage="patch", progress={"done": 3})
+        text, _ = ui.render(ui.View("running"), ctx)
+        self.assertIn("▶️ Injecting — 3 done\n", text)
+        self.assertNotIn("latest", text)
+
+        ctx.status.update(stage="patch", progress={"done": 0, "item": "x.dylib"})
+        text, _ = ui.render(ui.View("running"), ctx)
+        self.assertIn("▶️ Injecting 20 add-ons", text)
+        self.assertNotIn("x.dylib", text)
+
+    def test_invalid_progress_ignored(self):
+        bads = (None, "50", 5, [1], {"pct": "50"}, {"pct": 50.5}, {"pct": True}, {"pct": -1},
+                {"pct": 101}, {"pct": float("nan")}, {"pct": 10 ** 30}, {"done": "2"}, {"done": -3},
+                {"done": True}, {"done": 2.0}, {"done": 10 ** 9}, {"item": "lonely.dylib"},
+                {"done": None, "item": "x.dylib"})
+        for stage in ui.STAGES:
+            plain = progress_ctx(stage=stage)
+            plain.status.pop("progress")
+            want, _ = ui.render(ui.View("running"), plain)
+            for bad in bads:
+                ctx = progress_ctx(stage=stage, progress=bad)
+                if bad is None:
+                    ctx.status["progress"] = None
+                text, _ = ui.render(ui.View("running"), ctx)
+                with self.subTest(stage=stage, bad=repr(bad)):
+                    check_html(self, text, repr(bad))
+                    self.assertEqual(text, want)
+        ctx = progress_ctx(stage="patch", progress={"done": 2, "item": 5})
+        text, _ = ui.render(ui.View("running"), ctx)
+        self.assertIn("▶️ Injecting — 2 done\n", text)
+
+    def test_hostile_items(self):
+        for hostile in ("", EVIL, "&", "<"):
+            for item in HOSTILE_ITEMS:
+                ctx = progress_ctx(hostile, "patch", {"done": 99999, "item": item})
+                text, _ = ui.render(ui.View("running"), ctx)
+                with self.subTest(hostile=ascii(hostile), item=ascii(item[:20])):
+                    check_html(self, text, item[:20])
+                    self.assertLessEqual(ui.ulen(text), ui.MAX_TEXT)
+                    self.assertNotIn("<script>", text)
+                    self.assertNotIn("\u202e", text)
+                    self.assertNotIn("\ud800", text)
+                    line = next(x for x in text.split("\n") if "Injecting" in x)
+                    self.assertIn("99999 done", line)
+                    if "latest: " in line:
+                        raw = line.split("latest: ", 1)[1]
+                        unesc = raw.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+                        self.assertLessEqual(len(unesc), 40)
+                    else:
+                        self.assertFalse(item.strip())
+        ctx = progress_ctx(stage="patch", progress={"done": 1, "item": "x" * 5000 + ".dylib"})
+        text, _ = ui.render(ui.View("running"), ctx)
+        self.assertIn("…", text)
+        self.assertIn(".dylib", text)
+
+    def test_every_view_with_progress_fits(self):
+        for hostile in ("", EVIL, "&"):
+            for stage in ui.STAGES:
+                for prog in ({"pct": 99}, {"done": 99999, "item": EVIL * 50}, {"pct": 0, "done": 1}):
+                    ctx = progress_ctx(hostile, stage, prog)
+                    for label, text, _kb in every_view(ctx):
+                        with self.subTest(hostile=hostile, stage=stage, view=label):
+                            check_html(self, text, label)
+                            self.assertLessEqual(ui.ulen(text), ui.MAX_TEXT)
+
+    def test_receiving(self):
+        ctx = ui.Ctx(job_id=JOB_ID, spec={"ipa_name": "MyApp.ipa", "ipa_size": 500 * ui.MB},
+                     download={"got": 210 * ui.MB, "total": 500 * ui.MB})
+        text, kb = ui.render(ui.View("receiving"), ctx)
+        self.assertIsNone(kb)
+        check_html(self, text, "receiving")
+        self.assertEqual(text, "📥 <b>Receiving</b> <code>MyApp.ipa</code>\n"
+                               "▰▰▰▰▱▱▱▱▱▱ 42% · 210 of 500 MB")
+        ctx.download = {"got": 900 * ui.MB, "total": 500 * ui.MB}  # clamped
+        text, _ = ui.render(ui.View("receiving"), ctx)
+        self.assertIn("100% · 500 of 500 MB", text)
+        ctx.download = {"got": 0, "total": 5 * ui.MB}
+        text, _ = ui.render(ui.View("receiving"), ctx)
+        self.assertIn(" 0% · 0.0 of 5.0 MB", text)
+        plain = "📥 <b>Receiving</b> <code>MyApp.ipa</code>\n<i>500 MB — large apps take a moment.</i>"
+        for bad in (None, {}, "x", {"got": 1}, {"got": 1, "total": 0}, {"got": -1, "total": 5},
+                    {"got": "1", "total": 5}, {"got": 1, "total": "5"}, {"got": 1.5, "total": 5},
+                    {"got": True, "total": 5}, {"got": 1, "total": -5}):
+            ctx.download = bad
+            with self.subTest(bad=repr(bad)):
+                self.assertEqual(ui.render(ui.View("receiving"), ctx)[0], plain)
+        hostile = ui.Ctx(job_id=JOB_ID, spec={"ipa_name": EVIL * 100}, download={"got": 1, "total": 3})
+        text, _ = ui.render(ui.View("receiving", notice=EVIL * 50), hostile)
+        check_html(self, text, "hostile receiving")
+        self.assertIn("33%", text)
+
+    def test_uploading(self):
+        ctx = ui.Ctx(job_id=JOB_ID, spec={"ipa_name": "MyApp.ipa", "options": {}},
+                     status={"state": "done", "size": 241 * ui.MB}, now=1012.0, upload_started=1000.0)
+        text, kb = ui.render(ui.View("uploading"), ctx)
+        self.assertIsNone(kb)
+        check_html(self, text, "uploading")
+        self.assertIn("📤 <b>Sending</b>", text)
+        self.assertIn(" · 241 MB\n⏱ 0:12", text)
+        self.assertNotIn("%", text)
+        for now, want in ((1000.0, "0:00"), (999.0, "0:00"), (1065.5, "1:05"), (1000.0 + 3723, "1:02:03")):
+            ctx.now = now
+            self.assertTrue(ui.render(ui.View("uploading"), ctx)[0].endswith(f"⏱ {want}"), now)
+        for up, now in ((None, 5.0), ("1", 5.0), (float("nan"), 5.0), (1.0, float("inf")), (True, 5.0)):
+            ctx.upload_started, ctx.now = up, now
+            text, _ = ui.render(ui.View("uploading"), ctx)
+            with self.subTest(up=repr(up), now=repr(now)):
+                self.assertNotIn("⏱", text)
+                self.assertIn("Big apps can take a minute.", text)
 
 
 if __name__ == "__main__":

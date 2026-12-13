@@ -67,7 +67,7 @@ Telegram ⇄ telegram-bot-api (local mode, up to 2 GB files) ⇄ bot ──jobs 
 ## Using the bot
 
 1. Send `/start` to read how it works and the limits.
-2. Send the `.ipa`. A single **panel** message appears and stays with the job: it shows the app's name, version, bundle ID, minimum iOS version and extension count (read from its `Info.plist`, display only), what you added and what will change.
+2. Send the `.ipa`. A single **panel** message appears and stays with the job. While the file arrives it shows a bar with the percentage and MB received; then it shows the app's name, version, bundle ID, minimum iOS version and extension count (read from its `Info.plist`, display only), what you added and what will change.
 3. If you want, send add-ons at any time. Each accepted file gets a 👌 reaction and the panel moves to the bottom of the chat:
    - `.deb` or `.dylib` files;
    - a `.zip` holding `Name.framework`, `Name.appex` or `Name.bundle` folders (Telegram cannot send folders, so zip them);
@@ -81,7 +81,7 @@ Telegram ⇄ telegram-bot-api (local mode, up to 2 GB files) ⇄ bot ──jobs 
    - **📎 Add-ons**: lists everything you added with its size; tap a file to remove it.
    - **🧪 Advanced**: compression level, *Ignore encryption check*, and the Info.plist merge and entitlements uploads.
    - **🚀 Start patching** queues the job (it is hidden while a file is still downloading). **🗑 Discard** deletes everything.
-5. The same panel then shows *Queued (position n of m) → Patching (elapsed time) → Uploading*, with **🛑 Cancel job** while it waits or runs. The result arrives as a reply to the panel, named `<new name or .ipa name>-patched.ipa`, with a caption listing the app, sizes, time taken and the changes. If something fails, the panel shows the reason, a 💡 hint and the last lines of cyan's output.
+5. The same panel then shows *Queued (position n of m) → Patching (elapsed time) → Uploading*, with **🛑 Cancel job** while it waits or runs. While patching it lists the stages with the unpack and pack percentages and how many tweaks have been injected so far (with the latest one's name); while sending it shows the elapsed time. The panel is edited at most every few seconds. The result arrives as a reply to the panel, named `<new name or .ipa name>-patched.ipa`, with a caption listing the app, sizes, time taken and the changes. If something fails, the panel shows the reason, a 💡 hint and the last lines of cyan's output.
 6. `/status` brings your panel back to the bottom of the chat (or shows the queue and free disk when you have no job). `/cancel` deletes a job you are setting up, or stops a queued or running one.
 
 **Who can use it:** only Telegram user IDs listed in `ALLOWED_USER_IDS`. Anyone else gets no reply at all, not even to button presses, and their ID is logged. The command menu is set only for the allowed IDs, so strangers see none.

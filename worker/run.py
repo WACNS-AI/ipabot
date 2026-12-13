@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from collections import deque
 from typing import Optional
 
@@ -40,6 +41,10 @@ MAX_UNPACKED = env_int("MAX_UNPACKED_MB", 4096) * MB
 MAX_ENTRIES = env_int("MAX_ZIP_ENTRIES", 200_000)
 POLL = 2.0
 TICK = 1.0  # how often a running job checks cancel, timeout and progress
+PROGRESS_EVERY = 3.0  # at most one progress-only status write per this many seconds
+SCAN_EVERY = 3.0  # during unpack/pack, scan the job folder at least this often when scans are fast
+FAST_SCAN = 0.15  # a scan faster than this (seconds) counts as fast
+ITEM_MAX = 60
 LOG_TAIL = 20
 SIGKILL = getattr(signal, "SIGKILL", 9)
 
@@ -61,6 +66,114 @@ def stage_of(line: str) -> Optional[str]:
     if text.startswith(("generated ipa", "deleting temporary")):
         return None
     return "patch"
+
+
+# Lines that name one injected item (a .deb may expand to several, so there is no total).
+INJECTED = ("[*] injected ", "[*] auto-injected ")
+_DROP_CATEGORIES = ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp")  # control, format (bidi), unassigned
+
+
+def clean_item(text: str) -> str:
+    """A display-safe base name: no path, no control or bidi characters, at most ITEM_MAX chars.
+
+    The text comes from cyan's output about user files, so it is untrusted; the UI escapes it again.
+    """
+    text = ANSI.sub("", text)
+    text = "".join(" " if c.isspace() else c for c in text
+                   if c.isspace() or unicodedata.category(c) not in _DROP_CATEGORIES)
+    text = text.strip().strip("\"'").strip()
+    text = text.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].strip()
+    text = " ".join(text.split())
+    return text[:ITEM_MAX]
+
+
+def injected_item(line: str) -> Optional[str]:
+    """For an "[*] injected X" / "[*] auto-injected X" line, the cleaned X ("" if nothing is left);
+    None for any other line."""
+    line = ANSI.sub("", line).strip()
+    low = line.lower()
+    for prefix in INJECTED:
+        if low.startswith(prefix):
+            return clean_item(line[len(prefix):])
+    return None
+
+
+def pct(part: int, total: int) -> int:
+    """part / total as a whole percentage, 0..99 (100 is only shown once a stage has passed)."""
+    total = max(1, int(total))
+    return max(0, min(99, int(max(0, int(part)) * 100 // total)))
+
+
+def pack_estimate(options, unpacked: int, ipa_bytes: int) -> int:
+    """Expected size of the new .ipa: the unpacked size when stored (compression 0), else the
+    input .ipa's size; 0 when that is unknown (pct() still divides by at least 1 byte)."""
+    c = (options or {}).get("compress", opt.COMPRESS_DEFAULT) if isinstance(options, dict) else None
+    stored = isinstance(c, int) and not isinstance(c, bool) and c == 0
+    return max(0, int(unpacked if stored else ipa_bytes))
+
+
+def scan_sizes(path: str, stop_after: Optional[int] = None) -> tuple[int, dict]:
+    """One walk: total size of regular files under path (no symlinks) and per top-level folder.
+
+    Like jq.dir_size, it stops early once the total passes stop_after.
+    """
+    total = 0
+    per: dict[str, int] = {}
+    stack: list[tuple[str, Optional[str]]] = [(path, None)]
+    while stack:
+        cur, top = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append((e.path, top if top is not None else e.name))
+                        elif e.is_file(follow_symlinks=False):
+                            size = e.stat(follow_symlinks=False).st_size
+                            total += size
+                            if top is not None:
+                                per[top] = per.get(top, 0) + size
+                    except OSError:
+                        continue
+                    if stop_after is not None and total > stop_after:
+                        return total, per
+        except OSError:
+            continue
+    return total, per
+
+
+class StatusReporter:
+    """Writes the RUNNING status: on every stage change (at most 4 times), and when only the
+    progress changed, at most once every PROGRESS_EVERY seconds. Best effort: OSError is ignored."""
+
+    def __init__(self, job: jq.Job, started: float, clock=time.monotonic):
+        self.job = job
+        self.started = started
+        self.clock = clock
+        self.stage = "check"
+        self.progress: dict = {}
+        self.stage_writes = 0
+        self.last = None  # clock() of the last write
+
+    def update(self, stage: Optional[str], progress: Optional[dict]) -> bool:
+        progress = dict(progress or {})
+        now = self.clock()
+        if stage and stage != self.stage:
+            if self.stage_writes >= 4:
+                return False
+            self.stage_writes += 1
+            self.stage = stage
+        elif not stage or progress == self.progress or (
+                self.last is not None and now - self.last < PROGRESS_EVERY):
+            return False
+        self.progress = progress
+        self.last = now
+        extra = {"progress": progress} if progress else {}
+        try:
+            self.job.set_status(jq.RUNNING, started=self.started, stage=self.stage, **extra)
+        except OSError:
+            pass
+        return True
 
 
 def _mb(n: int) -> int:
@@ -146,11 +259,13 @@ def _timings(marks: dict, end: float) -> dict:
 
 
 def run_tool(job: jq.Job, cmd: list[str], started: Optional[float] = None,
-             timings: Optional[dict] = None) -> tuple[str, list[str]]:
+             timings: Optional[dict] = None, report: Optional[safety.ZipReport] = None,
+             ) -> tuple[str, list[str]]:
     """Run cyan with a time limit and a disk-use watchdog. Returns (outcome, log tail).
 
-    While it runs, the current stage goes into status.json (RUNNING, best effort);
-    seconds per stage are added to `timings` when a dict is given.
+    While it runs, the current stage and its progress go into status.json (RUNNING, best
+    effort); seconds per stage are added to `timings` when a dict is given. Unpack and pack
+    percentages need `report` (the .ipa's unpacked size); without it only the stage is shown.
     """
     env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -164,8 +279,15 @@ def run_tool(job: jq.Job, cmd: list[str], started: Optional[float] = None,
     disk_cap = inputs + 2 * MAX_UNPACKED  # unpacked app + new .ipa
     tail: deque[str] = deque(maxlen=LOG_TAIL)
     marks: dict[str, float] = {}  # stage -> monotonic time of its first line; shared with reader()
+    injected = [(0, "")]  # [(count, latest item)], replaced whole by reader(), read by the loop
     if started is None:
         started = time.time()
+    unpacked = report.unpacked if report is not None else 0
+    try:
+        ipa_bytes = os.path.getsize(job.p("in", str(job.spec.get("ipa") or "")))
+    except OSError:
+        ipa_bytes = 0
+    pack_total = pack_estimate(job.spec.get("options"), unpacked, ipa_bytes)
 
     proc = subprocess.Popen(
         cmd, cwd=job.p("tmp"), env=env, stdin=subprocess.DEVNULL,
@@ -181,6 +303,9 @@ def run_tool(job: jq.Job, cmd: list[str], started: Optional[float] = None,
             if not line:
                 continue
             tail.append(line[:300])
+            item = injected_item(line)
+            if item is not None:
+                injected[0] = (injected[0][0] + 1, item or injected[0][1])
             stage = stage_of(line)
             if stage is None:
                 if "pack" in marks and "generated" not in marks \
@@ -197,8 +322,9 @@ def run_tool(job: jq.Job, cmd: list[str], started: Optional[float] = None,
 
     deadline = time.monotonic() + TIMEOUT
     next_scan = time.monotonic()
-    written = "check"
-    writes = 0
+    took = 0.0
+    sizes: dict[str, int] = {}  # top-level folder -> bytes, from the last scan
+    status = StatusReporter(job, started)
     outcome = ""
     while proc.poll() is None:
         try:
@@ -209,22 +335,21 @@ def run_tool(job: jq.Job, cmd: list[str], started: Optional[float] = None,
             break
         now = time.monotonic()
         latest = max((s for s in STAGES[1:] if s in marks), key=STAGES.index, default=None)
-        if latest and latest != written and writes < 4:
-            written = latest
-            writes += 1
-            try:
-                job.set_status(jq.RUNNING, started=started, stage=latest)
-            except OSError:
-                pass
+        measured = latest in ("unpack", "pack") and took < FAST_SCAN
+        if measured and latest != status.stage:
+            next_scan = now  # a new measured stage: measure it right away
         if job.cancel_requested():
             outcome = "cancelled"
         elif now > deadline:
             outcome = "timeout"
         elif now >= next_scan:
-            used = jq.dir_size(job.path, stop_after=disk_cap)
+            used, sizes = scan_sizes(job.path, stop_after=disk_cap)
             took = time.monotonic() - now
             # Slow scans back off, but never past 30 s, so the disk limit still holds.
-            next_scan = time.monotonic() + min(30.0, max(3.0, 20 * took))
+            every = min(30.0, max(3.0, 20 * took))
+            if latest in ("unpack", "pack") and took < FAST_SCAN:
+                every = min(every, SCAN_EVERY)  # so the percentage moves
+            next_scan = time.monotonic() + every
             if used > disk_cap:
                 outcome = "too_big"
         if outcome:
@@ -233,6 +358,16 @@ def run_tool(job: jq.Job, cmd: list[str], started: Optional[float] = None,
             except ProcessLookupError:
                 pass
             break
+        progress: dict = {}
+        if latest == "unpack" and unpacked > 0:
+            progress = {"pct": pct(sizes.get("tmp", 0), unpacked)}
+        elif latest == "pack" and pack_total > 0:
+            progress = {"pct": pct(sizes.get("out", 0), pack_total)}
+        elif latest == "patch":
+            done, item = injected[0]
+            if done > 0:
+                progress = {"done": done, "item": item} if item else {"done": done}
+        status.update(latest, progress)
     proc.wait()
     end = time.monotonic()
     t.join(timeout=5)
@@ -264,7 +399,7 @@ def process(job: jq.Job) -> None:
             cmd, report = build_command_report(job)
         finally:
             timings["check"] = round(time.monotonic() - t0, 1)
-        outcome, tail = run_tool(job, cmd, started, timings)
+        outcome, tail = run_tool(job, cmd, started, timings, report=report)
     except (safety.UnsafeInput, JobError) as e:
         outcome, tail = "rejected", [str(e)]
     except Exception as e:  # never let one job kill the worker
