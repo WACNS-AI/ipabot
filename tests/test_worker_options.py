@@ -390,6 +390,57 @@ class WorkerStatusTest(_WorkerBase):
         self.assertGreaterEqual(job.status["finished"], job.status["started"])
         return job
 
+    def run_tweak(self, files, tail):
+        """A job with tweak files whose (faked) cyan run printed `tail` and produced an .ipa."""
+        job = self.job()
+        for name in files:  # real headers, so the safety checks pass and the faked cyan run is reached
+            self.put(job, name, b"!<arch>\n" if name.lower().endswith(".deb") else b"\xcf\xfa\xed\xfe" + b"\0" * 60)
+        job.spec["files"] = list(files)
+        job.save_spec()
+
+        def fake(j, cmd, started=None, tm=None):
+            with open(j.p("out", "patched.ipa"), "wb") as f:
+                f.write(b"ipa!")
+            return "ok", list(tail)
+
+        with mock.patch.object(self.run, "run_tool", fake):
+            self.run.process(job)
+        job.reload()
+        return job
+
+    def test_nothing_injected_from_a_deb_fails(self):
+        # The real failure: tar could not unpack data.tar.lzma, cyan said "extracted" and went on.
+        job = self.run_tweak(["igg.deb"], ["[*] extracting ipa..", "[*] extracted ipa",
+                                           "tar (child): xz: Cannot exec: No such file or directory",
+                                           "[*] extracted igg.deb",
+                                           "[*] generating ipa with compression level 6..",
+                                           "[*] generated ipa at /jobs/x/out/patched.ipa"])
+        self.assertEqual(job.state, jq.FAILED)
+        self.assertEqual(job.status["reason"], "nothing_injected")
+        self.assertEqual(job.status["error"], "no tweak was injected")
+        self.assertFalse(os.path.exists(job.p("out", "patched.ipa")))
+
+    def test_injected_tweak_is_done(self):
+        for line in ("[*] injected DebTweak.dylib", "[*] auto-injected CydiaSubstrate.framework",
+                     "[?] DebTweak.dylib already existed, replacing"):
+            job = self.run_tweak(["t.deb"], ["[*] extracted t.deb", line, "[*] generated ipa at x"])
+            self.assertEqual(job.state, jq.DONE, line)
+
+    def test_dylib_not_injected_fails(self):
+        job = self.run_tweak(["a.dylib"], ["[*] generated ipa at x"])
+        self.assertEqual(job.status["reason"], "nothing_injected")
+
+    def test_no_tweaks_means_no_injection_needed(self):
+        job = self.run_tweak([], ["[*] changed name to \"X\"", "[*] generated ipa at x"])
+        self.assertEqual(job.state, jq.DONE)
+
+    def test_expects_injection(self):
+        self.assertTrue(self.run.expects_injection({"files": ["A.DEB"]}))
+        self.assertTrue(self.run.expects_injection({"files": ["x.zip", "b.dylib"]}))
+        self.assertFalse(self.run.expects_injection({"files": ["bundles.zip"]}))
+        self.assertFalse(self.run.expects_injection({}))
+        self.assertFalse(self.run.injected_any(["[?] injected nothing", "x [*] injected y"]))
+
     def test_done(self):
         job = self.run_with("ok", ["[*] done"], write_out=True)
         self.assertEqual(job.state, jq.DONE)

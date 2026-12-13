@@ -250,6 +250,21 @@ def run_tool(job: jq.Job, cmd: list[str], started: Optional[float] = None,
     return outcome, list(tail)
 
 
+# cyan prints "[*] injected X" for every item it adds, "[*] auto-injected X" for a dependency it adds,
+# and only "[?] X already existed, replacing" when the item was already in the app (a re-patch).
+_INJECTED = re.compile(r"^(?:\[\*\] (?:auto-)?injected |\[\?\] .+ already existed, replacing$)")
+
+
+def expects_injection(spec: dict) -> bool:
+    """True when the user sent tweaks (.deb or .dylib) that must end up injected."""
+    return any(isinstance(n, str) and n.lower().endswith((".deb", ".dylib"))
+               for n in (spec.get("files") or []))
+
+
+def injected_any(tail: list) -> bool:
+    return any(isinstance(line, str) and _INJECTED.match(line) for line in tail)
+
+
 def process(job: jq.Job) -> None:
     log.info("job %s: start", job.id)
     started = time.time()
@@ -265,6 +280,10 @@ def process(job: jq.Job) -> None:
         finally:
             timings["check"] = round(time.monotonic() - t0, 1)
         outcome, tail = run_tool(job, cmd, started, timings)
+        # cyan carries on when a .deb can't be unpacked (e.g. tar lacking a decompressor) or holds
+        # nothing injectable, and then repacks the app unchanged. Never report that as a success.
+        if outcome == "ok" and expects_injection(job.spec) and not injected_any(tail):
+            outcome = "nothing_injected"
     except (safety.UnsafeInput, JobError) as e:
         outcome, tail = "rejected", [str(e)]
     except Exception as e:  # never let one job kill the worker
@@ -293,10 +312,11 @@ def process(job: jq.Job) -> None:
             "too_big": "stopped: the job used more disk than allowed",
             "oom": "stopped: ran out of memory (2 GB limit)",
             "rejected": "rejected before patching",
+            "nothing_injected": "no tweak was injected",
             "failed": "the patching tool failed",
             "ok": "the patching tool did not produce an .ipa",
         }
-        reason = outcome if outcome in ("timeout", "too_big", "rejected", "oom") else "failed"
+        reason = outcome if outcome in ("timeout", "too_big", "rejected", "oom", "nothing_injected") else "failed"
         if reason == "failed" and any("is encrypted" in line for line in tail):
             reason = "encrypted"
         try:
