@@ -23,7 +23,10 @@ or a notice.
 Tweak library: the 💾 button next to an add-on keeps its file id in <jobs>/.library/<uid>.json
 (at most 20 items, never swept); 📚 Library on Home adds one to the job by re-fetching it.
 Adding a .deb, .dylib or .zip turns Thin to arm64 on unless the user set Thin by hand in this
-job (spec["touched"] lists the option keys changed by button). A finished job's out/thumb.jpg,
+job (spec["touched"] lists the option keys changed by button). Each library item has a command
+name (cmd); a text made only of commands (common/commands.py) adds those library items and
+options to the staging job, or, as a reply to an .ipa, starts a job from it and queues it at once
+(run_commands). A finished job's out/thumb.jpg,
 when the worker made one, goes with the document as its thumbnail.
 
 Progress is cosmetic: the .ipa download percentage comes from the size of the
@@ -61,6 +64,7 @@ from aiogram.types import (BotCommand, BotCommandScopeChat, CallbackQuery, FSInp
 
 from bot import appinfo, janitor, ui
 from bot.config import MB, Config
+from common import commands as cmds
 from common import jobqueue as jq
 from common import options as opt
 from common import plistcheck
@@ -81,12 +85,16 @@ KEY_OF = {v: k for k, v in CODE_OF.items()}
 KEYS_FIELD = {"plist": "plist_keys", "entitlements": "ent_keys"}
 KIND_LABEL = {".deb": "tweak", ".dylib": "dylib", ".zip": "bundle zip", ".cyan": "options file"}
 PAGES = {"h": "home", "o": "opts", "a": "adv", "d": "details", "f": "files", "b": "library"}
-STAGING_PAGES = ("home", "opts", "adv", "details", "files", "library", "prompt")
+STAGING_PAGES = ("home", "opts", "adv", "details", "files", "library", "prompt", "rename")
+RENAME = "c"                              # Session.awaiting code of the library rename prompt
 GONE = ("message to edit not found", "message can't be edited", "message_id_invalid",
         "message not found")
 COMMANDS = (("start", "How it works and the limits"), ("status", "Bring your panel down here"),
-            ("cancel", "Stop and delete your job"), ("help", "How it works and the limits"))
+            ("cancel", "Stop and delete your job"), ("help", "How it works and the limits"),
+            ("library", "Your saved tweaks and their commands"))
 APPINFO_TIMEOUT = 10
+COMMANDS_WAIT_SEC = 20 * 60   # a command message that starts a job waits this long for its files
+MAX_PROBLEMS = 3              # distinct 'can't add' notices a command message shows
 RECIPES = janitor.RECIPES                 # <jobs>/.recipes/<uid>.json, one per user (the latest)
 RECIPE_TTL = janitor.RECIPE_TTL           # 7 days
 RECIPE_KINDS = ("files", "cyan", "icon", "plist", "entitlements")
@@ -101,7 +109,8 @@ THUMB_MAX_BYTES = 200 * 1024              # the worker's out/thumb.jpg (Telegram
 @dataclass
 class Session:
     job_id: Optional[str] = None
-    awaiting: Optional[tuple[str, str]] = None   # (job_id, prompt code n v b m k l x)
+    awaiting: Optional[tuple[str, str]] = None   # (job_id, prompt code n v b m k l x, or c: rename)
+    renaming: Optional[str] = None               # library item id the rename prompt (code c) is for
     pending: dict = field(default_factory=dict)  # (job_id, name in in/) -> kind, while downloading
     view: str = "home"                           # last staging view shown
 
@@ -124,6 +133,7 @@ class App:
         self.shown: dict[str, Shown] = {}      # tracker throttle, per job
         self.confirming: set[str] = set()      # jobs showing the "Stop this job?" view
         self.poll = 3.0                        # tracker poll interval (s)
+        self.wait_poll = 0.5                   # a starting command message's wait for files (s)
         self.final_tries = 5                   # attempts to show the delivery result on the panel
         self.min_edit = 3.0                    # at most one progress edit per job this often (s)
         self.dl_poll = 2.0                     # download progress: scan the Bot API temp dir this often (s)
@@ -386,9 +396,7 @@ class App:
         pending = bool(s and any(jid == job.id for jid, _ in s.pending))
         library = []
         if job.state == jq.STAGING:  # the panel shows it on Home and the library view only
-            library = [{"id": it["id"], "name": it["name"], "size": it["size"],  # never a file id
-                        "kind": KIND_LABEL.get(os.path.splitext(it["stored_name"])[1].lower(), "file")}
-                       for it in self.load_library(spec.get("user_id"))]
+            library = self.library_shown(spec.get("user_id"))
         return ui.Ctx(job_id=job.id, spec=spec, status=status, file_sizes=sizes, limits=self.limits(),
                       queue_pos=pos, queue_total=total, now=time.time(), pending=pending, library=library,
                       plist_keys=spec.get("plist_keys"), ent_keys=spec.get("ent_keys"),
@@ -510,9 +518,11 @@ class App:
         if not job.spec.get("ipa"):
             return ui.View("receiving", notice=notice)  # the .ipa is still downloading
         s = self.session(job.spec.get("user_id"))
+        if s.awaiting == (job.id, RENAME) and s.renaming:
+            return ui.View("rename", prompt_key=s.renaming, notice=notice)
         if s.awaiting and s.awaiting[0] == job.id:
             return ui.View("prompt", prompt_key=s.awaiting[1], notice=notice)
-        name = s.view if s.view in STAGING_PAGES and s.view != "prompt" else "home"
+        name = s.view if s.view in STAGING_PAGES and s.view not in ("prompt", "rename") else "home"
         return ui.View(name, notice=notice)
 
     async def notify(self, m: Message, note: ui.Html, fallback: Optional[str] = None) -> None:
@@ -531,10 +541,14 @@ class App:
         dp = self.dp
         dp.update.outer_middleware(self.allow_list)
         private = F.chat.type == "private"
-        dp.message.register(self.cmd_start, private, CommandStart())
-        dp.message.register(self.cmd_start, private, Command("help"))
-        dp.message.register(self.cmd_status, private, Command("status"))
-        dp.message.register(self.cmd_cancel, private, Command("cancel"))
+        # A command message naming two or more commands goes to the command path whatever its first
+        # token is: '/cancel /igg' must not cancel, '/library /igg' must not only list.
+        dp.message.register(self.on_text, private, F.text, self.is_multi_command)
+        dp.message.register(self.cmd_start, private, CommandStart(ignore_case=True))
+        dp.message.register(self.cmd_start, private, Command("help", ignore_case=True))
+        dp.message.register(self.cmd_status, private, Command("status", ignore_case=True))
+        dp.message.register(self.cmd_cancel, private, Command("cancel", ignore_case=True))
+        dp.message.register(self.cmd_library, private, Command("library", ignore_case=True))
         dp.message.register(self.on_document, private, F.document)
         dp.message.register(self.on_photo, private, F.photo)
         dp.message.register(self.on_text, private, F.text)
@@ -656,34 +670,39 @@ class App:
         return limit if size > limit else None
 
     async def receive_ipa(self, m: Message, file_id: str, safe: str, size: int,
-                          shown: Optional[str] = None, keep_staging: bool = False) -> bool:
+                          shown: Optional[str] = None, keep_staging: bool = False,
+                          show_home: bool = True) -> Optional[tuple[str, bool]]:
         """safe: the ASCII-safe name, for notices. shown: the readable (Unicode) name kept as
         ipa_name for the panel and the result's file name; the file on disk is always in/app.ipa.
 
         keep_staging (reply to start): an existing staging job is kept and nothing is downloaded.
-        Returns True when the user has a staging job with its .ipa (or a kept staging job).
+        Returns (job id, created) when the user has a staging job with its .ipa (created: this
+        call made it) or a kept staging job (created False); None otherwise.
         """
         uid = m.from_user.id
-        if keep_staging and self.staging_job(uid) is not None:
-            return True  # the replied .ipa is not needed: the add-on goes to the current job
+        if keep_staging:
+            kept = self.staging_job(uid)
+            if kept is not None:
+                return kept.id, False  # the replied .ipa is not needed: the add-on goes to the current job
         if size > self.cfg.max_upload:
             await self.notify(m, ui.notice("too_big", name=safe, size=size, limit=self.cfg.max_upload))
-            return False
+            return None
         if not self.disk_ok():
             await self.notify(m, ui.notice("low_disk", free_gb=self.free_gb()))
-            return False
+            return None
         async with self.lock(uid):
             busy = self.user_active_job(uid) is not None
             if not busy:
-                if keep_staging and self.staging_job(uid) is not None:
-                    return True
+                kept = self.staging_job(uid) if keep_staging else None
+                if kept is not None:
+                    return kept.id, False
                 job = await self.open_job(uid, m.chat.id, file_id, shown or safe, size)
         if busy:
             await self.reply(m, ui.ALREADY_BUSY)
-            return False
-        ok = await self.download_ipa(uid, job, file_id, safe, size)
+            return None
+        ok = await self.download_ipa(uid, job, file_id, safe, size, show_home=show_home)
         await self.react(m, "👌" if ok else "👎")
-        return ok
+        return (job.id, True) if ok else None
 
     async def open_job(self, uid: int, chat_id, ipa_file_id: str, ipa_name: str, size: int,
                        options: Optional[dict] = None, touched: Optional[list] = None) -> jq.Job:
@@ -902,11 +921,19 @@ class App:
         uid = m.from_user.id
         text = m.text or ""
         reaction = None
+        names = cmds.tokenize(text, await self.bot_usernames()) if text.lstrip().startswith("/") else None
         async with self.lock(uid):
             s = self.session(uid)
             job = self.staging_job(uid)
             aw = s.awaiting
-            if job is not None and aw and aw[0] == job.id and aw[1] in opt.VALUE_CODES:
+            if (job is not None and aw == (job.id, RENAME) and s.renaming
+                    and (names is None or len(names) == 1)):
+                # The rename prompt takes the text, even a single '/name' (that is the new name);
+                # a message naming several commands can't be a name: it runs as commands.
+                reaction = await self.rename_command(s, job, s.renaming, text)
+            elif names is not None:
+                pass  # a command message (it wins over an open value prompt); handled below
+            elif job is not None and aw and aw[0] == job.id and aw[1] in opt.VALUE_CODES:
                 key = opt.VALUE_CODES[aw[1]]
                 value = opt.validate_value(key, text)
                 if value is None:
@@ -925,7 +952,264 @@ class App:
         if reaction:
             await self.react(m, reaction)
             return
+        if names is not None:
+            await self.run_commands(m, names)
+            return
         await self.cmd_status(m)
+
+    # ----- reply commands -----
+
+    async def is_multi_command(self, m: Message) -> bool:
+        """Filter: m is a command message naming two or more different commands."""
+        text = m.text or ""
+        if not text.lstrip().startswith("/"):
+            return False
+        names = cmds.tokenize(text, await self.bot_usernames())
+        return names is not None and len(set(names)) > 1
+
+    async def bot_usernames(self) -> tuple:
+        """The bot's own usernames (aiogram caches getMe); empty when they can't be read."""
+        names = await self.quietly(self.bot.usernames())
+        return tuple(names) if isinstance(names, tuple) else ()
+
+    def library_shown(self, uid) -> list[dict]:
+        """The user's library as ui shows it: id, name, kind, size and command. Never a file id."""
+        return [{"id": it["id"], "name": it["name"], "size": it["size"], "cmd": it["cmd"],
+                 "kind": KIND_LABEL.get(os.path.splitext(it["stored_name"])[1].lower(), "file")}
+                for it in self.load_library(uid)]
+
+    async def cmd_library(self, m: Message) -> None:
+        """/library: the owner's library commands and the option commands, with the how-to."""
+        await self.quietly(m.answer(ui.library_listing(self.library_shown(m.from_user.id))))
+
+    async def rename_command(self, s: Session, job: jq.Job, iid: str, text: str) -> str:
+        """The rename prompt's answer: a new command name for library item iid.
+
+        Caller holds the lock. Returns the reaction for the user's message.
+        """
+        uid = job.spec.get("user_id")
+        items = self.load_library(uid)
+        item = next((it for it in items if it["id"] == iid), None)
+        if item is None:
+            s.awaiting, s.renaming = None, None
+            await self.show(job, ui.View("library"))
+            return "👎"
+        new, problem = cmds.check_rename(text, [it["cmd"] for it in items if it is not item])
+        if new is None:
+            err = ui.notice(f"cmd_{problem}", input=text)  # cmd_bad, cmd_reserved or cmd_taken
+            await self.show(job, ui.View("rename", prompt_key=iid, error=err))
+            return "👎"
+        if new != item["cmd"]:
+            item["cmd"] = new
+            if not self.save_library(uid, items):
+                await self.show(job, ui.View("rename", prompt_key=iid))
+                await self.quietly(self.bot.send_message(job.spec.get("chat_id"), ui.LIB_UPDATE_FAILED_ALERT))
+                return "👎"
+        s.awaiting, s.renaming = None, None
+        await self.show(job, ui.View("library", notice=ui.notice("cmd_renamed", name=item["name"], cmd=new)))
+        return "👌"
+
+    async def run_commands(self, m: Message, names: list[str]) -> None:
+        """A command message: library tweaks and options for a job (see README, Reply commands).
+
+        As a reply to an .ipa (and no staging job): a job from that .ipa gets everything named and
+        starts at once, unless something named is unknown or can't be used, which the panel says.
+        With a staging job: everything named goes to it; it starts only when /go is named too.
+        A start waits for the .ipa and anything already on its way (wait_until_ready). The bot's
+        own commands inside a list do nothing and block a start (on_text gets every message naming
+        two or more commands, ahead of the Command handlers). Otherwise the user gets the /library
+        listing. The lock is never held across a download.
+        """
+        uid = m.from_user.id
+        src = m.reply_to_message.document if m.reply_to_message is not None else None
+        replied_ipa = src is not None and (src.file_name or "").lower().endswith(".ipa")
+        async with self.lock(uid):
+            busy = self.user_active_job(uid) is not None
+            has_staging = self.staging_job(uid) is not None
+        if busy:
+            await self.reply(m, ui.ALREADY_BUSY)
+            return
+        if not has_staging and not replied_ipa:
+            await self.reply(m, ui.library_listing(self.library_shown(uid)))
+            return
+        want_go = "go" in names
+        if has_staging:
+            async with self.lock(uid):
+                job = self.staging_job(uid)
+                job_id = job.id if job is not None else None
+            auto = want_go
+        else:
+            # Reply to start: the replied .ipa starts a job (a staging job opened meanwhile is kept).
+            src_name = src.file_name or "app.ipa"
+            got = await self.receive_ipa(m, src.file_id, self.safe_name(src_name), src.file_size or 0,
+                                         ui.display_file_name(src_name), keep_staging=True, show_home=False)
+            if got is None:
+                return
+            job_id, created = got
+            auto = created or want_go
+        if job_id is None:
+            await self.reply(m, ui.library_listing(self.library_shown(uid)))
+            return
+
+        by_cmd = {it["cmd"]: it for it in self.load_library(uid)}
+        unknown, alone, wanted_items, option_cmds, seen = [], [], [], [], set()
+        for n in names:
+            if n in seen:
+                continue
+            seen.add(n)
+            if n == "go":
+                continue
+            if n in cmds.OPTION_COMMANDS:
+                option_cmds.append(n)
+            elif n in cmds.BASE_COMMANDS:
+                alone.append(n)  # /start, /cancel, /library ...: only on their own, never inside a list
+            elif n in by_cmd:
+                wanted_items.append((n, by_cmd[n]))
+            else:
+                unknown.append(n)
+
+        applied, failed, problems, no_bundle = [], [], [], False
+        to_fetch, coming = [], []
+        async with self.lock(uid):
+            s = self.session(uid)
+            job = self.staging_job(uid)
+            if job is None or job.id != job_id:
+                return  # discarded or replaced meanwhile
+            if s.awaiting and s.awaiting[0] == job.id:
+                s.awaiting, s.renaming = None, None
+            spec = job.spec
+            o = dict(spec.get("options") or {})
+            touched = self.clean_touched(spec.get("touched"))
+            for n in option_cmds:
+                key = cmds.option_key(n)
+                if n == cmds.RANDOM_ID:
+                    info = spec.get("info") if isinstance(spec.get("info"), dict) else {}
+                    value = ui.random_bundle_id(info.get("bundle_id"))
+                    if value is None:
+                        no_bundle = True
+                        continue
+                    o["bundle_id"] = value
+                else:
+                    o[key] = True
+                    if key not in touched:
+                        touched.append(key)  # named by the user: an added tweak leaves it as is
+                applied.append(n)
+            spec["options"] = opt.clean_options(o)
+            spec["touched"] = touched
+            job.save_spec()
+            in_job = list(spec.get("files") or []) + list(spec.get("cyan") or [])
+            for n, item in wanted_items:
+                if item["stored_name"] in in_job:
+                    applied.append(n)  # already in this job: nothing to fetch
+                    continue
+                if (job.id, item["stored_name"]) in s.pending:
+                    # On its way already (the same message sent twice, or the ➕ button): not a
+                    # duplicate; a start waits for it and checks that it arrived.
+                    applied.append(n)
+                    coming.append((n, item["stored_name"]))
+                    continue
+                note = self.library_reserve(s, job, item)
+                if note is not None:
+                    problems.append(note)
+                else:
+                    to_fetch.append((n, item))
+
+        owned = {item["stored_name"] for _, item in to_fetch}
+        try:
+            for n, item in to_fetch:
+                state, _ = await self.fetch_library_now(uid, job, item)
+                owned.discard(item["stored_name"])
+                if state == "gone":
+                    return  # discarded or replaced meanwhile
+                (applied if state == "ok" else failed).append(n)
+        finally:
+            s = self.session(uid)
+            for name in owned:  # reservations not handled (the job went away): release them
+                s.pending.pop((job.id, name), None)
+
+        # The same reason for every item (low disk, the add-on limit) is said once, and a few at most.
+        problems = list(dict.fromkeys(problems))
+        if len(problems) > MAX_PROBLEMS:
+            problems = problems[:MAX_PROBLEMS] + [ui.notice("more", n=len(problems) - MAX_PROBLEMS)]
+        trouble = bool(unknown or alone or failed or no_bundle or problems)
+
+        def notes_now() -> list:
+            notes = []
+            if applied:
+                notes.append(ui.notice("cmd_applied", names=applied))
+            if unknown:
+                notes.append(ui.notice("cmd_unknown", names=unknown))
+            if alone:
+                notes.append(ui.notice("cmd_alone", names=alone))
+            if failed:
+                notes.append(ui.notice("cmd_failed", names=failed))
+            if no_bundle:
+                notes.append(ui.notice("cmd_no_bundle"))
+            return notes + problems
+
+        if auto and not trouble:
+            # Start once the .ipa and everything on its way have arrived (never holding the lock).
+            if not await self.wait_until_ready(uid, job_id, notes_now()):
+                return  # discarded, replaced or started meanwhile
+        async with self.lock(uid):
+            s = self.session(uid)
+            job = self.staging_job(uid)
+            if job is None or job.id != job_id:
+                return
+            in_job = set(job.spec.get("files") or []) | set(job.spec.get("cyan") or [])
+            lost = [n for n, target in coming if target not in in_job and (job.id, target) not in s.pending]
+            if lost:  # the other fetch of it failed
+                for n in lost:
+                    applied.remove(n)
+                failed.extend(lost)
+                trouble = True
+            notes = notes_now()
+            ready = bool(job.spec.get("ipa")) and not any(jid == job.id for jid, _ in s.pending)
+            if auto and trouble:
+                notes.append(ui.notice("cmd_not_started"))
+            elif auto and not ready:
+                notes.append(ui.notice("cmd_still_receiving"))  # waited long enough: nothing is wrong
+            note = ui.Html("\n".join(notes)) if notes else None
+            if auto and not trouble and ready:
+                start_note = ui.notice("cmd_starting", names=applied) if applied else None
+                alert, _ = await self.start_job(s, job, start_note)
+                if job.state == jq.QUEUED:
+                    reaction = "👌"
+                else:
+                    if alert == ui.ALREADY_BUSY:
+                        await self.reply(m, alert)
+                    reaction = "👎"  # otherwise start_job's panel says why (queue full, low disk)
+            else:
+                s.view = "home"
+                await self.show(job, self.current_view(job, note), bump=True)
+                reaction = "👎" if trouble else "👌"
+        await self.react(m, reaction)
+
+    async def wait_until_ready(self, uid: int, job_id: str, notes: list) -> bool:
+        """A starting command message: wait (up to COMMANDS_WAIT_SEC) until the job has its .ipa
+        and nothing else is on its way. The panel says so while it waits.
+
+        Returns False when the job was discarded, replaced or started meanwhile, else True (ready,
+        or waited long enough: the caller checks which). The lock is never held while sleeping.
+        """
+        deadline = time.monotonic() + COMMANDS_WAIT_SEC
+        said = False
+        while True:
+            async with self.lock(uid):
+                s = self.session(uid)
+                job = self.staging_job(uid)
+                if job is None or job.id != job_id:
+                    return False
+                if job.spec.get("ipa") and not any(jid == job.id for jid, _ in s.pending):
+                    return True
+                if time.monotonic() >= deadline:
+                    return True
+                if not said:
+                    note = ui.Html("\n".join(notes + [ui.notice("cmd_waiting")]))
+                    s.view = "home"
+                    await self.show(job, self.current_view(job, note), bump=True)
+                    said = True
+            await asyncio.sleep(self.wait_poll)
 
     # ----- buttons -----
 
@@ -1087,6 +1371,13 @@ class App:
                 return (ui.LIB_STALE_ALERT if not found else ui.LIB_UPDATE_FAILED_ALERT), True
             view = "library" if self.load_library(spec.get("user_id")) else "home"
             await self.show(job, ui.View(view, notice=note))
+        elif verb == "lc":  # rename a library item's command: the prompt takes the next text
+            item = next((it for it in self.load_library(spec.get("user_id")) if it["id"] == args[0]), None)
+            if item is None:
+                await self.show(job, ui.View("library"))
+                return ui.LIB_STALE_ALERT, True
+            s.awaiting, s.renaming = (job.id, RENAME), item["id"]
+            await self.show(job, ui.View("rename", prompt_key=item["id"]))
         elif verb == "rb":  # random bundle-id suffix on the app's own bundle id
             info = spec.get("info") if isinstance(spec.get("info"), dict) else {}
             value = ui.random_bundle_id(info.get("bundle_id"))
@@ -1117,8 +1408,11 @@ class App:
             await self.begin_again(uid, spec.get("chat_id"), recipe)
         return None, False
 
-    async def start_job(self, s: Session, job: jq.Job) -> tuple[Optional[str], bool]:
-        """Queue a staging job. Caller holds the user lock (taken before the enqueue lock)."""
+    async def start_job(self, s: Session, job: jq.Job,
+                        note: Optional[ui.Html] = None) -> tuple[Optional[str], bool]:
+        """Queue a staging job. Caller holds the user lock (taken before the enqueue lock).
+
+        note: shown on the Queued panel (a command message names what it started with)."""
         uid = job.spec.get("user_id")
         if not job.spec.get("ipa") or any(jid == job.id for jid, _ in s.pending):
             await self.show(job, ui.View("home"))
@@ -1149,7 +1443,7 @@ class App:
         s.awaiting = None
         if s.job_id == job.id:
             s.job_id = None
-        await self.show(job, ui.View("queued"))
+        await self.show(job, ui.View("queued", notice=note))
         self.track(job.id)
         return None, False
 
@@ -1420,9 +1714,24 @@ class App:
             ids.add(iid)
             names.add(stored)
             out.append({"id": iid, "name": name, "stored_name": stored, "kind": kind, "size": size,
-                        "file_id": fid, "saved_at": at})
+                        "file_id": fid, "saved_at": at, "cmd": it.get("cmd")})
             if len(out) >= LIBRARY_MAX:
                 break
+        # Command names: a stored one is kept when it is valid, not reserved and not taken by an
+        # earlier item; the rest (items saved before commands existed) get one derived from their
+        # file name, in file order, and the library is written back once (best effort).
+        used, migrate = set(), []
+        for it in out:
+            c = it["cmd"]
+            if cmds.is_valid(c) and c not in cmds.RESERVED and c not in used:
+                used.add(c)
+            else:
+                migrate.append(it)
+        for it in migrate:
+            it["cmd"] = cmds.derive(it["stored_name"], used)
+            used.add(it["cmd"])
+        if migrate:
+            self.save_library(uid, out)
         return out
 
     def save_library(self, uid: int, items: list[dict]) -> bool:
@@ -1471,11 +1780,13 @@ class App:
         iid = secrets.token_hex(3)
         while iid in ids:
             iid = secrets.token_hex(3)
+        # A newer version of a saved tweak keeps its command (the user may have renamed it).
+        cmd = old["cmd"] if old is not None else cmds.derive(name, [it["cmd"] for it in items])
         items.append({"id": iid, "name": name, "stored_name": name, "kind": kind, "size": size,
-                      "file_id": fid, "saved_at": time.time()})
+                      "file_id": fid, "saved_at": time.time(), "cmd": cmd})
         if not self.save_library(uid, items):
             return None, ui.LIB_SAVE_FAILED_ALERT
-        return ui.notice("saved", name=name, replaced=old is not None), None
+        return ui.notice("saved", name=name, replaced=old is not None, cmd=cmd), None
 
     def library_remove(self, uid: int, iid: str) -> tuple[bool, Optional[ui.Html]]:
         """Forget a library item (its file id only; jobs keep their copies).
@@ -1501,31 +1812,45 @@ class App:
         item = next((it for it in self.load_library(job.spec.get("user_id")) if it["id"] == iid), None)
         if item is None:
             return False, None
-        target, kind = item["stored_name"], item["kind"]
-        names = list(job.spec.get("files") or []) + list(job.spec.get("cyan") or [])
-        pend = [n for (jid, n), k in s.pending.items() if jid == job.id and k in ("files", "cyan")]
-        if target in names or target in RESERVED or (job.id, target) in s.pending:
-            return True, ui.notice("dup", name=target)
-        if len(names) + len(pend) >= self.cfg.max_files:
-            return True, ui.notice("limit", max_files=self.cfg.max_files)
-        limit = self.too_big(kind, item["size"])
-        if limit is not None:
-            return True, ui.notice("too_big", name=target, size=item["size"], limit=limit)
-        if not self.disk_ok():
-            return True, ui.notice("low_disk", free_gb=self.free_gb())
-        s.pending[(job.id, target)] = kind
+        note = self.library_reserve(s, job, item)
+        if note is not None:
+            return True, note
         task = asyncio.create_task(self.fetch_library_item(job.spec.get("user_id"), job, item))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
         return True, None
 
-    async def fetch_library_item(self, uid: int, job: jq.Job, item: dict) -> None:
-        """Re-fetch a saved add-on by its file id (the same fetch as an upload), then show Home
-        with the result. The worker checks it like any upload.
+    def library_reserve(self, s: Session, job: jq.Job, item: dict) -> Optional[ui.Html]:
+        """Check that a library item can go into the job and reserve its name in s.pending.
+
+        Caller holds the lock. Returns None when reserved (the caller must fetch it or release the
+        reservation), else the notice saying why not (duplicate, over the limit, too big, low disk).
+        """
+        target, kind = item["stored_name"], item["kind"]
+        names = list(job.spec.get("files") or []) + list(job.spec.get("cyan") or [])
+        pend = [n for (jid, n), k in s.pending.items() if jid == job.id and k in ("files", "cyan")]
+        if target in names or target in RESERVED or (job.id, target) in s.pending:
+            return ui.notice("dup", name=target)
+        if len(names) + len(pend) >= self.cfg.max_files:
+            return ui.notice("limit", max_files=self.cfg.max_files)
+        limit = self.too_big(kind, item["size"])
+        if limit is not None:
+            return ui.notice("too_big", name=target, size=item["size"], limit=limit)
+        if not self.disk_ok():
+            return ui.notice("low_disk", free_gb=self.free_gb())
+        s.pending[(job.id, target)] = kind
+        return None
+
+    async def fetch_library_now(self, uid: int, job: jq.Job,
+                                item: dict) -> tuple[str, Optional[ui.Html]]:
+        """Re-fetch a reserved library item into the job (the same fetch as an upload) and release
+        its reservation. The lock is taken only after the download.
+
+        Returns ('ok', the added notice), ('failed', the error notice) or ('gone', None) when the
+        job was discarded or replaced meanwhile. The worker checks the file like any upload.
         """
         s = self.session(uid)
         kind, target = item["kind"], item["stored_name"]
-        owned = True  # this task's reservation in s.pending; once released, a same-named one is the user's
         tmp = job.p("in", f".upload-{secrets.token_hex(6)}")
         try:
             error = None
@@ -1536,26 +1861,45 @@ class App:
                 error = ui.notice("lib_failed", name=target)
             async with self.lock(uid):
                 s.pending.pop((job.id, target), None)
-                owned = False
                 cur = self.staging_job(uid)
                 if cur is None or cur.id != job.id:
-                    return  # discarded or replaced meanwhile
+                    return "gone", None
                 if error is None:
                     error = self.place_addon(cur, kind, tmp, target, target)
-                if error is None:
-                    note = self.store_addon(cur, s, kind, target, item["file_id"], None)
-                    view = (self.current_view(cur, note)  # keep a prompt (or Receiving) on screen
-                            if (s.awaiting and s.awaiting[0] == cur.id) or not cur.spec.get("ipa")
-                            else ui.View("home", notice=note))
+                if error is not None:
+                    return "failed", error
+                try:
+                    return "ok", self.store_addon(cur, s, kind, target, item["file_id"], None)
+                except OSError as e:
+                    log.warning("library add failed: %s", type(e).__name__)
+                    return "failed", ui.notice("lib_failed", name=target)
+        finally:
+            self.remove_quietly(tmp)
+
+    async def fetch_library_item(self, uid: int, job: jq.Job, item: dict) -> None:
+        """The library button's task: fetch_library_now, then show Home with the result."""
+        s = self.session(uid)
+        target = item["stored_name"]
+        owned = True  # this task's reservation in s.pending; once released, a same-named one is the user's
+        try:
+            state, note = await self.fetch_library_now(uid, job, item)
+            owned = False
+            if state == "gone":
+                return
+            async with self.lock(uid):
+                cur = self.staging_job(uid)
+                if cur is None or cur.id != job.id:
+                    return
+                if state == "ok" and not ((s.awaiting and s.awaiting[0] == cur.id) or not cur.spec.get("ipa")):
+                    view = ui.View("home", notice=note)
                 else:
-                    view = self.current_view(cur, error)
+                    view = self.current_view(cur, note)  # keep a prompt (or Receiving) on screen
                 await self.show(cur, view)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             log.warning("library add failed: %s", type(e).__name__)
         finally:
-            self.remove_quietly(tmp)
             if owned:
                 s.pending.pop((job.id, target), None)
 

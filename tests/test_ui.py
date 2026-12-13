@@ -12,6 +12,7 @@ HAVE_AIOGRAM = importlib.util.find_spec("aiogram") is not None
 
 if HAVE_AIOGRAM:
     from bot import ui  # imported unguarded: a broken ui must fail, not skip
+    from common import commands as cmds
     from common import options as opt
 
 TAG = "a1b2c3"
@@ -37,7 +38,8 @@ def lib_items(hostile: str = "", n: int = 20) -> list:
     """A full library with long (or hostile) names, a file_id on each, and two malformed entries."""
     items = [{"id": f"{i:06x}", "name": ((hostile or "L") * 100)[:90] + f"{i:02d}.deb",
               "kind": (hostile or "tweak") * 10, "size": 123456789, "file_id": FAKE_FILE_ID,
-              "stored_name": "x.deb", "saved_at": 1.0} for i in range(n)]
+              "stored_name": "x.deb", "saved_at": 1.0,
+              "cmd": ("t" + "x" * 17 + f"{i:02d}") if i % 3 else (hostile or None)} for i in range(n)]
     return items + [{"id": "ZZZ", "name": "bad id"}, "not a dict"]
 
 
@@ -85,6 +87,10 @@ def every_view(ctx):
         for err in (None, ui.notice("invalid", input=EVIL * 30, reason=EVIL * 30), EVIL * 100):
             t, kb = ui.render(ui.View("prompt", prompt_key=key, error=err, notice=EVIL * 50), ctx)
             out.append((f"prompt:{key}", t, kb))
+    for lib_id in ("000001", "000000", "abcdef"):  # abcdef: not in the library
+        for err in (None, ui.notice("cmd_bad", input=EVIL * 30), EVIL * 100):
+            t, kb = ui.render(ui.View("rename", prompt_key=lib_id, error=err, notice=EVIL * 50), ctx)
+            out.append((f"rename:{lib_id}", t, kb))
     return out
 
 
@@ -232,7 +238,7 @@ class Callbacks(unittest.TestCase):
                         self.assertTrue(ui.valid_args(verb, args, n_items))
                         seen.add(verb)
         self.assertTrue({"p", "t", "v", "u", "clr", "rm", "c", "go", "x", "x!", "k", "k!", "ra", "ra!",
-                         "sv", "lb", "lr", "rb"} <= seen, seen)
+                         "sv", "lb", "lr", "lc", "rb"} <= seen, seen)
 
     def test_rm_binds_name(self):
         ctx = max_ctx()
@@ -1033,9 +1039,19 @@ class SmallBatch(unittest.TestCase):
         text, kb = ui.render(ui.View("library"), ctx)
         check_html(self, text, "library")
         self.assertIn("📚 <b>Your library</b> (1 of 20)", text)
-        self.assertIn("<code>iGameGod.deb</code> — tweak · 2.0 MB", text)
-        self.assertEqual(callbacks(kb), [f"{TAG}:lb:00ab12", f"{TAG}:lr:00ab12", f"{TAG}:p:h"])
-        self.assertEqual(self.buttons(kb), ["➕ iGameGod.deb", "🗑", "⬅️ Back"])
+        self.assertIn("1. <code>iGameGod.deb</code> — tweak · 2.0 MB", text)  # no cmd yet: no /name
+        self.assertEqual(callbacks(kb), [f"{TAG}:lb:00ab12", f"{TAG}:lc:00ab12", f"{TAG}:lr:00ab12",
+                                         f"{TAG}:p:h"])
+        self.assertEqual(self.buttons(kb), ["➕ iGameGod.deb", "✏️", "🗑", "⬅️ Back"])
+        ctx.library[0]["cmd"] = "igg"
+        text, _ = ui.render(ui.View("library"), ctx)
+        self.assertIn("1. <b>/igg</b> <code>iGameGod.deb</code> — tweak · 2.0 MB", text)
+        for bad in ("IGG", "1gg", "g", "a" * 21, "<b>", "igg ", 5, None):
+            ctx.library[0]["cmd"] = bad
+            with self.subTest(cmd=repr(bad)):
+                text, _ = ui.render(ui.View("library"), ctx)
+                check_html(self, text, "library bad cmd")
+                self.assertIn("1. <code>iGameGod.deb</code>", text)
         ctx.library = []
         text, kb = ui.render(ui.View("library"), ctx)
         self.assertIn("Nothing saved yet", text)
@@ -1064,7 +1080,13 @@ class SmallBatch(unittest.TestCase):
         self.assertEqual(ui.parse_cb(f"{TAG}:rb"), (TAG, "rb", []))
         self.assertEqual(ui.parse_cb(f"{TAG}:p:b"), (TAG, "p", ["b"]))
         self.assertEqual(ui.parse_cb(f"{TAG}:t:gm:1"), (TAG, "t", ["gm", "1"]))
-        for bad in ("lb:abcde", "lb:ABCDEF", "lb:a1b2c3:1", "lb:a1b2c3d", "lb", "lr:abcdeg", "lr",
+        self.assertEqual(ui.parse_cb(f"{TAG}:lc:00ab12"), (TAG, "lc", ["00ab12"]))
+        self.assertTrue(ui.valid_args("lc", ["00ab12"], 0))
+
+        self.assertFalse(ui.valid_args("lc", ["00ab1"], 0))
+        self.assertFalse(ui.valid_args("lc", [], 0))
+        for bad in ("lc", "lc:abcde", "lc:ABCDEF", "lc:a1b2c3:1", "lc:a1b2c3d", "lc:igg",
+                    "lb:abcde", "lb:ABCDEF", "lb:a1b2c3:1", "lb:a1b2c3d", "lb", "lr:abcdeg", "lr",
                     "rb:1", "sv:1", "sv:01:abcd", "sv:1:abcde", "t:gm:2", "t:gmx:1", "p:bb",
                     "rm:123456:abcd", "c:000006", "v:nnnnnn"):
             with self.subTest(data=bad):
@@ -1119,6 +1141,212 @@ class SmallBatch(unittest.TestCase):
             with self.subTest(code=code):
                 self.assertNotIn(f"{TAG}:rb", callbacks(kb))
                 self.assertNotIn("Game Center", text)
+
+
+
+@unittest.skipUnless(HAVE_AIOGRAM, "aiogram is not installed")
+class Commands(unittest.TestCase):
+    """Library commands: the /cmd in the library, the rename prompt, the /library listing, notices."""
+
+    def lib(self):
+        return [{"id": "00ab12", "name": "iGameGod.deb", "kind": "tweak", "size": 2 * ui.MB,
+                 "cmd": "igg", "file_id": FAKE_FILE_ID},
+                {"id": "00cd34", "name": "Other.dylib", "kind": "dylib", "size": 1000}]
+
+    def ctx(self, library=None):
+        spec = {"ipa": "app.ipa", "ipa_name": "Game.ipa", "info": {"bundle_id": "com.example.game"},
+                "files": [], "cyan": [], "options": {}}
+        return ui.Ctx(job_id=JOB_ID, spec=spec, library=self.lib() if library is None else library)
+
+    def test_item_cmd(self):
+        self.assertEqual(ui.item_cmd({"cmd": "igg"}), "igg")
+        self.assertEqual(ui.item_cmd({"cmd": "a_1"}), "a_1")
+        for bad in ("IGG", "1gg", "g", "a" * 21, "<b>", "igg ", "thin", "go", "library", 5, None):
+            with self.subTest(cmd=repr(bad)):
+                self.assertIsNone(ui.item_cmd({"cmd": bad}))
+        self.assertIsNone(ui.item_cmd("igg"))
+        self.assertIsNone(ui.item_cmd(None))
+
+    def test_rename_view(self):
+        ctx = self.ctx()
+        self.assertIsNone(ui.prompt_code("lc:00ab12"))  # never mistaken for a value prompt
+        for key in ("ffffff", None, "", "<b>", 5, "lc:00ab12"):
+            with self.subTest(key=repr(key)):
+                text, kb = ui.render(ui.View("rename", prompt_key=key, error=EVIL), ctx)
+                check_html(self, text, "rename missing")
+                self.assertIn("no longer in your library", text)
+                self.assertEqual(callbacks(kb), [f"{TAG}:p:b"])
+
+    def test_rename_prompt(self):
+        ctx = self.ctx()
+        text, kb = ui.render(ui.View("rename", prompt_key="00ab12"), ctx)
+        check_html(self, text, "rename")
+        self.assertIn("✏️ <b>Rename a command</b>", text)
+        self.assertIn("<code>iGameGod.deb</code>", text)
+        self.assertIn("Now: <code>/igg</code>", text)
+        self.assertIn("Send the new command name.", text)
+        self.assertIn("starting with a letter", text)
+        self.assertEqual(callbacks(kb), [f"{TAG}:p:b"])
+        self.assertNotIn(FAKE_FILE_ID, text)
+        text, _ = ui.render(ui.View("rename", prompt_key="00cd34"), ctx)
+        self.assertIn("Now: <i>none yet</i>", text)
+        text, kb = ui.render(ui.View("rename", prompt_key="ffffff"), ctx)  # removed meanwhile
+        self.assertIn("no longer in your library", text)
+        self.assertEqual(callbacks(kb), [f"{TAG}:p:b"])
+        for kind in ("cmd_bad", "cmd_reserved", "cmd_taken"):
+            err = ui.notice(kind, input=EVIL * 20)
+            text, _ = ui.render(ui.View("rename", prompt_key="00ab12", error=err), ctx)
+            with self.subTest(kind=kind):
+                check_html(self, text, kind)
+                self.assertIn(err, text)
+                self.assertNotIn("<b>&", text)
+
+    def test_rename_error_copy(self):
+        self.assertIn("2–20 characters", ui.notice("cmd_bad", input="A"))
+        self.assertIn("<code>A b</code>", ui.notice("cmd_bad", input=" A b "))
+        for typed in ("help", "/help"):
+            t = ui.notice("cmd_reserved", input=typed)
+            self.assertIn("<code>/help</code>", t)
+            self.assertIn("one of the bot's own commands", t)
+        self.assertIn("<code>/igg</code> <i>is already used by another item", ui.notice("cmd_taken", input="igg"))
+        t = ui.notice("cmd_renamed", cmd="aim", name="Aim.deb")
+        self.assertEqual(t, "✏️ <i>Renamed:</i> <code>/aim</code> <i>now adds</i> <code>Aim.deb</code>")
+
+    def test_listing(self):
+        t = ui.library_listing(self.lib())
+        check_html(self, t, "listing")
+        self.assertIn("/igg — <code>iGameGod.deb</code> — tweak · 2.0 MB", t)
+        self.assertIn("<i>(no command)</i> <code>Other.dylib</code>", t)
+        for name, (_, label) in cmds.OPTION_COMMANDS.items():
+            self.assertIn(f"/{name} — {ui.e(label)}", t)
+        self.assertIn("↩️ Reply to an .ipa with /igg /thin — combine as many as you like.", t)
+        self.assertIn("/go", t)
+        self.assertNotIn(FAKE_FILE_ID, t)
+        lib = self.lib()
+        lib[0]["cmd"] = "aim"
+        self.assertIn("Reply to an .ipa with /aim /thin", ui.library_listing(lib))
+        for empty in ([], None, "junk", [None, {"id": "bad"}]):
+            t = ui.library_listing(empty)
+            with self.subTest(lib=repr(empty)):
+                check_html(self, t, "empty listing")
+                self.assertIn("Nothing saved yet", t)
+                self.assertIn("/igg /thin", t)
+                self.assertIn("/thin — ", t)
+
+    def test_listing_limits(self):
+        for hostile in ("", EVIL, "&", "\U0001F600"):
+            lib = lib_items(hostile) + lib_items(hostile, n=5)
+            t = ui.library_listing(lib)
+            with self.subTest(hostile=hostile.encode("unicode_escape").decode("ascii")):
+                self.assertLessEqual(ui.ulen(t), ui.MAX_TEXT)
+                check_html(self, t, "listing")
+                self.assertNotIn(FAKE_FILE_ID, t)
+                self.assertIn("(20 of 20 library items)", t)
+                self.assertIn("combine as many as you like", t)
+                self.assertIn("/noglass", t)
+
+    def test_how_to(self):
+        self.assertEqual(ui.howto(), "↩️ Reply to an .ipa with /igg /thin — combine as many as you like.")
+        self.assertEqual(ui.howto("thin"), ui.howto())  # reserved: never shown as an example
+        self.assertEqual(ui.howto("<b>"), ui.howto())
+        self.assertIn("/aim /thin", ui.howto("aim"))
+        self.assertIn("/library", ui.welcome({}))
+
+    def test_notices(self):
+        t = ui.notice("cmd_unknown", cmds=["foo", "/bar"])
+        self.assertIn("<i>I don't know</i> <code>/foo</code> <code>/bar</code>", t)
+        self.assertIn("/library", t)
+        self.assertEqual(ui.notice("cmd_unknown", names=["foo"]), ui.notice("cmd_unknown", cmds=["foo"]))
+        self.assertEqual(ui.notice("cmd_failed", names=["igg"]),
+                         "⚠️ <i>Couldn't fetch</i> <code>/igg</code> <i>from your library — send the file again.</i>")
+        self.assertIn("Not started", ui.notice("cmd_not_started"))
+        self.assertIn("Start patching", ui.notice("cmd_not_started"))
+        self.assertEqual(ui.notice("cmd_applied", cmds=["igg", "thin"]),
+                         "✅ <i>Applied</i> <code>/igg</code> <code>/thin</code> <i>to your current job.</i>")
+        self.assertEqual(ui.notice("cmd_starting", cmds=["igg", "/thin"]),
+                         "🚀 <i>Starting with</i> <code>/igg</code> <code>/thin</code><i>…</i>")
+        self.assertIn("bundle ID", ui.notice("cmd_no_bundle"))
+        self.assertIn("<code>/randomid</code>", ui.notice("cmd_no_bundle"))
+        many = [EVIL * 10] * 20
+        for kind, kw in (("cmd_unknown", {"cmds": many}), ("cmd_failed", {"cmds": None}),
+                         ("cmd_applied", {"cmds": many}), ("cmd_starting", {"cmds": many}),
+                         ("cmd_unknown", {"cmds": None}), ("cmd_failed", {}), ("cmd_starting", {}),
+                         ("cmd_unknown", {"cmds": "solo"}),
+                         ("cmd_failed", {"names": many}), ("cmd_no_bundle", {}), ("cmd_not_started", {}),
+                         ("cmd_bad", {"input": EVIL * 30}), ("cmd_reserved", {}), ("cmd_taken", {"input": None}),
+                         ("cmd_renamed", {"cmd": EVIL, "name": EVIL}), ("cmd_renamed", {})):
+            t = ui.notice(kind, **kw)
+            with self.subTest(kind=kind):
+                check_html(self, t, kind)
+                self.assertIsInstance(t, ui.Html)
+                self.assertLessEqual(ui.ulen(t), 1000)
+                self.assertNotIn("\u202e", t)
+        self.assertIn("and 12 more", ui.notice("cmd_unknown", cmds=many))
+        self.assertIn("and 12 more", ui.notice("cmd_failed", names=many))
+        # all of them joined (as main.py does) on top of a full home still fits
+        joined = ui.Html("\n".join([ui.notice("cmd_applied", cmds=many), ui.notice("cmd_unknown", cmds=many),
+                                    ui.notice("cmd_failed", names=many), ui.notice("cmd_no_bundle"),
+                                    ui.notice("cmd_not_started")]))
+        text, _ = ui.render(ui.View("home", notice=joined), max_ctx(EVIL))
+        self.assertLessEqual(ui.ulen(text), ui.MAX_TEXT)
+        check_html(self, text, "home+joined")
+
+    def test_new_notices(self):
+        t = ui.notice("cmd_alone", names=["cancel", "library"])
+        self.assertIn("<code>/cancel</code> <code>/library</code> <i>only works on its own", t)
+        self.assertIn("as soon as everything has arrived", ui.notice("cmd_waiting"))
+        self.assertIn("Still receiving", ui.notice("cmd_still_receiving"))
+        self.assertNotIn("fix the above", ui.notice("cmd_still_receiving"))
+        self.assertEqual(ui.notice("more", n=4), "<i>…and 4 more</i>")
+        for kind, kw in (("cmd_alone", {"names": [EVIL * 10] * 20}), ("cmd_alone", {}), ("cmd_waiting", {}),
+                         ("cmd_still_receiving", {}), ("more", {"n": EVIL})):
+            t = ui.notice(kind, **kw)
+            with self.subTest(kind=kind):
+                check_html(self, t, kind)
+                self.assertIsInstance(t, ui.Html)
+                self.assertLessEqual(ui.ulen(t), 1000)
+
+    def test_saved_names_the_command(self):
+        t = ui.notice("saved", name="YTLite_5.0.1_iphoneos-arm.deb", cmd="ytlite")
+        self.assertIn("<code>/ytlite</code>", t)
+        self.assertIn("reply to an .ipa with", t)
+        check_html(self, t, "saved")
+        t = ui.notice("saved", name="x.deb", replaced=True, cmd="igg")
+        self.assertIn("replaced the older one", t)
+        self.assertIn("<code>/igg</code>", t)
+        for bad in (None, EVIL, "thin", "IGG", 5):  # invalid or reserved: no command shown
+            t = ui.notice("saved", name=EVIL, cmd=bad)
+            with self.subTest(cmd=repr(bad)):
+                check_html(self, t, "saved")
+                self.assertNotIn("reply to an .ipa", t)
+                self.assertNotIn("<b>&", t)
+
+    def test_home_notice_never_overflows(self):
+        # A command message naming all 20 library commands while the disk is low: the same
+        # notice 20 times on top of a full home still renders within Telegram's limit.
+        low = ui.notice("low_disk", free_gb=1)
+        many = [EVIL * 10] * 20
+        joined = ui.Html("\n".join([ui.notice("cmd_applied", cmds=many)] + [low] * 20
+                                    + [ui.notice("cmd_not_started")]))
+        for hostile in ("", EVIL):
+            text, _ = ui.render(ui.View("home", notice=joined), max_ctx(hostile))
+            with self.subTest(hostile=bool(hostile)):
+                self.assertLessEqual(ui.ulen(text), ui.MAX_TEXT)
+                check_html(self, text, "home+20 notices")
+                self.assertIn("Add-ons", text)
+        text, _ = ui.render(ui.View("home", notice=low), max_ctx())
+        self.assertIn("low on disk", text)  # a normal notice is kept whole
+
+    def test_lc_callback_fits(self):
+        ctx = self.ctx(library=lib_items(EVIL))
+        _, kb = ui.render(ui.View("library"), ctx)
+        lcs = [d for d in callbacks(kb) if ":lc:" in d]
+        self.assertEqual(len(lcs), 20)
+        for d in lcs:
+            self.assertLessEqual(len(d.encode("utf-8")), 64)
+            tag, verb, args = ui.parse_cb(d)
+            self.assertEqual((tag, verb), (TAG, "lc"))
+            self.assertTrue(ui.valid_args(verb, args, 0))
 
 
 if __name__ == "__main__":

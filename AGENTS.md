@@ -15,12 +15,13 @@ for the full picture.
 
 | Path | What |
 |---|---|
-| `bot/main.py` | aiogram app: allow-list, uploads, the one-panel UI, queueing, delivery (with the icon thumbnail), reply to start, Patch again, the tweak library, janitor loop |
+| `bot/main.py` | aiogram app: allow-list, uploads, the one-panel UI, queueing, delivery (with the icon thumbnail), reply to start, Patch again, the tweak library, reply commands, janitor loop |
 | `bot/ui.py` | every user-facing string and view (pure functions, no I/O) |
 | `bot/janitor.py` | deletes old job folders, week-old Patch again recipes and the Bot API cache (never the tweak library) |
 | `bot/appinfo.py` | reads Info.plist out of the `.ipa` for the app card (display only) |
 | `common/jobqueue.py` | the file-based queue shared by bot and worker (`<job>/job.json`, `status.json`) |
 | `common/options.py`, `common/plistcheck.py` | option validation, plist checks (shared) |
+| `common/commands.py` | reply commands: library command names, the reserved list, the option-command table, the message tokenizer (stdlib only) |
 | `worker/run.py` | picks queued jobs, runs cyan with a watchdog, writes status, stages and timings |
 | `worker/safety.py` | checks every input before cyan runs |
 | `worker/thumb.py` | the app's icon as `out/thumb.jpg` (CgBI PNG decode in stdlib, Pillow for the JPEG); best effort, never fails a job |
@@ -95,6 +96,21 @@ Some worker tests are POSIX-only and skip on Windows; `tests/e2e_worker.py` runs
 - **Thin by default:** adding a `.deb`/`.dylib`/`.zip` turns `thin` on unless its key is in
   `spec["touched"]` (options the user set by button in this job); the recipe carries `touched`
   (an older recipe without it counts Thin as set by hand, so Patch again keeps its Thin choice).
+- **Reply commands:** a text made only of `/name` tokens (max 20) is a command message
+  (`common/commands.tokenize`); it wins over an open value prompt, but the rename prompt (✏️ in
+  📚 Library, `Session.awaiting` code `c`) takes the next text when it is a single `/name`. A command
+  message naming two or more different commands is routed to `on_text` by a filter registered
+  before the `Command(...)` handlers, so `/cancel /igg` never cancels: `/start /help /status /cancel
+  /library` inside a list are reported as "only on its own" and block a start. A start waits (lock
+  released, up to `COMMANDS_WAIT_SEC`) for the `.ipa` and anything already in `s.pending`, then checks
+  that each awaited item really arrived. Library
+  items carry `cmd` in `<jobs>/.library/<uid>.json`; `load_library` derives a missing, invalid,
+  reserved or duplicate one from the file name and writes the file back once. A replaced item (same
+  name, new size) keeps its `cmd`. As a reply to an `.ipa` with no staging job, the job starts at
+  once only if every name was known, every tweak was fetched and `/randomid` found a bundle ID;
+  library fetches are awaited one by one (reserved in `s.pending` first, lock never held across a
+  download). Never log command names or message text. Commands map only to the owner's own library
+  items and ipabot's existing options: no built-in tweak catalog.
 - **Pillow exists only in the worker image.** Import `PIL` lazily inside the function that needs
   it; tests that need it skip without it, and the pure-Python parts (CgBI decode, PNG chunks) are
   tested with the stdlib only. CI's `worker-e2e` runs `tests/test_thumb.py` inside the worker image

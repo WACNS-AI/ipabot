@@ -27,6 +27,7 @@ from typing import Optional
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from common import commands as cmds
 from common import options as opt
 
 MAX_TEXT = 4096
@@ -34,7 +35,7 @@ TARGET_TEXT = 3800
 MAX_CAPTION = 1024
 MB = 1024 * 1024
 
-VIEWS = ("home", "opts", "adv", "details", "files", "library", "prompt", "discard", "again", "receiving",
+VIEWS = ("home", "opts", "adv", "details", "files", "library", "prompt", "rename", "discard", "again", "receiving",
          "queued",
          "running", "cancelling", "kill", "uploading", "done", "failed", "cancelled")
 
@@ -250,8 +251,9 @@ _H4_RE = re.compile(r"[0-9a-f]{4}")
 LIB_ID_RE = re.compile(r"[0-9a-f]{6}")
 # ra: Patch again; ra!: confirm replacing a job; rb: random bundle-id suffix
 _NO_ARGS = ("go", "x", "x!", "k", "k!", "ra", "ra!", "rb")
-# sv: save add-on i to the library; lb: add library item to the job; lr: remove library item
-VERBS = ("p", "t", "v", "u", "clr", "rm", "c", "sv", "lb", "lr") + _NO_ARGS
+# sv: save add-on i to the library; lb: add library item to the job; lr: remove library item;
+# lc: rename a library item's command
+VERBS = ("p", "t", "v", "u", "clr", "rm", "c", "sv", "lb", "lr", "lc") + _NO_ARGS
 
 
 def tag_of(job_id: str) -> str:
@@ -275,7 +277,7 @@ def _static_ok(verb: str, args: list[str]) -> bool:
     if len(args) != 1:
         return False
     a = args[0]
-    if verb in ("lb", "lr"):
+    if verb in ("lb", "lr", "lc"):
         return bool(LIB_ID_RE.fullmatch(a))
     if verb == "p":
         return a in _PAGES
@@ -293,7 +295,7 @@ def _static_ok(verb: str, args: list[str]) -> bool:
 def valid_args(verb: str, args: list[str], n_items: int) -> bool:
     """Per-verb argument check; for rm and sv the index must also be < n_items.
 
-    lb/lr only check the id's shape: the caller looks it up in the user's library.
+    lb/lr/lc only check the id's shape: the caller looks it up in the user's library.
     """
     if verb not in VERBS or not isinstance(args, list) or not _static_ok(verb, args):
         return False
@@ -324,7 +326,8 @@ def parse_cb(data) -> Optional[tuple[str, str, list[str]]]:
 class View:
     name: str
     notice: Optional[str] = None      # one-time line on top; an Html from notice() is kept as is
-    prompt_key: Optional[str] = None  # n v b m k l x (or name, version, bundle_id, min_os, icon, plist, entitlements)
+    prompt_key: Optional[str] = None  # n v b m k l x (or name, version, bundle_id, min_os, icon, plist, entitlements);
+    #                                   for View('rename'): the library item's 6-hex id
     error: Optional[str] = None       # prompt error line; an Html from notice('invalid') is kept as is
 
 
@@ -442,6 +445,13 @@ def _library(ctx: Ctx) -> list[dict]:
     return out[:MAX_LIBRARY]
 
 
+def item_cmd(it) -> Optional[str]:
+    """The item's command name ('cmd' in the library JSON, without '/') when it is well formed and
+    not reserved, else None (the library is untrusted here)."""
+    c = it.get("cmd") if isinstance(it, dict) else None
+    return c if cmds.is_valid(c) and c not in cmds.RESERVED else None
+
+
 def _addons(ctx: Ctx) -> list[tuple[str, str]]:
     """(name, kind) for every add-on, in spec order: files, .cyan, plist, entitlements, icon."""
     s = ctx.spec
@@ -548,6 +558,13 @@ def _home(ctx: Ctx, tag: str, notice) -> tuple[str, InlineKeyboardMarkup]:
     changes = _change_lines(o) or ["<i>None — the app will be repacked as is.</i>"]
     top = _notice_html(notice)
     foot = ["", "<i>Send tweaks any time, or tap 🚀 Start patching.</i>"] if items else []
+    if top:
+        # The notice gives way to the panel: whole lines past the room left are cut (never the
+        # middle of a tag), and it is dropped when not even one line fits.
+        bare = ulen("\n".join(head + ["", "<b>Add-ons</b> (00 of 00)", "", "<b>Changes</b>"] + changes + foot))
+        room = TARGET_TEXT - bare - 2 - 600  # 600: the add-on lines keep at least this much
+        cut = fit_lines(top.split("\n"), room) if room > 0 else []
+        top = "\n".join(cut) if cut and not cut[0].startswith("<i>…and ") else ""
 
     def assemble(lines: list[str]) -> str:
         return "\n".join(([top, ""] if top else []) + head + [
@@ -690,6 +707,26 @@ def prompt_code(key) -> Optional[str]:
     return _PROMPT_CODES.get(key) if isinstance(key, str) else None
 
 
+RENAME_RULE = ("2–20 characters: lowercase letters, digits or _, starting with a letter. "
+               "Not one of the bot's own commands, and not one another item already uses.")
+
+
+def _rename_prompt(ctx: Ctx, tag: str, lib_id, error) -> tuple[str, InlineKeyboardMarkup]:
+    """The rename prompt of library item lib_id (a stale or junk id says the item is gone)."""
+    it = next((x for x in _library(ctx) if x["id"] == lib_id), None) if isinstance(lib_id, str) else None
+    lines = ["✏️ <b>Rename a command</b>"]
+    if error:
+        lines.append(_notice_html(error))
+    if it is None:
+        lines += ["", "<i>That item is no longer in your library.</i>"]
+    else:
+        c = item_cmd(it)
+        now = f"<code>/{c}</code>" if c else "<i>none yet</i>"
+        lines += [f"📦 <code>{e(_mid(it.get('name') or 'file', 60))}</code>", f"Now: {now}", "",
+                  "Send the new command name.", f"<i>{e(RENAME_RULE)}</i>"]
+    return "\n".join(lines), _kb([[_btn("⬅️ Back", tag, "p:b")]])
+
+
 def _prompt(ctx: Ctx, tag: str, key, error) -> tuple[str, InlineKeyboardMarkup]:
     code = prompt_code(key) or "n"
     label, rule = _PROMPTS[code]
@@ -747,20 +784,27 @@ def _files(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
     return text, _kb(rows)
 
 
+def _cmd_html(it) -> str:
+    """'<b>/igg</b> ' for an item with a well-formed command, else '' (ctx.library is untrusted)."""
+    c = item_cmd(it)
+    return f"<b>/{c}</b> " if c else ""
+
+
 def _library_view(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
     items = _library(ctx)
     head = f"📚 <b>Your library</b> ({len(items)} of {MAX_LIBRARY})"
-    foot = "<i>Tap ➕ to add one to this job, 🗑 to forget it (the job keeps its copy).</i>"
+    foot = ("<i>Tap ➕ to add one to this job, ✏️ to rename its command, 🗑 to forget it "
+            "(the job keeps its copy). Reply to an .ipa with the commands to patch it in one go.</i>")
     rows = []
     if items:
-        lines = [f"{i}. <code>{e(_mid(it.get('name') or 'file', 60))}</code> — "
+        lines = [f"{i}. {_cmd_html(it)}<code>{e(_mid(it.get('name') or 'file', 60))}</code> — "
                  f"{_short(it.get('kind') or 'file', 32)} · {_size(it.get('size'))}"
                  for i, it in enumerate(items, 1)]
         lines = fit_lines(lines, TARGET_TEXT - ulen(head) - ulen(foot) - 4)
         text = "\n".join([head, ""] + lines + ["", foot])
         for it in items:
             rows.append([_btn(f"➕ {_mid(it.get('name') or 'file', 20)}", tag, f"lb:{it['id']}"),
-                         _btn("🗑", tag, f"lr:{it['id']}")])
+                         _btn("✏️", tag, f"lc:{it['id']}"), _btn("🗑", tag, f"lr:{it['id']}")])
     else:
         text = f"{head}\n\n<i>Nothing saved yet — tap 💾 next to an add-on to keep it.</i>"
     rows.append([_btn("⬅️ Back", tag, "p:h")])
@@ -921,6 +965,8 @@ def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
         text, kb = _library_view(ctx, tag)
     elif name == "prompt":
         text, kb = _prompt(ctx, tag, view.prompt_key, view.error)
+    elif name == "rename":
+        text, kb = _rename_prompt(ctx, tag, view.prompt_key, view.error)
     elif name == "discard":
         n = _n_addons(ctx)
         also = f" and {_n(n, 'add-on')}" if n else ""
@@ -1062,6 +1108,20 @@ def _limit_text(limit) -> str:
     return f"{_mb(limit)} MB" if limit >= MB else f"{max(limit, 0) // 1024} KB"
 
 
+def _names(x) -> list:
+    if isinstance(x, str):
+        return [x]
+    return list(x) if isinstance(x, (list, tuple)) else []
+
+
+def _cmds_html(names, show: int = 8) -> str:
+    """'<code>/igg</code> <code>/thin</code>' for typed (untrusted) command names, capped and escaped."""
+    names = [str(c) for c in _names(names) if c is not None and str(c).strip()]
+    shown = " ".join(f"<code>/{e(clip(_clean(c).strip().lstrip('/'), 32))}</code>" for c in names[:show])
+    more = f" and {len(names) - show} more" if len(names) > show else ""
+    return (shown or "<code>/?</code>") + more
+
+
 def notice(kind: str, /, **kw) -> Html:
     """One-time panel notice (safe HTML; every value is escaped here).
 
@@ -1073,6 +1133,14 @@ def notice(kind: str, /, **kw) -> Html:
     again_missing: names= (list of file names that couldn't be fetched)
     saved: name=, replaced= (bool: an item with the same name was replaced)
     lib_dup: name=   lib_removed: name=   lib_full: max_items=   lib_failed: name=
+    cmd_bad / cmd_reserved / cmd_taken: input= (the typed name; rename prompt errors)
+    cmd_renamed: cmd=, name= (the item's file name)
+    cmd_applied / cmd_starting / cmd_unknown / cmd_failed: cmds= or names= (command names, with or
+    without '/')   cmd_no_bundle (/randomid without a bundle ID)
+    cmd_alone: names= (/start, /cancel ... named inside a command message)
+    cmd_not_started (a command message that would have started did not; after the other notices)
+    cmd_waiting (a starting command message waits for files)   cmd_still_receiving (it gave up)
+    saved: cmd= (the item's command, shown with the how-to)   more: n= ('…and n more')
     """
     name = _short(kw.get("name") or "file", 100)
     if kind in ("added", "replaced"):
@@ -1123,7 +1191,12 @@ def notice(kind: str, /, **kw) -> Html:
         return Html(f"⚠️ <i>Couldn't fetch again:</i> {shown}{more} — <i>send {it} again if you need {it}.</i>")
     if kind == "saved":
         older = " <i>(replaced the older one)</i>" if kw.get("replaced") is True else ""
-        return Html(f"💾 <i>Saved</i> <code>{name}</code> <i>to your library</i>{older}")
+        cmd = kw.get("cmd")
+        use = (f" — <i>reply to an .ipa with</i> {_cmds_html([cmd], show=1)}"
+               if cmds.is_valid(cmd) and cmd not in cmds.RESERVED else "")
+        return Html(f"💾 <i>Saved</i> <code>{name}</code> <i>to your library</i>{older}{use}")
+    if kind == "more":
+        return Html(f"<i>…and {e(kw.get('n'))} more</i>")
     if kind == "lib_dup":
         return Html(f"💾 <i>Already in your library:</i> <code>{name}</code>")
     if kind == "lib_removed":
@@ -1134,7 +1207,74 @@ def notice(kind: str, /, **kw) -> Html:
     if kind == "lib_failed":
         return Html(f"⚠️ <i>Couldn't fetch</i> <code>{name}</code> <i>from your library — send it "
                     "again.</i>")
+    if kind in ("cmd_bad", "cmd_reserved", "cmd_taken"):
+        if kind == "cmd_bad":
+            typed = f"<code>{e(clip(_clean(kw.get('input') or '').strip(), 40))}</code>"
+            return Html(f"⚠️ {typed} <i>won't work: use 2–20 characters — lowercase letters, digits "
+                        "or _, starting with a letter (like</i> <code>igg</code><i>).</i>")
+        typed = _cmds_html([kw.get("input")], show=1)  # '/name' as a command
+        if kind == "cmd_reserved":
+            return Html(f"⚠️ {typed} <i>is one of the bot's own commands — pick another name.</i>")
+        return Html(f"⚠️ {typed} <i>is already used by another item in your library — pick another "
+                    "name.</i>")
+    if kind == "cmd_renamed":
+        return Html(f"✏️ <i>Renamed:</i> {_cmds_html([kw.get('cmd')])} <i>now adds</i> <code>{name}</code>")
+    cmd_list = _cmds_html(kw.get("cmds", kw.get("names")))
+    if kind == "cmd_applied":
+        return Html(f"✅ <i>Applied</i> {cmd_list} <i>to your current job.</i>")
+    if kind == "cmd_starting":
+        return Html(f"🚀 <i>Starting with</i> {cmd_list}<i>…</i>")
+    if kind == "cmd_unknown":
+        return Html(f"⚠️ <i>I don't know</i> {cmd_list} — <i>send /library to see your commands.</i>")
+    if kind == "cmd_failed":
+        return Html(f"⚠️ <i>Couldn't fetch</i> {cmd_list} <i>from your library — send the file again.</i>")
+    if kind == "cmd_no_bundle":
+        return Html("⚠️ <code>/randomid</code><i>: couldn't read the app's bundle ID — set one in</i> "
+                    "✏️ <b>Name &amp; icon</b> <i>instead.</i>")
+    if kind == "cmd_alone":
+        return Html(f"⚠️ {cmd_list} <i>only works on its own — send it in a message by itself.</i>")
+    if kind == "cmd_not_started":
+        return Html("⏸ <i>Not started — fix the above, then tap</i> <b>🚀 Start patching</b><i>.</i>")
+    if kind == "cmd_waiting":
+        return Html("⏬ <i>Starting as soon as everything has arrived…</i>")
+    if kind == "cmd_still_receiving":
+        return Html("⏬ <i>Still receiving — tap</i> <b>🚀 Start patching</b> <i>when it's ready.</i>")
     raise ValueError(f"unknown notice {kind!r}")
+
+
+HOWTO = "↩️ Reply to an .ipa with /igg /thin — combine as many as you like."
+
+
+def howto(example=None) -> str:
+    """The one-line how-to (HTML), with the user's own first command in place of /igg when given."""
+    if cmds.is_valid(example) and example not in cmds.RESERVED:
+        return e(HOWTO.replace("/igg", f"/{example}", 1))
+    return e(HOWTO)
+
+
+def library_listing(library) -> str:
+    """The /library reply (HTML, no keyboard): the owner's library commands, the option commands and
+    the how-to. library: the same item dicts as Ctx.library; file ids are never read."""
+    items = _library(Ctx(library=library if isinstance(library, list) else []))
+    head = f"📚 <b>Your commands</b> ({len(items)} of {MAX_LIBRARY} library items)"
+    if items:
+        lib = []
+        for it in items:
+            c = item_cmd(it)
+            what = (f"<code>{e(_mid(it.get('name') or 'file', 60))}</code> — "
+                    f"{_short(it.get('kind') or 'file', 32)} · {_size(it.get('size'))}")
+            lib.append(f"/{c} — {what}" if c else f"<i>(no command)</i> {what}")
+    else:
+        lib = ["<i>Nothing saved yet — tap 💾 next to an add-on on the panel to keep it here.</i>"]
+    opts = ["⚙️ <b>Options</b>"] + [f"/{name} — {e(label)}" for name, (_, label) in cmds.OPTION_COMMANDS.items()]
+    first = next((item_cmd(it) for it in items if item_cmd(it)), None)
+    foot = [howto(first),
+            "<i>With a job open, send them without replying; add /go to start it. "
+            "Tap ✏️ in 📚 Library to rename a command.</i>"]
+    fixed = ulen(head) + sum(ulen(x) + 1 for x in opts + foot) + 6
+    lib = fit_lines(lib, TARGET_TEXT - fixed)
+    return "\n".join([head, ""] + lib + [""] + opts + [""] + foot)
+
 
 
 def _mb_or_gb(mb: int) -> str:
@@ -1155,6 +1295,7 @@ def welcome(limits: dict) -> str:
             "3️⃣ Pick options on the panel and tap <b>🚀 Start patching</b>\n\n"
             "↩️ Reply to an .ipa in this chat with a tweak to patch it again.\n"
             "🔁 Tap Patch again on a finished job to reuse its app, tweaks and options.\n\n"
+            "/library — your saved tweaks as commands: reply to an .ipa with /igg /thin\n"
             "/status — bring your panel down here\n"
             "/cancel — stop and delete your job\n"
             "<blockquote expandable><b>Accepted files</b>\n"
