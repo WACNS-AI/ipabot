@@ -139,7 +139,8 @@ def result(job: jq.Job, case: str):
         check(all(isinstance(t.get(k), (int, float)) and t[k] >= 0 for k in ("unpack", "pack")),
               f"{case}: timings has unpack and pack")
         check(type(job.status.get("unpacked_mb")) is int, f"{case}: unpacked_mb is an integer")
-        check("stage" not in job.status, f"{case}: no stage left in the final status")
+        check("stage" not in job.status and "progress" not in job.status,
+              f"{case}: no stage or progress left in the final status")
     return job.state, (zipfile.ZipFile(out) if os.path.isfile(out) else None)
 
 
@@ -276,8 +277,8 @@ def main() -> None:
     job.reload()
     show_timings("job 4", job)
     check(job.state == jq.FAILED and job.status.get("error") == "rejected before patching", "traversal rejected")
-    check(job.status.get("reason") == "rejected" and "check" in (job.status.get("timings") or {}),
-          "rejected job has reason and check time")
+    check(job.status.get("reason") == "rejected" and "check" in (job.status.get("timings") or {})
+          and "progress" not in job.status, "rejected job has reason and check time, no progress")
 
     print(f"== {'ALL PASS' if failures == 0 else f'{failures} FAILED'}", flush=True)
     sys.exit(1 if failures else 0)

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import math
 import os
 import re
 import unicodedata
@@ -164,6 +165,39 @@ def _num(x) -> Optional[float]:
     return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) else None
 
 
+def _finite(x) -> Optional[float]:
+    v = _num(x)
+    return v if v is not None and math.isfinite(v) else None
+
+
+def _int(x, lo: int, hi: int) -> Optional[int]:
+    """x when it is a real int (not a bool) in lo..hi, else None."""
+    return x if isinstance(x, int) and not isinstance(x, bool) and lo <= x <= hi else None
+
+
+def _clock(sec) -> str:
+    """'0:42', '12:05', '1:02:03'."""
+    v = _finite(sec)
+    s = int(max(v, 0)) if v is not None else 0
+    if s < 3600:
+        return f"{s // 60}:{s % 60:02d}"
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+BAR_ON, BAR_OFF = "▰", "▱"
+
+
+def bar(pct, width: int = 10) -> str:
+    """'▰▰▰▰▱▱▱▱▱▱ 42%' for an int pct (clamped to 0..100); '' for anything else."""
+    if not isinstance(pct, int) or isinstance(pct, bool):
+        return ""
+    if not isinstance(width, int) or isinstance(width, bool) or not 1 <= width <= 50:
+        width = 10
+    p = max(0, min(100, pct))
+    on = p * width // 100
+    return f"{BAR_ON * on}{BAR_OFF * (width - on)} {p}%"
+
+
 def _n(count, word: str, plural: Optional[str] = None) -> str:
     """'No extensions', '1 extension', '9 extensions'."""
     try:
@@ -296,6 +330,8 @@ class Ctx:
     pending: bool = False
     plist_keys: Optional[int] = None
     ent_keys: Optional[int] = None
+    download: Optional[dict] = None         # {"got": bytes, "total": bytes} while the .ipa arrives
+    upload_started: Optional[float] = None  # when send_document started (same clock as now)
 
 
 _LIMIT_DEFAULTS = {"max_upload_mb": 1536, "max_unpacked_mb": 4096, "timeout_min": 10,
@@ -677,19 +713,68 @@ def _failed(ctx: Ctx) -> str:
 STAGES = ("check", "unpack", "patch", "pack")
 
 
+_MAX_DONE = 100000
+
+
+def _progress(status) -> dict:
+    """The worker's status['progress'], whitelisted: pct (int 0..100), done (int > 0), item (raw str)."""
+    p = (status or {}).get("progress") if isinstance(status, dict) else None
+    if not isinstance(p, dict):
+        return {}
+    out: dict = {}
+    pct = _int(p.get("pct"), 0, 100)
+    if pct is not None:
+        out["pct"] = pct
+    done = _int(p.get("done"), 1, _MAX_DONE)
+    if done is not None:
+        out["done"] = done
+        item = p.get("item")
+        if isinstance(item, str):
+            item = _mid(item, 40).strip()
+            if item:
+                out["item"] = item
+    return out
+
+
 def _stage_lines(ctx: Ctx) -> list[str]:
-    """Checklist for the running view; empty unless status['stage'] is one of STAGES."""
+    """Checklist for the running view; empty unless status['stage'] is one of STAGES.
+
+    The current stage shows the worker's progress: a bar for unpack and pack, a running
+    count and the latest item for patch (the total is unknown: a .deb can hold many).
+    Unpack shows 100% once passed.
+    """
     stage = (ctx.status or {}).get("stage")
     if not isinstance(stage, str) or stage not in STAGES:
         return []
     n = _n_addons(ctx)
     level = _opts(ctx).get("compress", opt.COMPRESS_DEFAULT)
-    labels = ("Checking files", "Unpacking",
+    labels = ["Checking files", "Unpacking",
               f"Injecting {_n(n, 'add-on')}" if n else "Applying changes",
-              f"Packing (compression {e(level)})")
+              f"Packing (compression {e(level)})"]
     cur = STAGES.index(stage)
+    prog = _progress(ctx.status)
+    if cur > 1:
+        labels[1] += " — 100%"
+    if stage in ("unpack", "pack") and "pct" in prog:
+        labels[cur] += f" — {bar(prog['pct'])}"
+    elif stage == "patch" and "done" in prog:
+        labels[2] = f"Injecting — {prog['done']} done"
+        if "item" in prog:
+            labels[2] += f" · latest: {e(prog['item'])}"
     marks = ["✅" if i < cur else "▶️" if i == cur else "▫️" for i in range(len(STAGES))]
     return [f"{m} {label}" for m, label in zip(marks, labels)]
+
+
+def _download(ctx: Ctx) -> Optional[tuple[int, int]]:
+    """(got, total) bytes from ctx.download when valid (total > 0), got clamped to total."""
+    d = ctx.download
+    if not isinstance(d, dict):
+        return None
+    total = _int(d.get("total"), 1, 1 << 50)
+    got = _int(d.get("got"), 0, 1 << 60)
+    if total is None or got is None:
+        return None
+    return min(got, total), total
 
 
 def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
@@ -722,8 +807,13 @@ def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
                 "will be deleted. This can't be undone.")
         kb = _kb([[_btn("🗑 Yes, discard", tag, "x!"), _btn("↩️ Keep", tag, "p:h")]])
     elif name == "receiving":
-        text = (f"📥 <b>Receiving</b> <code>{_short(ctx.spec.get('ipa_name') or 'app.ipa', 100)}</code>\n"
-                f"<i>{_mb(ctx.spec.get('ipa_size'))} MB — large apps take a moment.</i>")
+        head = f"📥 <b>Receiving</b> <code>{_short(ctx.spec.get('ipa_name') or 'app.ipa', 100)}</code>"
+        dl = _download(ctx)
+        if dl:
+            got, total = dl
+            text = f"{head}\n{bar(got * 100 // total)} · {_mb(got)} of {_mb(total)} MB"
+        else:
+            text = f"{head}\n<i>{_mb(ctx.spec.get('ipa_size'))} MB — large apps take a moment.</i>"
     elif name == "queued":
         if int(ctx.queue_pos) == 1:
             where = "⏳ <b>Next up</b> — starting in a moment"
@@ -736,7 +826,7 @@ def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
         kb = _cancel_kb(tag)
     elif name == "running":
         started = _started(ctx)
-        el = _dur(ctx.now - started) if started is not None and _num(ctx.now) is not None else "0s"
+        el = _clock(ctx.now - started) if started is not None and _num(ctx.now) is not None else "0:00"
         steps = _stage_lines(ctx)
         text = "\n".join([f"🛠 <b>Patching</b> {_short(_display(ctx), 64)}"]
                          + ([""] + steps if steps else [])
@@ -749,8 +839,12 @@ def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
     elif name == "cancelling":
         text = "⏳ <b>Stopping…</b> <i>deleting this job's files.</i>"
     elif name == "uploading":
-        text = (f"📤 <b>Uploading</b> <code>{e(out_name(ctx.spec))}</code> · {_mb(st.get('size'))} MB\n"
-                "<i>Big apps can take a minute.</i>")
+        head = f"📤 <b>Sending</b> <code>{e(out_name(ctx.spec))}</code> · {_mb(st.get('size'))} MB"
+        up, now = _finite(ctx.upload_started), _finite(ctx.now)
+        if up is not None and now is not None:
+            text = f"{head}\n⏱ {_clock(now - up)}"
+        else:
+            text = f"{head}\n<i>Big apps can take a minute.</i>"
     elif name == "done":
         el = _elapsed(ctx)
         took = f" in {_dur(el)}" if el is not None else ""

@@ -45,11 +45,16 @@ refused = set()    # id() of calls that raised
 # The refused request objects themselves, kept alive: once an object is freed, Python may give
 # its id() to a new request, which would then be wrongly counted as refused (a real flake).
 refused_keep = []
+gates = {}         # file_id -> asyncio.Event: the fake GetFile waits for it (a slow download)
+send_delay = [0.0]  # seconds the fake SendDocument takes (a slow upload)
+edit_log = []      # (time.monotonic(), EditMessageText) for every edit attempt, to check edit spacing
 
 
 class FakeSession(BaseSession):
     async def make_request(self, bot, method, timeout=None):
         calls.append(method)
+        if isinstance(method, EditMessageText):
+            edit_log.append((time.monotonic(), method))
         if isinstance(method, EditMessageText) and fail_edits[0] > 0:
             fail_edits[0] -= 1
             refused.add(id(method))
@@ -61,6 +66,8 @@ class FakeSession(BaseSession):
             refused_keep.append(method)
             raise TelegramRetryAfter(method=method, message="Too Many Requests: retry after 1",
                                      retry_after=1)
+        if isinstance(method, SendDocument) and send_delay[0] > 0:
+            await asyncio.sleep(send_delay[0])
         if isinstance(method, (SendMessage, SendDocument, EditMessageText)):
             mid[0] += 1
             m_id = method.message_id if isinstance(method, EditMessageText) else mid[0]
@@ -68,6 +75,8 @@ class FakeSession(BaseSession):
                                            "chat": {"id": 111, "type": "private"},
                                            "text": getattr(method, "text", "") or ""}).as_(bot)
         if isinstance(method, GetFile):
+            if method.file_id in gates:
+                await gates[method.file_id].wait()
             return File(file_id=method.file_id, file_unique_id="u", file_path=paths.get(method.file_id))
         if isinstance(method, (SetMessageReaction, DeleteMessage, SendChatAction, SetMyCommands,
                                EditMessageReplyMarkup, AnswerCallbackQuery)):
@@ -168,8 +177,6 @@ def make_ipa(name="Demo"):
 async def main():
     app = App(Config.from_env())
     app.bot.session = FakeSession()
-    app.poll = 0.1
-    app.min_edit = 0.0
     feed = lambda u: app.dp.feed_update(app.bot, u)  # noqa: E731
     ok = True
 
@@ -177,6 +184,11 @@ async def main():
         nonlocal ok
         print(("PASS " if cond else "FAIL ") + what)
         ok &= bool(cond)
+
+    check(app.min_edit == 3.0 and app.dl_poll == 2.0 and app.up_tick == 5.0,
+          "progress timing defaults (3 s edits, 2 s download polls, 5 s upload ticks)")
+    app.poll = 0.1
+    app.min_edit = 0.0
 
     async def wait_gone(path, tries=100):
         for _ in range(tries):
@@ -677,9 +689,246 @@ async def main():
     check(os.path.isdir(kept_job.path), "janitor keeps an equally old job the bot is tracking")
     kept_job.delete()
 
+    await progress_checks(app, feed, check, wait_gone, staging)
+
     print("ALL PASS" if ok else "SOME FAILED")
     shutil.rmtree(TMP, ignore_errors=True)
     sys.exit(0 if ok else 1)
+
+
+async def wait_for(cond, tries=100, step=0.05):
+    for _ in range(tries):
+        if cond():
+            return True
+        await asyncio.sleep(step)
+    return False
+
+
+async def progress_checks(app, feed, check, wait_gone, staging):
+    MB = 1024 * 1024
+    # The Bot API server keeps files it is still downloading in <BOT_API_DIR>/<token>/temp/.
+    # A ':' cannot be in a Windows file name, so the test points the bot at a 'tok' folder.
+    check(app.dl_dir == os.path.join(app.cfg.bot_api_dir, app.cfg.token, "temp"),
+          "download progress reads the token folder's temp dir")
+    app.dl_dir = os.path.join(BOTAPI, "tok", "temp")
+    os.makedirs(app.dl_dir, exist_ok=True)
+    app.dl_poll = 0.05
+
+    # ----- scan_download lists the partial files -----
+    scan = os.path.join(TMP, "scan")
+    os.makedirs(scan)
+    now = time.time()
+    for name, size, age in (("recent", 40, 0), ("bigger", 150, 0), ("old", 60, 120)):
+        fp = os.path.join(scan, name)
+        with open(fp, "wb") as f:
+            f.write(b"\1" * size)
+        os.utime(fp, (now - age, now - age))
+    os.makedirs(os.path.join(scan, "adir"))
+
+    def by_name(found):
+        return {k[0]: v for k, v in found.items()}
+    check(by_name(App.scan_download(scan, now)) == {"recent": (40, 40), "bigger": (150, 150)},
+          "scan: recent regular files only, with received bytes and size")
+    check(sorted(by_name(App.scan_download(scan))) == ["bigger", "old", "recent"],
+          "scan without a time (the snapshot): every regular file")
+    if hasattr(os.stat(scan), "st_blocks"):  # POSIX: sparse files and symlinks
+        sp = os.path.join(scan, "sparse")
+        with open(sp, "wb") as f:
+            f.seek(4 * MB)
+            f.write(b"\1")
+        got = by_name(App.scan_download(scan, time.time())).get("sparse")
+        check(got is not None and got[0] < MB and got[1] > 4 * MB,
+              f"scan: a sparse file counts its allocated blocks ({got})")
+        outside = os.path.join(TMP, "outside")
+        with open(outside, "wb") as f:
+            f.write(b"\1" * 90)
+        os.symlink(outside, os.path.join(scan, "link"))
+        check("link" not in by_name(App.scan_download(scan, time.time())), "scan: symlinks are not followed")
+    shutil.rmtree(scan, ignore_errors=True)
+
+    # ----- pick_download: which partial file is this job's -----
+    A, B, C, D = ("a", 1), ("b", 2), ("c", 3), ("d", 4)
+    app.dl_claims.clear()
+    pick = app.pick_download
+    check(pick("j1", {A: (40, 40), C: (10, 10)}, 100, frozenset({A})) == (C, 10) and app.dl_claims == {"j1": C},
+          "pick: a file that existed before the download is not this job's")
+    app.dl_claims.clear()
+    check(pick("j1", {A: (40, 40), B: (150, 150)}, 100, frozenset()) == (A, 40),
+          "pick: a file over the total is not this job's")
+    app.dl_claims.clear()
+    check(pick("j1", {A: (40, 40), C: (10, 10)}, 100, frozenset()) is None and not app.dl_claims,
+          "pick: two new files: no percentage (an add-on or another download could be either)")
+    app.dl_claims["j1"] = C
+    check(pick("j2", {A: (40, 40), C: (10, 10)}, 100, frozenset()) == (A, 40),
+          "pick: a file another job follows is not this job's")
+    check(pick("j1", {A: (40, 40), C: (12, 12), D: (90, 90)}, 100, frozenset()) == (C, 12),
+          "pick: a job keeps following its file when other files appear")
+    del app.dl_claims["j2"]
+    check(pick("j1", {A: (41, 41)}, 100, frozenset()) == (A, 41) and app.dl_claims == {"j1": A},
+          "pick: when its file is gone, a single new file is claimed")
+    app.dl_claims.clear()
+    check(pick("j1", {("a", 9): (5, 5)}, 100, frozenset({A})) == (("a", 9), 5),
+          "pick: a new file that reuses an old name is a new file")
+    app.dl_claims.clear()
+
+    # ----- the .ipa download shows a percentage before the file arrives -----
+    total = 10 * MB
+    gates["slow"] = asyncio.Event()
+    stale = os.path.join(app.dl_dir, "stale")  # another download, already in flight: 50%/60% if picked
+    with open(stale, "wb") as f:
+        f.write(b"\1" * (5 * MB))
+    calls.clear()
+    task = asyncio.create_task(feed(msg(111, document=doc("Slow.ipa", size=total, file_id="slow"))))
+    check(await wait_for(lambda: any(isinstance(c, GetFile) and c.file_id == "slow" for c in calls)),
+          "the .ipa download is in flight")
+    with open(stale, "ab") as f:
+        f.write(b"\1" * MB)
+    part = os.path.join(app.dl_dir, "part1")
+    with open(part, "wb") as f:
+        f.write(b"\1" * (3 * MB))
+    shown = await wait_for(lambda: any("30%" in t and " of " in t and "MB" in t for t in texts()))
+    check(shown, "receiving panel shows 30% and 'of ... MB' while downloading")
+    check(not any("50%" in t or "60%" in t for t in texts()),
+          "a temp file that was there before the download started is not shown")
+    with open(part, "ab") as f:
+        f.write(b"\1" * (3 * MB))
+    shown = await wait_for(lambda: any("60%" in t for t in texts()))
+    check(shown, "receiving panel moves to 60%")
+    with_pct = [t for t in texts(of_type(EditMessageText)) if "%" in t]
+    check(len(with_pct) <= 3, f"download progress edits only when the percent changes ({len(with_pct)})")
+
+    # the download watcher edits at most every min_edit s, even when the percent rises every poll
+    app.min_edit = 0.5
+    t1 = time.monotonic()
+    for _ in range(15):  # 60% -> 90%, 2% every 0.1 s
+        with open(part, "ab") as f:
+            f.write(b"\1" * (total // 50))
+        await asyncio.sleep(0.1)
+    await asyncio.sleep(app.min_edit + 0.3)
+    span = time.monotonic() - t1
+    stamps = [t for t, c in edit_log if t >= t1 and id(c) not in refused and "%" in (c.text or "")]
+    gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+    check(len(stamps) >= 2 and all(g >= app.min_edit - 0.05 for g in gaps)
+          and len(stamps) <= span / app.min_edit + 1,
+          f"download progress edits are spaced by min_edit ({len(stamps)} edits in {span:.1f}s, "
+          f"min gap {min(gaps, default=0):.2f}s)")
+    app.min_edit = 0.0
+
+    # a notice on the Receiving panel stays readable: the watcher leaves it alone for notice_keep s
+    app.notice_keep = 0.6
+    t2 = time.monotonic()
+    await feed(msg(111, photo="pic"))
+    notes = [t for t, c in edit_log if t >= t2 and id(c) not in refused and "Name &amp; icon" in (c.text or "")]
+    with open(part, "ab") as f:
+        f.write(b"\1" * (total * 95 // 100 - os.path.getsize(part)))  # -> 95%
+    shown = await wait_for(lambda: any("95%" in t for t in texts()))
+    after = [t for t, c in edit_log if t >= t2 and id(c) not in refused and "95%" in (c.text or "")]
+    check(len(notes) == 1 and shown and after and after[0] - notes[0] >= app.notice_keep - 0.05,
+          f"a notice on the Receiving panel is not overwritten by the download percentage right away")
+    app.notice_keep = 8.0
+
+    # ----- an add-on sent while the .ipa is still downloading gets no watcher -----
+    fetched = []
+    real_fetch = app.fetch
+
+    async def spy_fetch(file_id, dest, watch=None):
+        fetched.append((file_id, watch))
+        return await real_fetch(file_id, dest, watch)
+    app.fetch = spy_fetch
+    gates["slowdeb"] = asyncio.Event()
+    calls.clear()
+    deb_task = asyncio.create_task(feed(msg(111, document=doc("t.deb", size=4 * MB, file_id="slowdeb"))))
+    check(await wait_for(lambda: any(isinstance(c, GetFile) and c.file_id == "slowdeb" for c in calls)),
+          "the add-on download is in flight while the .ipa still downloads")
+    part2 = os.path.join(app.dl_dir, "part2")
+    with open(part2, "wb") as f:
+        f.write(b"\1" * (3 * MB))  # 75% of the .deb, 30% of the .ipa
+    await asyncio.sleep(0.4)
+    check([w for f, w in fetched if f == "slowdeb"] == [None], "an add-on download starts no progress watcher")
+    check(not any("75%" in t or "30%" in t for t in texts()),
+          "an add-on download's file never shows as a percentage")
+    os.remove(part2)
+    cached("slowdeb", b"deb")
+    gates["slowdeb"].set()
+    await deb_task
+    check(not any(BOTAPI in t or "part1" in t or "stale" in t or "tok" in t for t in texts()),
+          "no Bot API path or file name in the panel")
+    os.remove(part)
+    os.remove(stale)
+    cached("slow", make_ipa("Slow"))
+    gates["slow"].set()
+    await task
+    js = staging()
+    check(len(js) == 1 and js[0].spec.get("ipa") == "app.ipa" and js[0].id not in app.downloads
+          and not app.dl_claims, "download finished: job has its ipa, progress state cleared")
+
+    # ----- add-on downloads after the .ipa show no percentage -----
+    gates["slowdeb2"] = asyncio.Event()
+    with open(part, "wb") as f:
+        f.write(b"\1" * (2 * MB))
+    calls.clear()
+    task = asyncio.create_task(feed(msg(111, document=doc("u.deb", size=4 * MB, file_id="slowdeb2"))))
+    await asyncio.sleep(0.4)
+    check(not of_type(EditMessageText) and not any("%" in t for t in texts()),
+          "an add-on download shows no percentage")
+    check([w for f, w in fetched if f == "slowdeb2"] == [None], "an add-on after the .ipa starts no watcher")
+    os.remove(part)
+    cached("slowdeb2", b"deb")
+    gates["slowdeb2"].set()
+    await task
+    del app.fetch
+    await feed(msg(111, "/cancel"))
+    check(not staging(), "slow-download job discarded")
+
+    # ----- RUNNING status with progress renders the stage details -----
+    jp = jq.create(JOBS, 111, 111)
+    jp.spec.update(panel=9300, ipa_name="Prog.ipa")
+    jp.save_spec()
+    t0 = time.time()
+    jp.set_status(jq.RUNNING, started=t0, stage="unpack", progress={"pct": 42})
+    calls.clear()
+    app.track(jp.id)
+    check(await wait_for(lambda: any("42%" in t for t in texts())), "running panel shows unpack 42%")
+    jp.set_status(jq.RUNNING, started=t0, stage="patch",
+                  progress={"done": 2, "item": "<b>Tweak\u202e.dylib"})
+    got = await wait_for(lambda: any("2 done" in t for t in texts()))
+    last = [t for t in texts() if "2 done" in t]
+    check(got and "&lt;b&gt;" in last[-1] and "<b>Tweak" not in last[-1] and "\u202e" not in last[-1],
+          "patch stage shows the count and the escaped latest item")
+    check(got and "100%" in last[-1], "passed unpack stage shows 100%")
+    # no edit storm: the worker's progress changes fast, the panel is edited at most every min_edit
+    app.min_edit = 0.5
+    calls.clear()
+    t1 = time.monotonic()
+    for i in range(30):
+        jp.set_status(jq.RUNNING, started=t0, stage="pack", progress={"pct": i})
+        await asyncio.sleep(0.05)
+    span = time.monotonic() - t1
+    n = len(of_type(EditMessageText))
+    check(1 <= n <= span / app.min_edit + 2, f"no edit storm: {n} edits in {span:.1f}s")
+    app.min_edit = 0.0
+    jp.set_status(jq.FAILED, error="boom", log=[], reason="failed", started=t0, finished=time.time())
+    check(await wait_gone(jp.path, tries=200), "progress job cleaned up")
+
+    # ----- a slow upload shows the elapsed time -----
+    app.up_tick = 0.05
+    ju = jq.create(JOBS, 111, 111)
+    ju.spec["panel"] = 9400
+    ju.save_spec()
+    with open(ju.p("out", "patched.ipa"), "wb") as f:
+        f.write(b"patched")
+    send_delay[0] = 2.5
+    calls.clear()
+    ju.set_status(jq.DONE, result="out/patched.ipa", size=7, log=[], started=time.time() - 3,
+                  finished=time.time(), reason="ok")
+    app.track(ju.id)
+    check(await wait_gone(ju.path, tries=200), "slow upload delivered")
+    send_delay[0] = 0.0
+    ticks = [c.text for c in edits_ok() if c.message_id == 9400 and "\u23f1" in (c.text or "")]
+    check(len(ticks) >= 2 and len(set(ticks)) == len(ticks),
+          f"upload ticker edits the elapsed time while sending ({len(ticks)} edits)")
+    check(len(ticks) <= 4, "upload ticker edits only when the text changed")
+    check(not app.upload_started, "upload start time cleared after sending")
 
 
 asyncio.run(main())

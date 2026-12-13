@@ -79,4 +79,7 @@ Some worker tests are POSIX-only and skip on Windows; `tests/e2e_worker.py` runs
 - **`callback_data` is at most 64 bytes.**
 - **The website shares the server.** Never run `docker ... prune`, never touch the `kingshot`
   project or `/opt/kingshot`, keep every ipabot image tagged.
+- **The Bot API data dir is named after the token.** Files in flight sit in
+  `<BOT_API_DIR>/<token>/temp/` (the bot reads their sizes for the download percentage). Never log
+  or show any path, file name or error text from under that dir; log sizes and exception types only.
 - **Windows consoles** default to cp1252: keep test labels ASCII, or set `PYTHONIOENCODING=utf-8`.

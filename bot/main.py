@@ -12,6 +12,11 @@ Concurrency: every read-modify-write of a job and every panel render runs under
 that user's asyncio.Lock. The lock is never held across a download, the app-info
 thread or send_document. A global enqueue lock makes the queue checks and the
 switch to QUEUED one step.
+
+Progress is cosmetic: the .ipa download percentage comes from the size of the
+Bot API server's partial file, the upload shows elapsed time. Neither side task
+ever logs or shows a path under the Bot API dir (its folder name is the token),
+and neither can fail a job.
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import logging
+import math
 import os
 import re
 import secrets
@@ -94,7 +100,18 @@ class App:
         self.confirming: set[str] = set()      # jobs showing the "Stop this job?" view
         self.poll = 3.0                        # tracker poll interval (s)
         self.final_tries = 5                   # attempts to show the delivery result on the panel
-        self.min_edit = 5.0                    # at most one progress edit per job this often (s)
+        self.min_edit = 3.0                    # at most one progress edit per job this often (s)
+        self.dl_poll = 2.0                     # download progress: scan the Bot API temp dir this often (s)
+        self.up_tick = 5.0                     # upload: re-render the elapsed time this often (s)
+        self.downloads: dict[str, dict] = {}   # job id -> {"got": bytes, "total": bytes} while receiving
+        self.upload_started: dict[str, float] = {}  # job id -> time.time() when send_document began
+        self.edited: dict[str, float] = {}     # job id -> time.monotonic() of the last panel edit or send
+        self.noticed: dict[str, float] = {}    # job id -> time.monotonic() a notice was put on the panel
+        self.notice_keep = 8.0                 # side tasks leave a fresh notice alone this long (s)
+        self.dl_claims: dict[str, tuple] = {}  # job id -> (name, inode) of the temp file its watcher follows
+        # Where the local Bot API server writes files it is still downloading. Never log this path:
+        # its folder name is the bot token.
+        self.dl_dir = os.path.join(cfg.bot_api_dir, cfg.token, "temp")
         self.hold_until: dict[Any, float] = {}  # chat id -> end of a Telegram flood wait
         api = TelegramAPIServer.from_base(cfg.bot_api_url, is_local=True)
         self.bot = Bot(token=cfg.token, session=AiohttpSession(api=api),
@@ -152,13 +169,24 @@ class App:
         name = SAFE_NAME.sub("_", os.path.basename(name or "file")).lstrip(".")
         return name[-100:] or "file"
 
-    async def fetch(self, file_id: str, dest: str) -> tuple[float, float, str]:
+    async def fetch(self, file_id: str, dest: str,
+                    watch: Optional[Callable[[frozenset], Awaitable[None]]] = None
+                    ) -> tuple[float, float, str]:
         """Have the local Bot API server download the file, then move it into the job.
 
+        watch, if given, runs as a side task only while get_file is in flight (download progress).
+        It gets the temp files that existed before get_file started (they belong to other downloads).
         Returns (download seconds, move seconds, 'rename' or 'copy') for the timing log.
         """
         t0 = time.monotonic()
-        f = await self.bot.get_file(file_id, request_timeout=1800)
+        watcher = None
+        if watch is not None:
+            before = await asyncio.to_thread(self.dl_snapshot)
+            watcher = asyncio.create_task(watch(before))
+        try:
+            f = await self.bot.get_file(file_id, request_timeout=1800)
+        finally:
+            await self.stop(watcher)
         dl = time.monotonic() - t0
         src = os.path.realpath(f.file_path or "")
         if not src.startswith(self.cfg.bot_api_dir + os.sep) or not os.path.isfile(src):
@@ -166,6 +194,107 @@ class App:
         t1 = time.monotonic()
         how = await asyncio.to_thread(self.move_file, src, dest)
         return dl, time.monotonic() - t1, how
+
+    @staticmethod
+    def scan_download(folder: str, now: Optional[float] = None) -> dict[tuple, tuple[int, int]]:
+        """Files the Bot API server is downloading: {(name, inode): (received bytes, size)}.
+
+        Regular files only (no symlinks, no folders); with now, only those modified in the last
+        30 s. TDLib may write out of order, so a sparse file counts only its allocated blocks
+        (st_blocks is missing on Windows). Raises OSError when the folder cannot be read.
+        """
+        found = {}
+        with os.scandir(folder) as it:
+            for entry in it:
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    key = (entry.name, entry.inode())
+                except OSError:
+                    continue
+                if now is not None and now - st.st_mtime > 30:
+                    continue
+                blocks = getattr(st, "st_blocks", None)
+                found[key] = (st.st_size if blocks is None else min(st.st_size, blocks * 512), st.st_size)
+        return found
+
+    def dl_snapshot(self) -> frozenset:
+        """The temp files that exist right now (no temp dir yet, or unreadable: none)."""
+        try:
+            return frozenset(self.scan_download(self.dl_dir))
+        except OSError:
+            return frozenset()
+
+    def pick_download(self, job_id: str, files: dict, total: int,
+                      before: frozenset) -> Optional[tuple[tuple, int]]:
+        """(key, received bytes) of this job's temp file, or None when it is not known for sure.
+
+        A job follows the one file it claimed. Until then the candidates are files that appeared
+        after its get_file started, are not over its size and are not claimed by another job; only
+        a single candidate is claimed (an add-on or another user's download could be the other).
+        """
+        key = self.dl_claims.get(job_id)
+        if key in files and files[key][1] <= total:
+            return key, files[key][0]
+        taken = {k for j, k in self.dl_claims.items() if j != job_id}
+        cands = [k for k, (_, size) in files.items() if k not in before and k not in taken and size <= total]
+        if len(cands) != 1:
+            return None
+        self.dl_claims[job_id] = cands[0]
+        return cands[0], files[cands[0]][0]
+
+    async def watch_download(self, uid: int, job_id: str, chat, total: int,
+                             before: frozenset = frozenset()) -> None:
+        """Show the .ipa download percentage on the Receiving panel. Cosmetic: never raises.
+
+        Polls every dl_poll s without any lock. Edits (under the lock) only when the whole
+        percentage went up, never during a flood wait, never within min_edit s of any edit of this
+        panel (from any path, or a failed attempt of its own) and never within notice_keep s of a
+        notice, so the notice stays readable.
+        """
+        try:
+            last_pct, last_at, last_key = -1, time.monotonic(), None
+            while True:
+                await asyncio.sleep(self.dl_poll)
+                try:
+                    files = await asyncio.to_thread(self.scan_download, self.dl_dir, time.time())
+                except OSError:
+                    continue  # no temp dir yet, or it vanished
+                picked = self.pick_download(job_id, files, total, before)
+                if picked is None:
+                    continue
+                key, got = picked
+                if key != last_key:
+                    last_key, last_pct = key, -1  # another file: its percentage may be lower
+                pct = got * 100 // total
+                now = time.monotonic()
+                if (pct <= last_pct or self.held(chat) > 0
+                        or now - max(last_at, self.edited.get(job_id, -math.inf)) < self.min_edit
+                        or now - self.noticed.get(job_id, -math.inf) < self.notice_keep):
+                    continue
+                last_at = now  # a failed edit is retried no sooner than a successful one
+                async with self.lock(uid):
+                    job = self.staging_job(uid)
+                    if job is None or job.id != job_id or job.spec.get("ipa"):
+                        return
+                    self.downloads[job_id] = {"got": got, "total": total}
+                    view = self.current_view(job)
+                    if view.name == "receiving" and await self.show(job, view):
+                        last_pct = pct
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.debug("download progress stopped: %s", type(e).__name__)
+        finally:
+            self.dl_claims.pop(job_id, None)
+
+    @staticmethod
+    async def stop(task: Optional[asyncio.Task]) -> None:
+        if task is None:
+            return
+        task.cancel()
+        await asyncio.wait([task])  # never raises the task's outcome; our own cancel still propagates
 
     @staticmethod
     def move_file(src: str, dest: str) -> str:
@@ -230,7 +359,14 @@ class App:
         pending = bool(s and any(jid == job.id for jid, _ in s.pending))
         return ui.Ctx(job_id=job.id, spec=spec, status=status, file_sizes=sizes, limits=self.limits(),
                       queue_pos=pos, queue_total=total, now=time.time(), pending=pending,
-                      plist_keys=spec.get("plist_keys"), ent_keys=spec.get("ent_keys"))
+                      plist_keys=spec.get("plist_keys"), ent_keys=spec.get("ent_keys"),
+                      download=self.downloads.get(job.id),
+                      upload_started=self.upload_started.get(job.id))
+
+    def forget_panel(self, job_id: str) -> None:
+        self.panels.pop(job_id, None)
+        self.edited.pop(job_id, None)
+        self.noticed.pop(job_id, None)
 
     def panel_id(self, job: jq.Job) -> Optional[int]:
         mid = self.panels.get(job.id, job.spec.get("panel"))
@@ -293,6 +429,8 @@ class App:
         mid = self.panel_id(job)
         if mid is not None and not bump:
             result = await self.edit_panel(chat, mid, text, kb)
+            if result == "ok":
+                self.edited[job.id] = time.monotonic()
             if result != "gone":
                 return result == "ok"
         elif mid is not None:
@@ -306,6 +444,7 @@ class App:
             log.warning("panel send failed: %s", type(e).__name__)
             return False
         self.store_panel(job, m.message_id)
+        self.edited[job.id] = time.monotonic()
         return True
 
     async def show(self, job: jq.Job, view: ui.View, bump: bool = False) -> bool:
@@ -321,7 +460,12 @@ class App:
         except Exception:
             log.exception("render failed for view %s", view.name)
             return False
-        return await self.put(job, text, kb, bump=bump)
+        shown = await self.put(job, text, kb, bump=bump)
+        if shown and (view.notice is not None or view.error is not None):
+            self.noticed[job.id] = time.monotonic()
+        elif shown:
+            self.noticed.pop(job.id, None)
+        return shown
 
     def progress_view(self, job: jq.Job, notice=None) -> ui.View:
         if job.cancel_requested():
@@ -415,7 +559,7 @@ class App:
         text, _ = ui.render(ui.View("cancelled"), self.ctx(job))
         await self.put(job, text, None)
         job.delete()
-        self.panels.pop(job.id, None)
+        self.forget_panel(job.id)
         if s.job_id == job.id:
             s.job_id, s.awaiting = None, None
 
@@ -499,12 +643,16 @@ class App:
 
         path = job.p("in", "app.ipa")
         ok, info = True, None
+        job_id, chat = job.id, m.chat.id
+        watch = (lambda before: self.watch_download(uid, job_id, chat, size, before)) if size > 0 else None
         try:
-            dl, move, how = await self.fetch(file_id, path)
+            dl, move, how = await self.fetch(file_id, path, watch)
             log.info("ipa received: mb=%d dl=%.1f move=%.1f (%s)", size // MB, dl, move, how)
         except Exception as e:
             ok = False
             log.warning("ipa download failed: %s", type(e).__name__)
+        finally:
+            self.downloads.pop(job_id, None)
         if ok:
             try:
                 info = await asyncio.wait_for(
@@ -522,7 +670,7 @@ class App:
                     await self.edit_panel(cur.spec.get("chat_id"), mid,
                                           ui.notice("recv_failed", name=safe), None)
                 cur.delete()
-                self.panels.pop(cur.id, None)
+                self.forget_panel(cur.id)
                 s.job_id, s.awaiting = None, None
             else:
                 try:
@@ -853,6 +1001,8 @@ class App:
         def done(_t: asyncio.Task) -> None:
             self.tracked.discard(job_id)
             self.shown.pop(job_id, None)
+            self.edited.pop(job_id, None)
+            self.noticed.pop(job_id, None)
             self.confirming.discard(job_id)
             if _t.cancelled():
                 return
@@ -891,7 +1041,7 @@ class App:
                     shown = not held and await self.show(job, ui.View(final))
                     if shown or time.time() >= final_deadline:
                         job.delete()
-                        self.panels.pop(job_id, None)
+                        self.forget_panel(job_id)
                         return
                 elif state in jq.ACTIVE_STATES and job_id not in self.confirming and not held:
                     await self.progress(job)
@@ -908,7 +1058,9 @@ class App:
         now = time.time()
         last = self.shown.get(job.id)
         if last is not None and (last.text == text or
-                                 (last.view == view.name and now - last.at < self.min_edit)):
+                                 (last.view == view.name and
+                                  (now - last.at < self.min_edit or
+                                   time.monotonic() - self.edited.get(job.id, -math.inf) < self.min_edit))):
             return
         if await self.put(job, text, kb):
             self.shown[job.id] = Shown(view.name, text, now)
@@ -934,15 +1086,42 @@ class App:
             await self.quietly(self.bot.send_chat_action(chat_id, "upload_document"))
             await asyncio.sleep(4)
 
+    async def upload_ticker(self, job: jq.Job, uid, chat) -> None:
+        """Re-render 'uploading' every up_tick s while send_document runs. Cosmetic: never raises.
+
+        Edits only the existing panel (never posts a new one), takes the lock only around the
+        edit, skips flood waits and edits only when the text changed.
+        """
+        try:
+            last = ui.render(ui.View("uploading"), self.ctx(job))[0]  # what deliver() just showed
+            while True:
+                await asyncio.sleep(self.up_tick)
+                if self.held(chat) > 0:
+                    continue
+                async with self.lock(uid):
+                    mid = self.panel_id(job)
+                    if mid is None:
+                        continue
+                    text, kb = ui.render(ui.View("uploading"), self.ctx(job))
+                    if text != last and await self.edit_panel(chat, mid, text, kb) == "ok":
+                        last = text
+                        self.edited[job.id] = time.monotonic()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.debug("upload ticker stopped: %s", type(e).__name__)
+
     async def deliver(self, job: jq.Job) -> None:
         uid, chat = job.spec.get("user_id"), job.spec.get("chat_id")
         async with self.lock(uid):
             ctx = self.ctx(job)
+            self.upload_started[job.id] = time.time()
             await self.show(job, ui.View("uploading"))
             cap = ui.caption(ctx)
             name = self.wire_name(job.spec)
             panel = self.panel_id(job)
         action = asyncio.create_task(self.chat_action(chat))
+        ticker = asyncio.create_task(self.upload_ticker(job, uid, chat))
         sent = False
         out = job.p("out", "patched.ipa")
         try:
@@ -960,6 +1139,8 @@ class App:
             log.warning("upload failed: %s", type(e).__name__)
         finally:
             action.cancel()
+            await self.stop(ticker)
+            self.upload_started.pop(job.id, None)
         log.info("job %s: upload mb=%d up=%.1f ok=%s", job.id, mb, time.monotonic() - t0, sent)
         # Show the result on the panel. A failed edit is retried a few times; every wait happens
         # with the user lock released. As a last resort the result goes out as a plain message.
@@ -974,14 +1155,14 @@ class App:
                     shown = await self.put(job, ui.UPLOAD_FAILED, None)
                 if shown:
                     job.delete()
-                    self.panels.pop(job.id, None)
+                    self.forget_panel(job.id)
                     return
             await asyncio.sleep(self.poll)
         async with self.lock(uid):
             text = ui.DONE_ABOVE if sent else ui.UPLOAD_FAILED  # posted after the document
             await self.quietly(self.bot.send_message(chat, text))
             job.delete()
-            self.panels.pop(job.id, None)
+            self.forget_panel(job.id)
 
     # ---------- background ----------
 
