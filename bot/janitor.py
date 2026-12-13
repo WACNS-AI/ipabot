@@ -1,4 +1,4 @@
-"""Disk clean-up: old job folders and the local Bot API server's file cache."""
+"""Disk clean-up: old job folders, Patch again recipes and the local Bot API server's file cache."""
 
 from __future__ import annotations
 
@@ -10,6 +10,11 @@ import time
 from common import jobqueue as jq
 
 log = logging.getLogger("janitor")
+
+# <jobs>/.recipes/<uid>.json: one Patch again recipe per user. sweep_jobs never touches the folder;
+# sweep_recipes deletes recipes (and half-written temp files) older than RECIPE_TTL.
+RECIPES = ".recipes"
+RECIPE_TTL = 7 * 86400
 
 # Folders the local Bot API server keeps downloaded and uploaded files in, under
 # <work dir>/<bot token>/. Its own database files (*.binlog) sit next to them and
@@ -55,6 +60,8 @@ def sweep_jobs(jobs_dir: str, ttl: int, timeout: int, now: float | None = None,
     try:
         for name in os.listdir(jobs_dir):
             path = os.path.join(jobs_dir, name)
+            if name == RECIPES:
+                continue  # swept by sweep_recipes, on its own (longer) clock
             if jq.is_job_id(name) and os.path.isfile(os.path.join(path, "job.json")):
                 continue
             try:
@@ -68,6 +75,33 @@ def sweep_jobs(jobs_dir: str, ttl: int, timeout: int, now: float | None = None,
                 pass
     except OSError:
         pass
+    return removed
+
+
+def sweep_recipes(jobs_dir: str, ttl: int = RECIPE_TTL, now: float | None = None) -> int:
+    """Delete Patch again recipes (and stray temp files) in <jobs>/.recipes older than ttl."""
+    now = time.time() if now is None else now
+    root = os.path.join(jobs_dir, RECIPES)
+    removed = 0
+    if os.path.islink(root) or not os.path.isdir(root):
+        return 0
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0
+    for name in names:
+        path = os.path.join(root, name)
+        try:
+            st = os.lstat(path)
+            if now - st.st_mtime <= ttl:
+                continue
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.remove(path)
+            removed += 1
+        except OSError:
+            pass
     return removed
 
 

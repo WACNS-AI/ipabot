@@ -305,6 +305,37 @@ class JanitorTest(unittest.TestCase):
         self.assertEqual({j.id for j in jq.all_jobs(root)}, {tracked.id})
         self.assertFalse(os.path.exists(other.path))
 
+    def test_jobs_leave_recipes_alone(self):
+        root = tempfile.mkdtemp()
+        rdir = os.path.join(root, janitor.RECIPES)
+        os.makedirs(rdir)
+        week_old = os.path.join(rdir, "1.json")
+        with open(week_old, "w") as f:
+            f.write("{}")
+        long_ago = time.time() - 8 * 86400
+        for p in (week_old, rdir):
+            os.utime(p, (long_ago, long_ago))
+        self.assertEqual(janitor.sweep_jobs(root, 3600, 600), 0)
+        self.assertTrue(os.path.isfile(week_old))
+
+    def test_recipes_expire_after_a_week(self):
+        root = tempfile.mkdtemp()
+        rdir = os.path.join(root, janitor.RECIPES)
+        os.makedirs(rdir)
+        now = time.time()
+        ages = {"1.json": 8 * 86400, "2.json": 6 * 86400, "3.json.ab12.tmp": 8 * 86400}
+        for name, age in ages.items():
+            p = os.path.join(rdir, name)
+            with open(p, "w") as f:
+                f.write("{}")
+            os.utime(p, (now - age, now - age))
+        self.assertEqual(janitor.sweep_recipes(root, now=now), 2)
+        self.assertEqual(os.listdir(rdir), ["2.json"])
+        self.assertEqual(janitor.RECIPE_TTL, 7 * 86400)
+
+    def test_recipes_missing_folder(self):
+        self.assertEqual(janitor.sweep_recipes(tempfile.mkdtemp()), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
