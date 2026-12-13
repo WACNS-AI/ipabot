@@ -26,7 +26,19 @@ def all_on_options(name="Hello"):
     o.pop("remove_encrypted")
     o.update(name=name, version="1.2.3-beta", bundle_id="com.example." + "a" * 140, min_os="15.4.1",
              compress=9, ignore_encrypted=True)
+    o.update({k: True for k in opt.PLIST_TOGGLES})
     return o
+
+
+FAKE_FILE_ID = "BQACAgFAKEfileIDdoNotShow"
+
+
+def lib_items(hostile: str = "", n: int = 20) -> list:
+    """A full library with long (or hostile) names, a file_id on each, and two malformed entries."""
+    items = [{"id": f"{i:06x}", "name": ((hostile or "L") * 100)[:90] + f"{i:02d}.deb",
+              "kind": (hostile or "tweak") * 10, "size": 123456789, "file_id": FAKE_FILE_ID,
+              "stored_name": "x.deb", "saved_at": 1.0} for i in range(n)]
+    return items + [{"id": "ZZZ", "name": "bad id"}, "not a dict"]
 
 
 def max_ctx(hostile: str = "", long_amp: bool = False) -> "ui.Ctx":
@@ -52,10 +64,11 @@ def max_ctx(hostile: str = "", long_amp: bool = False) -> "ui.Ctx":
     limits = {"max_upload_mb": 1536, "max_unpacked_mb": 4096, "timeout_min": 10, "max_files": 20,
               "max_queue": 3, "ttl_min": 60}
     return ui.Ctx(job_id=JOB_ID, spec=spec, status=status, file_sizes=sizes, limits=limits,
-                  queue_pos=2, queue_total=3, now=1300.0, pending=False, plist_keys=512, ent_keys=40)
+                  queue_pos=2, queue_total=3, now=1300.0, pending=False, plist_keys=512, ent_keys=40,
+                  library=lib_items(hostile))
 
 
-VIEW_NAMES = ("home", "opts", "adv", "details", "files", "discard", "again", "receiving", "queued", "running",
+VIEW_NAMES = ("home", "opts", "adv", "details", "files", "library", "discard", "again", "receiving", "queued", "running",
               "cancelling", "kill", "uploading", "done", "failed", "cancelled")
 PROMPT_KEYS = ("n", "v", "b", "m", "k", "l", "x", "name", "min_os", "entitlements")
 
@@ -218,7 +231,8 @@ class Callbacks(unittest.TestCase):
                         self.assertIn(verb, ui.VERBS)
                         self.assertTrue(ui.valid_args(verb, args, n_items))
                         seen.add(verb)
-        self.assertTrue({"p", "t", "v", "u", "clr", "rm", "c", "go", "x", "x!", "k", "k!", "ra", "ra!"} <= seen, seen)
+        self.assertTrue({"p", "t", "v", "u", "clr", "rm", "c", "go", "x", "x!", "k", "k!", "ra", "ra!",
+                         "sv", "lb", "lr", "rb"} <= seen, seen)
 
     def test_rm_binds_name(self):
         ctx = max_ctx()
@@ -914,6 +928,197 @@ class Progress(unittest.TestCase):
             with self.subTest(up=repr(up), now=repr(now)):
                 self.assertNotIn("⏱", text)
                 self.assertIn("Big apps can take a minute.", text)
+
+
+@unittest.skipUnless(HAVE_AIOGRAM, "aiogram is not installed")
+class SmallBatch(unittest.TestCase):
+    """Thin recommendation, tweak library, game toggles and the random bundle-id suffix."""
+
+    def plain_ctx(self, files=(), cyan=(), library=None, options=None):
+        spec = {"ipa": "app.ipa", "ipa_name": "Game.ipa", "ipa_size": 5 * ui.MB,
+                "info": {"name": "Game", "bundle_id": "com.example.game"},
+                "files": list(files), "cyan": list(cyan), "options": options or {}}
+        return ui.Ctx(job_id=JOB_ID, spec=spec, library=library if library is not None else [])
+
+    def buttons(self, kb):
+        return [b.text for row in kb.inline_keyboard for b in row]
+
+    # item 2
+    def test_thin_label_recommended_with_tweaks(self):
+        for files, want in ((["a.deb"], True), (["a.dylib"], True), (["A.ZIP"], True),
+                            ([], False), (["notes.txt"], False)):
+            for cyan in ([], ["o.cyan"]):
+                ctx = self.plain_ctx(files, cyan)
+                labels = self.buttons(ui.render(ui.View("opts"), ctx)[1])
+                thin = [t for t in labels if "Thin to arm64" in t]
+                with self.subTest(files=files, cyan=cyan):
+                    self.assertEqual(len(thin), 1)
+                    self.assertEqual("(recommended with tweaks)" in thin[0], want)
+                    self.assertEqual(ui.has_tweaks(ctx.spec), want)
+        self.assertFalse(ui.has_tweaks({"cyan": ["o.cyan"]}))
+        self.assertFalse(ui.has_tweaks(None))
+
+    def test_thin_label_shows_state(self):
+        ctx = self.plain_ctx(["a.deb"], options={"thin": True})
+        data = callbacks(ui.render(ui.View("opts"), ctx)[1])
+        self.assertIn(f"{TAG}:t:q:0", data)
+        self.assertIn("✅ Thin to arm64 (recommended with tweaks)",
+                      self.buttons(ui.render(ui.View("opts"), ctx)[1]))
+
+    # item 5
+    def test_game_section(self):
+        self.assertEqual(set(ui.GAME_CODES), {"p", "gm", "fs", "lg"})
+        self.assertEqual({ui.toggle_key(c) for c in ui.GAME_CODES}, set(opt.PLIST_TOGGLES))
+        ctx = self.plain_ctx()
+        text, kb = ui.render(ui.View("opts"), ctx)
+        check_html(self, text, "opts")
+        self.assertIn("🎮 <b>Game</b>", text)
+        data = callbacks(kb)
+        for c in ui.GAME_CODES:
+            self.assertIn(f"{TAG}:t:{c}:1", data)
+            self.assertTrue(ui.valid_args("t", [c, "1"], 0))
+        labels = self.buttons(kb)
+        for _, _, label in opt.PLIST_TOGGLES.values():
+            self.assertIn(f"▫️ {label}", labels)
+        ctx.spec["options"] = {"promotion": True, "game_mode": True}
+        data = callbacks(ui.render(ui.View("opts"), ctx)[1])
+        self.assertIn(f"{TAG}:t:p:0", data)
+        self.assertIn(f"{TAG}:t:gm:0", data)
+        self.assertIn(f"{TAG}:t:fs:1", data)
+        home, _ = ui.render(ui.View("home"), ctx)
+        self.assertIn("• 120 Hz (ProMotion)", home)
+        self.assertIn("• Game Mode", home)
+        self.assertIn("120 Hz (ProMotion), Game Mode", ui.caption(ctx))
+        game = [label for _, _, label in opt.PLIST_TOGGLES.values()]
+        for plain in (ui._change_plain(opt.clean_options(all_on_options())), opt.change_labels(all_on_options())):
+            i = plain.index(game[0])
+            self.assertEqual(plain[i:i + 4], game)  # same place as opt.change_labels: before compression
+            self.assertTrue(plain[i + 4].startswith("Compression"))
+        self.assertIsNone(ui.toggle_key("zz"))
+        self.assertIsNone(ui.toggle_key(None))
+
+    # item 3
+    def test_save_buttons_bind_name(self):
+        ctx = max_ctx()
+        _, kb = ui.render(ui.View("files"), ctx)
+        names = ctx.spec["files"] + ctx.spec["cyan"]
+        svs = [d for d in callbacks(kb) if ":sv:" in d]
+        self.assertEqual(len(svs), len(names))
+        for d in svs:
+            _, verb, (i, h) = ui.parse_cb(d)
+            self.assertEqual(verb, "sv")
+            self.assertEqual(ui.h4(names[int(i)]), h)
+        for row in kb.inline_keyboard[:len(names)]:
+            self.assertEqual([b.text for b in row][1], "💾")
+        self.assertFalse(ui.valid_args("sv", ["20", "abcd"], 20))
+        self.assertTrue(ui.valid_args("sv", ["19", "abcd"], 20))
+
+    def test_library_button_on_home(self):
+        ctx = self.plain_ctx()
+        self.assertFalse(any("Library" in t for t in self.buttons(ui.render(ui.View("home"), ctx)[1])))
+        ctx.library = [{"id": "00ab12", "name": "iGameGod.deb", "kind": "tweak", "size": 1000}]
+        kb = ui.render(ui.View("home"), ctx)[1]
+        self.assertIn("📚 Library (1)", self.buttons(kb))
+        self.assertIn(f"{TAG}:p:b", callbacks(kb))
+        ctx.library = lib_items()
+        self.assertIn("📚 Library (20)", self.buttons(ui.render(ui.View("home"), ctx)[1]))
+        ctx.library = ["junk", {"id": "XYZ"}, None]
+        self.assertFalse(any("Library" in t for t in self.buttons(ui.render(ui.View("home"), ctx)[1])))
+        ctx.library = None
+        self.assertFalse(any("Library" in t for t in self.buttons(ui.render(ui.View("home"), ctx)[1])))
+
+    def test_library_view(self):
+        ctx = self.plain_ctx(library=[{"id": "00ab12", "name": "iGameGod.deb", "kind": "tweak",
+                                       "size": 2 * ui.MB, "file_id": FAKE_FILE_ID}])
+        text, kb = ui.render(ui.View("library"), ctx)
+        check_html(self, text, "library")
+        self.assertIn("📚 <b>Your library</b> (1 of 20)", text)
+        self.assertIn("<code>iGameGod.deb</code> — tweak · 2.0 MB", text)
+        self.assertEqual(callbacks(kb), [f"{TAG}:lb:00ab12", f"{TAG}:lr:00ab12", f"{TAG}:p:h"])
+        self.assertEqual(self.buttons(kb), ["➕ iGameGod.deb", "🗑", "⬅️ Back"])
+        ctx.library = []
+        text, kb = ui.render(ui.View("library"), ctx)
+        self.assertIn("Nothing saved yet", text)
+        self.assertEqual(callbacks(kb), [f"{TAG}:p:h"])
+        ctx.library = lib_items(EVIL) + lib_items(n=5)  # more than the cap: only 20 shown
+        text, kb = ui.render(ui.View("library"), ctx)
+        self.assertIn("(20 of 20)", text)
+        self.assertEqual(len([d for d in callbacks(kb) if ":lb:" in d]), 20)
+
+    def test_file_id_never_rendered(self):
+        for hostile in ("", EVIL):
+            ctx = max_ctx(hostile)
+            for name, text, kb in every_view(ctx):
+                with self.subTest(view=name):
+                    self.assertNotIn(FAKE_FILE_ID, text)
+                    self.assertNotIn("file_id", text)
+                    for b in (kb.inline_keyboard if kb else []):
+                        for btn in b:
+                            self.assertNotIn(FAKE_FILE_ID, btn.text + (btn.callback_data or ""))
+            self.assertNotIn(FAKE_FILE_ID, ui.caption(ctx))
+
+    def test_library_callbacks(self):
+        self.assertEqual(ui.parse_cb(f"{TAG}:lb:00ab12"), (TAG, "lb", ["00ab12"]))
+        self.assertEqual(ui.parse_cb(f"{TAG}:lr:ffffff"), (TAG, "lr", ["ffffff"]))
+        self.assertEqual(ui.parse_cb(f"{TAG}:sv:3:abcd"), (TAG, "sv", ["3", "abcd"]))
+        self.assertEqual(ui.parse_cb(f"{TAG}:rb"), (TAG, "rb", []))
+        self.assertEqual(ui.parse_cb(f"{TAG}:p:b"), (TAG, "p", ["b"]))
+        self.assertEqual(ui.parse_cb(f"{TAG}:t:gm:1"), (TAG, "t", ["gm", "1"]))
+        for bad in ("lb:abcde", "lb:ABCDEF", "lb:a1b2c3:1", "lb:a1b2c3d", "lb", "lr:abcdeg", "lr",
+                    "rb:1", "sv:1", "sv:01:abcd", "sv:1:abcde", "t:gm:2", "t:gmx:1", "p:bb",
+                    "rm:123456:abcd", "c:000006", "v:nnnnnn"):
+            with self.subTest(data=bad):
+                self.assertIsNone(ui.parse_cb(f"{TAG}:{bad}"))
+        self.assertFalse(ui.valid_args("lb", ["abc"], 5))
+        self.assertTrue(ui.valid_args("lb", ["abc123"], 0))
+        self.assertTrue(ui.valid_args("rb", [], 0))
+
+    def test_library_notices(self):
+        t = ui.notice("saved", name="iGameGod.deb")
+        self.assertEqual(t, "💾 <i>Saved</i> <code>iGameGod.deb</code> <i>to your library</i>")
+        self.assertIn("replaced the older one", ui.notice("saved", name="a.deb", replaced=True))
+        for kind, kw in (("saved", {"name": EVIL, "replaced": True}), ("lib_dup", {"name": EVIL}),
+                         ("lib_removed", {"name": EVIL}), ("lib_full", {"max_items": 20}),
+                         ("lib_full", {}), ("lib_failed", {"name": EVIL})):
+            t = ui.notice(kind, **kw)
+            with self.subTest(kind=kind):
+                check_html(self, t, kind)
+                self.assertIsInstance(t, ui.Html)
+        self.assertIn("20 items", ui.notice("lib_full", max_items=20))
+        for a in (ui.LIB_STALE_ALERT, ui.RB_UNKNOWN_ALERT, ui.LIB_SAVE_FAILED_ALERT,
+                  ui.LIB_NO_SOURCE_ALERT, ui.LIB_UPDATE_FAILED_ALERT):
+            self.assertLessEqual(len(a), 200)
+            self.assertNotIn("<", a)
+        for a in (ui.LIB_SAVE_FAILED_ALERT, ui.LIB_NO_SOURCE_ALERT, ui.LIB_UPDATE_FAILED_ALERT):
+            self.assertTrue(a.startswith("\u26a0\ufe0f "), a)
+        self.assertNotIn("later", ui.LIB_NO_SOURCE_ALERT)  # a retry can't help: send the file again
+        self.assertEqual(ui.RB_UNKNOWN_ALERT, "Couldn't read the app's bundle ID — type one instead.")
+
+    # item 6
+    def test_random_bundle_id(self):
+        rid = ui.random_bundle_id("com.example.game")
+        self.assertRegex(rid, r"^com\.example\.game\.[a-z0-9]{6}$")
+        self.assertEqual(opt.validate_value("bundle_id", rid), rid)
+        self.assertEqual(ui.random_bundle_id("com.x", choice=lambda s: s[0]), "com.x.aaaaaa")
+        seen = {ui.random_bundle_id("com.example.game") for _ in range(20)}
+        self.assertGreater(len(seen), 1)
+        for bad in (None, "", "  ", "com..x", "com.x.", "-x", 5, "a" * 155, "bad id"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(ui.random_bundle_id(bad))
+
+    def test_bundle_prompt(self):
+        ctx = self.plain_ctx()
+        text, kb = ui.render(ui.View("prompt", prompt_key="b"), ctx)
+        check_html(self, text, "prompt b")
+        self.assertIn("A new ID installs next to the original. iCloud, Game Center and saved progress "
+                      "tied to the old ID won't carry over.", text)
+        self.assertIn("🎲 Random suffix", self.buttons(kb))
+        self.assertIn(f"{TAG}:rb", callbacks(kb))
+        for code in ("n", "v", "m", "k", "l", "x"):
+            text, kb = ui.render(ui.View("prompt", prompt_key=code), ctx)
+            with self.subTest(code=code):
+                self.assertNotIn(f"{TAG}:rb", callbacks(kb))
+                self.assertNotIn("Game Center", text)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,14 @@ Shortcuts: a document that replies to an .ipa in the chat starts a job from that
 re-upload) and adds the document to it. Each queued job leaves a "recipe" (Telegram file ids of
 its .ipa and add-ons, plus its options) in <jobs>/.recipes/<uid>.json; the Patch again button on
 the last Done/Failed panel re-fetches those files into a new staging job. File ids are
-capabilities: they live in job.json and the recipe only, never in a log line or a notice.
+capabilities: they live in job.json, the recipe and the tweak library only, never in a log line
+or a notice.
+
+Tweak library: the 💾 button next to an add-on keeps its file id in <jobs>/.library/<uid>.json
+(at most 20 items, never swept); 📚 Library on Home adds one to the job by re-fetching it.
+Adding a .deb, .dylib or .zip turns Thin to arm64 on unless the user set Thin by hand in this
+job (spec["touched"] lists the option keys changed by button). A finished job's out/thumb.jpg,
+when the worker made one, goes with the document as its thumbnail.
 
 Progress is cosmetic: the .ipa download percentage comes from the size of the
 Bot API server's partial file, the upload shows elapsed time. Neither side task
@@ -36,6 +43,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import sys
 import time
 from dataclasses import dataclass, field
@@ -72,8 +80,8 @@ CODE_OF = {"icon": "k", "plist": "l", "entitlements": "x"}
 KEY_OF = {v: k for k, v in CODE_OF.items()}
 KEYS_FIELD = {"plist": "plist_keys", "entitlements": "ent_keys"}
 KIND_LABEL = {".deb": "tweak", ".dylib": "dylib", ".zip": "bundle zip", ".cyan": "options file"}
-PAGES = {"h": "home", "o": "opts", "a": "adv", "d": "details", "f": "files"}
-STAGING_PAGES = ("home", "opts", "adv", "details", "files", "prompt")
+PAGES = {"h": "home", "o": "opts", "a": "adv", "d": "details", "f": "files", "b": "library"}
+STAGING_PAGES = ("home", "opts", "adv", "details", "files", "library", "prompt")
 GONE = ("message to edit not found", "message can't be edited", "message_id_invalid",
         "message not found")
 COMMANDS = (("start", "How it works and the limits"), ("status", "Bring your panel down here"),
@@ -83,6 +91,11 @@ RECIPES = janitor.RECIPES                 # <jobs>/.recipes/<uid>.json, one per 
 RECIPE_TTL = janitor.RECIPE_TTL           # 7 days
 RECIPE_KINDS = ("files", "cyan", "icon", "plist", "entitlements")
 RECIPE_MAX_BYTES = 256 * 1024
+LIBRARY = janitor.LIBRARY                 # <jobs>/.library/<uid>.json: the user's saved tweaks
+LIBRARY_MAX = 20                          # items per user
+LIBRARY_KINDS = ("files", "cyan")
+LIBRARY_MAX_BYTES = 64 * 1024
+THUMB_MAX_BYTES = 200 * 1024              # the worker's out/thumb.jpg (Telegram's own limit)
 
 
 @dataclass
@@ -371,8 +384,13 @@ class App:
             pos = queued.index(job.id) + 1 if job.id in queued else 0
         s = self.sessions.get(spec.get("user_id"))
         pending = bool(s and any(jid == job.id for jid, _ in s.pending))
+        library = []
+        if job.state == jq.STAGING:  # the panel shows it on Home and the library view only
+            library = [{"id": it["id"], "name": it["name"], "size": it["size"],  # never a file id
+                        "kind": KIND_LABEL.get(os.path.splitext(it["stored_name"])[1].lower(), "file")}
+                       for it in self.load_library(spec.get("user_id"))]
         return ui.Ctx(job_id=job.id, spec=spec, status=status, file_sizes=sizes, limits=self.limits(),
-                      queue_pos=pos, queue_total=total, now=time.time(), pending=pending,
+                      queue_pos=pos, queue_total=total, now=time.time(), pending=pending, library=library,
                       plist_keys=spec.get("plist_keys"), ent_keys=spec.get("ent_keys"),
                       download=self.downloads.get(job.id),
                       upload_started=self.upload_started.get(job.id))
@@ -668,7 +686,7 @@ class App:
         return ok
 
     async def open_job(self, uid: int, chat_id, ipa_file_id: str, ipa_name: str, size: int,
-                       options: Optional[dict] = None) -> jq.Job:
+                       options: Optional[dict] = None, touched: Optional[list] = None) -> jq.Job:
         """Replace the user's staging job with a new one waiting for its .ipa. Caller holds the lock.
 
         The .ipa's Telegram file id is kept in spec["sources"] (for Patch again), never logged.
@@ -682,6 +700,8 @@ class App:
         job.spec.update(ipa_name=ipa_name, ipa_size=size, sources={"app.ipa": ipa_file_id})
         if options:
             job.spec["options"] = opt.clean_options(options)
+        if touched:
+            job.spec["touched"] = self.clean_touched(touched)
         job.save_spec()
         await self.show(job, ui.View("receiving"))
         return job
@@ -849,6 +869,12 @@ class App:
         Returns the 'added'/'replaced' notice. Caller holds the lock.
         """
         spec = job.spec
+        if kind == "files" and "thin" not in (spec.get("touched") or []):
+            # Injected libraries: Thin to arm64 is on by default (old arm64e slices in tweaks crash
+            # on recent iOS) unless the user set Thin by hand in this job.
+            o = dict(spec.get("options") or {})
+            o["thin"] = True
+            spec["options"] = opt.clean_options(o)
         if kind in ("files", "cyan"):
             spec.setdefault(kind, []).append(target)
             note = ui.notice("added", name=target, size=os.path.getsize(job.p("in", target)),
@@ -979,12 +1005,17 @@ class App:
             await self.show(job, ui.View(PAGES[args[0]]))
         elif verb == "t":
             code, on = args
+            key = opt.SHORT[code]
             o = dict(spec.get("options") or {})
             if on == "1":
-                o[opt.SHORT[code]] = True
+                o[key] = True
             else:
-                o.pop(opt.SHORT[code], None)
+                o.pop(key, None)
             spec["options"] = opt.clean_options(o)
+            touched = [k for k in (spec.get("touched") or []) if isinstance(k, str)]
+            if key not in touched:
+                touched.append(key)  # set by hand: an added tweak no longer turns Thin on
+            spec["touched"] = touched
             job.save_spec()
             await self.show(job, ui.View("adv" if code == "i" else "opts"))
         elif verb == "c":
@@ -1028,6 +1059,45 @@ class App:
                 job.save_spec()
                 self.remove_quietly(job.p("in", name))
             await self.show(job, ui.View("files"))
+        elif verb == "sv":  # keep add-on i in the user's library (same index+hash binding as rm)
+            i, want = int(args[0]), args[1]
+            name = names[i]
+            note = None
+            if ui.h4(name) == want and self.safe_in_name(name):
+                note, alert = self.save_to_library(job, i, name)
+                if alert is not None:
+                    await self.show(job, ui.View("files"))
+                    return alert, True
+            await self.show(job, ui.View("files", notice=note))
+        elif verb == "lb":  # add a library item to this job
+            s.awaiting = None
+            found, note = self.library_add(s, job, args[0])
+            if not found:
+                await self.show(job, ui.View("library"))
+                return ui.LIB_STALE_ALERT, True
+            if note is not None:
+                await self.show(job, ui.View("library", notice=note))
+            else:
+                s.view = "home"
+                await self.show(job, self.current_view(job))  # Home (or Receiving) while it arrives
+        elif verb == "lr":  # forget a library item (no confirm: the job keeps its own copy)
+            found, note = self.library_remove(spec.get("user_id"), args[0])
+            if not found or note is None:
+                await self.show(job, ui.View("library"))
+                return (ui.LIB_STALE_ALERT if not found else ui.LIB_UPDATE_FAILED_ALERT), True
+            view = "library" if self.load_library(spec.get("user_id")) else "home"
+            await self.show(job, ui.View(view, notice=note))
+        elif verb == "rb":  # random bundle-id suffix on the app's own bundle id
+            info = spec.get("info") if isinstance(spec.get("info"), dict) else {}
+            value = ui.random_bundle_id(info.get("bundle_id"))
+            if value is None:
+                return ui.RB_UNKNOWN_ALERT, True
+            o = dict(spec.get("options") or {})
+            o["bundle_id"] = value
+            spec["options"] = opt.clean_options(o)
+            job.save_spec()
+            s.awaiting = (job.id, "b")  # the prompt stays: tap again for a new suffix, or type one
+            await self.show(job, ui.View("prompt", prompt_key="b"))
         elif verb == "x":
             s.awaiting = None
             await self.show(job, ui.View("discard"))
@@ -1111,7 +1181,26 @@ class App:
         return {"user_id": spec.get("user_id"), "job_id": job.id, "saved": time.time(),
                 "ipa": {"file_id": ipa_id, "name": str(spec.get("ipa_name") or "app.ipa")[:256],
                         "size": size if isinstance(size, int) and not isinstance(size, bool) else 0},
-                "options": opt.clean_options(spec.get("options") or {}), "items": items}
+                "options": opt.clean_options(spec.get("options") or {}),
+                "touched": self.clean_touched(spec.get("touched")), "items": items}
+
+    @classmethod
+    def write_private(cls, path: str, data, what: str) -> bool:
+        """Write data as JSON to path atomically, mode 0600 (folder 0700). False on failure."""
+        tmp = f"{path}.{secrets.token_hex(4)}.tmp"
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            return True
+        except (OSError, TypeError, ValueError) as e:
+            log.warning("could not save the %s: %s", what, type(e).__name__)
+            cls.remove_quietly(tmp)
+            return False
 
     def save_recipe(self, uid: int, recipe: Optional[dict]) -> None:
         """Keep one recipe per user (the latest): written atomically, mode 0600. None removes it."""
@@ -1119,18 +1208,7 @@ class App:
         if recipe is None:
             self.remove_quietly(path)
             return
-        tmp = f"{path}.{secrets.token_hex(4)}.tmp"
-        try:
-            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(recipe, f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-        except (OSError, TypeError, ValueError) as e:
-            log.warning("could not save the Patch again recipe: %s", type(e).__name__)
-            self.remove_quietly(tmp)
+        self.write_private(path, recipe, "Patch again recipe")
 
     def load_recipe(self, uid: int) -> Optional[dict]:
         """The user's recipe if it is there, well-formed and under RECIPE_TTL old; else None."""
@@ -1165,10 +1243,23 @@ class App:
             if sum(1 for it in clean if it["kind"] in ("files", "cyan")) > self.cfg.max_files:
                 return None
             options = opt.clean_options(r.get("options") or {})
+            # A recipe from before spec["touched"] existed: its options are the user's final
+            # choice, so the restore must not turn Thin on when it re-adds a tweak.
+            touched = self.clean_touched(r["touched"]) if "touched" in r else ["thin"]
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
         return {"job_id": r["job_id"], "ipa": {"file_id": ipa["file_id"], "name": ipa["name"], "size": size},
-                "options": options, "items": clean}
+                "options": options, "touched": touched, "items": clean}
+
+    @staticmethod
+    def clean_touched(raw) -> list:
+        """The option keys a user set by hand (spec["touched"]): known keys only, no repeats."""
+        known = set(opt.SHORT.values())
+        out = []
+        for k in raw if isinstance(raw, list) else []:
+            if isinstance(k, str) and k in known and k not in out:
+                out.append(k)
+        return out
 
     @staticmethod
     def n_addons(job: jq.Job) -> int:
@@ -1211,7 +1302,7 @@ class App:
         """Open a new staging job from a recipe and start re-fetching its files. Caller holds the lock."""
         ipa = recipe["ipa"]
         job = await self.open_job(uid, chat_id, ipa["file_id"], ipa["name"], ipa["size"],
-                                  options=recipe["options"])
+                                  options=recipe["options"], touched=recipe.get("touched"))
         s = self.session(uid)
         for it in recipe["items"]:
             s.pending[(job.id, it["name"])] = it["kind"]  # Start waits until they are all back
@@ -1293,6 +1384,180 @@ class App:
                 s.pending.pop((job.id, name), None)
             if missing:
                 log.info("Patch again: %d file(s) could not be fetched again", len(missing))
+
+    # ---------- tweak library ----------
+
+    def library_path(self, uid: int) -> str:
+        return os.path.join(self.cfg.jobs_dir, LIBRARY, f"{int(uid)}.json")
+
+    def load_library(self, uid) -> list[dict]:
+        """The user's saved add-ons, oldest first; entries that don't check out are left out."""
+        if not isinstance(uid, int) or isinstance(uid, bool):
+            return []
+        try:
+            with open(self.library_path(uid), encoding="utf-8") as f:
+                r = json.loads(f.read(LIBRARY_MAX_BYTES + 1))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(r, dict) or r.get("user_id") != uid or not isinstance(r.get("items"), list):
+            return []
+        out, ids, names = [], set(), set()
+        for it in r["items"]:
+            try:
+                iid, name, stored, kind = it["id"], it["name"], it["stored_name"], it["kind"]
+                size, fid, at = it["size"], it["file_id"], float(it["saved_at"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            ext = os.path.splitext(stored if isinstance(stored, str) else "")[1].lower()
+            if (not isinstance(iid, str) or not ui.LIB_ID_RE.fullmatch(iid) or iid in ids
+                    or kind not in LIBRARY_KINDS or not self.safe_in_name(stored) or stored in RESERVED
+                    or stored in names or len(stored) > 100
+                    or ext not in (INJECT_EXTS if kind == "files" else (".cyan",))
+                    or not isinstance(name, str) or not name or len(name) > 256
+                    or not isinstance(size, int) or isinstance(size, bool) or size < 0
+                    or not isinstance(fid, str) or not 0 < len(fid) <= 512 or not math.isfinite(at)):
+                continue
+            ids.add(iid)
+            names.add(stored)
+            out.append({"id": iid, "name": name, "stored_name": stored, "kind": kind, "size": size,
+                        "file_id": fid, "saved_at": at})
+            if len(out) >= LIBRARY_MAX:
+                break
+        return out
+
+    def save_library(self, uid: int, items: list[dict]) -> bool:
+        """Written atomically, mode 0600; an empty library removes the file. False on failure."""
+        path = self.library_path(uid)
+        if not items:
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                log.warning("could not save the tweak library: %s", type(e).__name__)
+                return False
+            return True
+        return self.write_private(path, {"user_id": uid, "items": items[:LIBRARY_MAX]}, "tweak library")
+
+    def save_to_library(self, job: jq.Job, i: int,
+                        name: str) -> tuple[Optional[ui.Html], Optional[str]]:
+        """Keep add-on i of the job in the user's library. Caller holds the lock.
+
+        Returns (notice, alert): the notice to show, or the alert when it could not be saved (the
+        add-on has no usable source file, or the library file could not be written). The same name
+        and size is already there (nothing changes); the same name with another size replaces that
+        item (one current version of a tweak).
+        """
+        spec = job.spec
+        uid = spec.get("user_id")
+        src = spec.get("sources") if isinstance(spec.get("sources"), dict) else {}
+        fid = src.get(name)
+        kind = "files" if i < len(spec.get("files") or []) else "cyan"
+        try:
+            size = os.path.getsize(job.p("in", name))
+        except OSError:
+            size = -1
+        if not isinstance(fid, str) or not 0 < len(fid) <= 512 or size < 0 or len(name) > 100:
+            log.warning("library save skipped: the add-on has no usable source")
+            return None, ui.LIB_NO_SOURCE_ALERT
+        items = self.load_library(uid)
+        old = next((it for it in items if it["stored_name"] == name), None)
+        if old is not None and old["size"] == size:
+            return ui.notice("lib_dup", name=name), None
+        items = [it for it in items if it is not old]
+        if len(items) >= LIBRARY_MAX:
+            return ui.notice("lib_full", max_items=LIBRARY_MAX), None
+        ids = {it["id"] for it in items}
+        iid = secrets.token_hex(3)
+        while iid in ids:
+            iid = secrets.token_hex(3)
+        items.append({"id": iid, "name": name, "stored_name": name, "kind": kind, "size": size,
+                      "file_id": fid, "saved_at": time.time()})
+        if not self.save_library(uid, items):
+            return None, ui.LIB_SAVE_FAILED_ALERT
+        return ui.notice("saved", name=name, replaced=old is not None), None
+
+    def library_remove(self, uid: int, iid: str) -> tuple[bool, Optional[ui.Html]]:
+        """Forget a library item (its file id only; jobs keep their copies).
+
+        Returns (found, notice): found is False when the id is not in the user's library; the
+        notice is None when the library file could not be written (the item is still saved).
+        """
+        items = self.load_library(uid)
+        item = next((it for it in items if it["id"] == iid), None)
+        if item is None:
+            return False, None
+        if not self.save_library(uid, [it for it in items if it is not item]):
+            return True, None
+        return True, ui.notice("lib_removed", name=item["name"])
+
+    def library_add(self, s: Session, job: jq.Job, iid: str) -> tuple[bool, Optional[ui.Html]]:
+        """Start re-fetching a library item into the job. Caller holds the lock.
+
+        Returns (found, notice): found is False when the id is not in the user's library; the
+        notice says why the item can't be added (duplicate, over the limit, low disk), or is None
+        when the fetch started (it runs as a task; the lock is never held across it).
+        """
+        item = next((it for it in self.load_library(job.spec.get("user_id")) if it["id"] == iid), None)
+        if item is None:
+            return False, None
+        target, kind = item["stored_name"], item["kind"]
+        names = list(job.spec.get("files") or []) + list(job.spec.get("cyan") or [])
+        pend = [n for (jid, n), k in s.pending.items() if jid == job.id and k in ("files", "cyan")]
+        if target in names or target in RESERVED or (job.id, target) in s.pending:
+            return True, ui.notice("dup", name=target)
+        if len(names) + len(pend) >= self.cfg.max_files:
+            return True, ui.notice("limit", max_files=self.cfg.max_files)
+        limit = self.too_big(kind, item["size"])
+        if limit is not None:
+            return True, ui.notice("too_big", name=target, size=item["size"], limit=limit)
+        if not self.disk_ok():
+            return True, ui.notice("low_disk", free_gb=self.free_gb())
+        s.pending[(job.id, target)] = kind
+        task = asyncio.create_task(self.fetch_library_item(job.spec.get("user_id"), job, item))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return True, None
+
+    async def fetch_library_item(self, uid: int, job: jq.Job, item: dict) -> None:
+        """Re-fetch a saved add-on by its file id (the same fetch as an upload), then show Home
+        with the result. The worker checks it like any upload.
+        """
+        s = self.session(uid)
+        kind, target = item["kind"], item["stored_name"]
+        owned = True  # this task's reservation in s.pending; once released, a same-named one is the user's
+        tmp = job.p("in", f".upload-{secrets.token_hex(6)}")
+        try:
+            error = None
+            try:
+                await self.fetch(item["file_id"], tmp)
+            except Exception as e:
+                log.warning("library add failed: %s", type(e).__name__)
+                error = ui.notice("lib_failed", name=target)
+            async with self.lock(uid):
+                s.pending.pop((job.id, target), None)
+                owned = False
+                cur = self.staging_job(uid)
+                if cur is None or cur.id != job.id:
+                    return  # discarded or replaced meanwhile
+                if error is None:
+                    error = self.place_addon(cur, kind, tmp, target, target)
+                if error is None:
+                    note = self.store_addon(cur, s, kind, target, item["file_id"], None)
+                    view = (self.current_view(cur, note)  # keep a prompt (or Receiving) on screen
+                            if (s.awaiting and s.awaiting[0] == cur.id) or not cur.spec.get("ipa")
+                            else ui.View("home", notice=note))
+                else:
+                    view = self.current_view(cur, error)
+                await self.show(cur, view)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("library add failed: %s", type(e).__name__)
+        finally:
+            self.remove_quietly(tmp)
+            if owned:
+                s.pending.pop((job.id, target), None)
 
     # ---------- job tracking ----------
 
@@ -1415,6 +1680,20 @@ class App:
         except Exception as e:
             log.debug("upload ticker stopped: %s", type(e).__name__)
 
+    @staticmethod
+    def thumbnail(job: jq.Job) -> Optional[str]:
+        """The worker's out/thumb.jpg (the app's icon) when it is a regular file Telegram takes
+        (a JPEG up to 200 KB); else None and the document goes without a thumbnail."""
+        path = job.p("out", "thumb.jpg")
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= THUMB_MAX_BYTES:
+                return None
+            with open(path, "rb") as f:
+                return path if f.read(3) == b"\xff\xd8\xff" else None
+        except OSError:
+            return None
+
     async def deliver(self, job: jq.Job) -> None:
         uid, chat = job.spec.get("user_id"), job.spec.get("chat_id")
         async with self.lock(uid):
@@ -1436,7 +1715,9 @@ class App:
         try:
             reply = (ReplyParameters(message_id=panel, allow_sending_without_reply=True)
                      if panel is not None else None)
+            thumb = self.thumbnail(job)
             await self.bot.send_document(chat, FSInputFile(out, filename=name),
+                                         thumbnail=FSInputFile(thumb, filename="thumb.jpg") if thumb else None,
                                          caption=cap, reply_parameters=reply, request_timeout=1800)
             sent = True
         except Exception as e:

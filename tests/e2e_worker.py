@@ -44,13 +44,15 @@ def check(cond: bool, what: str) -> None:
         failures += 1
 
 
-def make_ipa(path: str) -> None:
+def make_ipa(path: str, extra_info: dict | None = None, files: dict | None = None) -> None:
     info = {"CFBundleExecutable": "Test", "CFBundleIdentifier": "com.example.test", "CFBundleName": "Test",
             "CFBundleShortVersionString": "1.0", "CFBundleVersion": "1", "MinimumOSVersion": "14.0",
-            "CFBundlePackageType": "APPL"}
+            "CFBundlePackageType": "APPL", **(extra_info or {})}
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("Payload/Test.app/Info.plist", plistlib.dumps(info))
         z.write(MAIN_BIN, "Payload/Test.app/Test")
+        for name, data in (files or {}).items():
+            z.writestr(name, data)
         # A watch app, so "remove watch app" has something to remove.
         z.writestr("Payload/Test.app/Watch/W.app/Info.plist", plistlib.dumps({"CFBundleExecutable": "W"}))
 
@@ -107,9 +109,9 @@ def make_deb(path: str, comp: str = "gz", dylib_name: str = "DebTweak.dylib") ->
     shutil.rmtree(work)
 
 
-def new_job(**spec) -> jq.Job:
+def new_job(extra_info: dict | None = None, files: dict | None = None, **spec) -> jq.Job:
     job = jq.create(JOBS, 1, 1)
-    make_ipa(job.p("in", "app.ipa"))
+    make_ipa(job.p("in", "app.ipa"), extra_info, files)
     job.spec.update(ipa="app.ipa", ipa_name="Test.ipa", **spec)
     job.save_spec()
     job.set_status(jq.QUEUED)
@@ -142,6 +144,21 @@ def result(job: jq.Job, case: str):
         check("stage" not in job.status and "progress" not in job.status,
               f"{case}: no stage or progress left in the final status")
     return job.state, (zipfile.ZipFile(out) if os.path.isfile(out) else None)
+
+
+def check_thumb(job: jq.Job, case: str) -> None:
+    """out/thumb.jpg: a JPEG of at most 320 x 320 pixels and 200 KB."""
+    path = job.p("out", "thumb.jpg")
+    check(os.path.isfile(path), f"{case}: out/thumb.jpg exists")
+    if not os.path.isfile(path):
+        return
+    from PIL import Image
+    size = os.path.getsize(path)
+    with Image.open(path) as im:
+        fmt, dims = im.format, im.size
+    print(f"   THUMB {case}: {dims[0]}x{dims[1]} {size} bytes", flush=True)
+    check(fmt == "JPEG" and size <= 200 * 1024 and max(dims) <= 320,
+          f"{case}: thumbnail is a JPEG within 320 px and 200 KB")
 
 
 def load_commands(z: zipfile.ZipFile) -> list[str]:
@@ -189,6 +206,7 @@ def main() -> None:
         check(any(n.endswith("/Tweak.dylib") for n in names), "dylib copied into the app")
         check(any(lib.endswith("Tweak.dylib") for lib in load_commands(z)), "dylib load command inserted")
     check(not os.path.exists(job.p("in")), "inputs deleted")
+    check(not os.path.exists(job.p("out", "thumb.jpg")), "job 1: no icon, no thumbnail")
 
     print("== job 2: .deb tweak", flush=True)
     job = new_job(options={})
@@ -236,6 +254,7 @@ def main() -> None:
     check(state == jq.DONE and z is not None, "job 3 done with an .ipa")
     if z:
         check(any(n.endswith("60x60@2x.png") for n in z.namelist()), "icon files added")
+    check_thumb(job, "job 3")
 
     print("== job 5: advanced options (plist merge, entitlements, compression 1, ignore encryption)", flush=True)
     from common import plistcheck
@@ -265,6 +284,32 @@ def main() -> None:
                               capture_output=True, text=True).stdout
         shutil.rmtree(tmp, ignore_errors=True)
         check("group.ipabot.e2e" in ents, "entitlements applied")
+
+    print("== job 6: game settings merged with the user's plist, CgBI icon as the thumbnail", flush=True)
+    from test_thumb import cgbi_png, pattern  # stdlib-only helper next to this file
+    icon = cgbi_png(120, 120, pattern(120, 120))
+    job = new_job(extra_info={"CFBundleIcons": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60"]}}},
+                  files={"Payload/Test.app/AppIcon60x60@2x.png": icon},
+                  options={"promotion": True, "game_mode": True, "full_screen": True})
+    with open(job.p("in", "merge.plist"), "wb") as f:
+        f.write(plistcheck.canonical_xml({"UIRequiresFullScreen": False,
+                                          "CFBundleURLTypes": [{"CFBundleURLSchemes": ["ipabotgame"]}]}))
+    job.spec.update(plist="merge.plist")
+    job.save_spec()
+    argv = run.build_command(job)
+    check(argv.count("-l") == 1 and argv[argv.index("-l") + 1].endswith("/game-merge.plist"),
+          "argv has exactly one -l, the merged game plist")
+    run.process(job)
+    state, z = result(job, "job 6")
+    check(state == jq.DONE and z is not None, "job 6 done with an .ipa")
+    if z:
+        info = plistlib.loads(z.read("Payload/Test.app/Info.plist"))
+        check(info.get("CADisableMinimumFrameDurationOnPhone") is True, "ProMotion key set")
+        check(info.get("GCSupportsGameMode") is True, "Game Mode key set")
+        check(info.get("UIRequiresFullScreen") is False, "the user's merge.plist wins over a toggle")
+        schemes = [x for t in info.get("CFBundleURLTypes", []) for x in t.get("CFBundleURLSchemes", [])]
+        check("ipabotgame" in schemes, "the user's other plist keys still merged")
+    check_thumb(job, "job 6")
 
     print("== job 4: hostile .ipa is rejected before cyan", flush=True)
     job = jq.create(JOBS, 1, 1)

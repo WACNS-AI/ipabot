@@ -10,6 +10,7 @@ over Telegram's limits.
 Callback data: '<tag>:<verb>[:<a>[:<b>]]', tag = the last 6 hex characters of the
 job id. parse_cb() checks the shape, the verb whitelist and the arguments;
 valid_args() adds the range check that needs the current number of add-ons.
+Library items are addressed by their 6-hex id only (never by a Telegram file id).
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import html
 import math
 import os
 import re
+import secrets
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Optional
@@ -32,7 +34,8 @@ TARGET_TEXT = 3800
 MAX_CAPTION = 1024
 MB = 1024 * 1024
 
-VIEWS = ("home", "opts", "adv", "details", "files", "prompt", "discard", "again", "receiving", "queued",
+VIEWS = ("home", "opts", "adv", "details", "files", "library", "prompt", "discard", "again", "receiving",
+         "queued",
          "running", "cancelling", "kill", "uploading", "done", "failed", "cancelled")
 
 
@@ -239,13 +242,16 @@ def display_file_name(s) -> str:
 
 # ---------- callbacks ----------
 
-CB_RE = re.compile(r"([0-9a-f]{6}):([a-z]{1,3}!?)(?::([0-9a-z]{1,4}))?(?::([0-9a-z]{1,4}))?")
-_PAGES = ("h", "o", "a", "d", "f", "q")
+CB_RE = re.compile(r"([0-9a-f]{6}):([a-z]{1,3}!?)(?::([0-9a-z]{1,6}))?(?::([0-9a-z]{1,6}))?")
+_PAGES = ("h", "o", "a", "d", "f", "q", "b")  # b: the tweak library
 _UPLOADS = ("k", "l", "x")
 _INDEX_RE = re.compile(r"0|[1-9][0-9]{0,3}")
 _H4_RE = re.compile(r"[0-9a-f]{4}")
-_NO_ARGS = ("go", "x", "x!", "k", "k!", "ra", "ra!")  # ra: Patch again; ra!: confirm replacing a job
-VERBS = ("p", "t", "v", "u", "clr", "rm", "c") + _NO_ARGS
+LIB_ID_RE = re.compile(r"[0-9a-f]{6}")
+# ra: Patch again; ra!: confirm replacing a job; rb: random bundle-id suffix
+_NO_ARGS = ("go", "x", "x!", "k", "k!", "ra", "ra!", "rb")
+# sv: save add-on i to the library; lb: add library item to the job; lr: remove library item
+VERBS = ("p", "t", "v", "u", "clr", "rm", "c", "sv", "lb", "lr") + _NO_ARGS
 
 
 def tag_of(job_id: str) -> str:
@@ -260,15 +266,17 @@ def h4(name: str) -> str:
 def _static_ok(verb: str, args: list[str]) -> bool:
     if verb in _NO_ARGS:
         return not args
-    if verb in ("t", "rm"):
+    if verb in ("t", "rm", "sv"):
         if len(args) != 2:
             return False
         if verb == "t":
-            return args[0] in opt.SHORT and args[1] in ("0", "1")
+            return args[0] in TOGGLE_CODES and args[1] in ("0", "1")
         return bool(_INDEX_RE.fullmatch(args[0]) and _H4_RE.fullmatch(args[1]))
     if len(args) != 1:
         return False
     a = args[0]
+    if verb in ("lb", "lr"):
+        return bool(LIB_ID_RE.fullmatch(a))
     if verb == "p":
         return a in _PAGES
     if verb == "v":
@@ -283,10 +291,13 @@ def _static_ok(verb: str, args: list[str]) -> bool:
 
 
 def valid_args(verb: str, args: list[str], n_items: int) -> bool:
-    """Per-verb argument check; for rm the index must also be < n_items."""
+    """Per-verb argument check; for rm and sv the index must also be < n_items.
+
+    lb/lr only check the id's shape: the caller looks it up in the user's library.
+    """
     if verb not in VERBS or not isinstance(args, list) or not _static_ok(verb, args):
         return False
-    if verb == "rm":
+    if verb in ("rm", "sv"):
         return int(args[0]) < n_items
     return True
 
@@ -332,6 +343,8 @@ class Ctx:
     ent_keys: Optional[int] = None
     download: Optional[dict] = None         # {"got": bytes, "total": bytes} while the .ipa arrives
     upload_started: Optional[float] = None  # when send_document started (same clock as now)
+    # the user's tweak library: [{"id": 6 hex, "name", "kind", "size"}, ...]; never pass file ids here
+    library: list = field(default_factory=list)
 
 
 _LIMIT_DEFAULTS = {"max_upload_mb": 1536, "max_unpacked_mb": 4096, "timeout_min": 10,
@@ -378,7 +391,55 @@ LABELS = {
 }
 _COMPRESS_NAMES = {0: "Store", 1: "Fast", 6: "Normal", 9: "Max"}
 
+# 🎮 Game: Info.plist toggles (opt.PLIST_TOGGLES), in display order.
+GAME_CODES = tuple(opt.PLIST_SHORT)
+_GAME_HELP = {
+    "p": "unlocks 120 Hz on ProMotion iPhones",
+    "gm": "lets iOS give the game priority",
+    "fs": "full screen on iPad, no split view",
+    "lg": "keeps the pre-iOS 26 look",
+}
+
+
+def toggle_key(code) -> Optional[str]:
+    """Option key for a 't' callback code (cyan toggles and the game codes), else None."""
+    if not isinstance(code, str):
+        return None
+    return opt.SHORT.get(code) or opt.PLIST_SHORT.get(code)
+
+
+_key_of = toggle_key
+
+
+def _label_of(code: str) -> str:
+    if code in LABELS:
+        return LABELS[code]
+    return opt.PLIST_TOGGLES[opt.PLIST_SHORT[code]][2]
+
+
+TOGGLE_CODES = frozenset(opt.SHORT) | frozenset(GAME_CODES)
+
+TWEAK_EXTS = (".deb", ".dylib", ".zip")
+THIN_HINT = " (recommended with tweaks)"
+MAX_LIBRARY = 20
+
 _KIND_BY_EXT = {".deb": "tweak", ".dylib": "dylib", ".zip": "bundle zip", ".cyan": "options file"}
+
+
+def has_tweaks(spec) -> bool:
+    """True when the job holds a .deb, .dylib or .zip add-on (Thin is then recommended)."""
+    files = spec.get("files") if isinstance(spec, dict) else None
+    return any(os.path.splitext(n)[1].lower() in TWEAK_EXTS for n in _strs(files))
+
+
+def _library(ctx: Ctx) -> list[dict]:
+    """The library items that can be shown: dicts with a 6-hex id, at most MAX_LIBRARY."""
+    items = ctx.library if isinstance(ctx.library, list) else []
+    out = []
+    for it in items:
+        if isinstance(it, dict) and isinstance(it.get("id"), str) and LIB_ID_RE.fullmatch(it["id"]):
+            out.append(it)
+    return out[:MAX_LIBRARY]
 
 
 def _addons(ctx: Ctx) -> list[tuple[str, str]]:
@@ -411,6 +472,9 @@ def _change_lines(o: dict) -> list[str]:
     for code in "egwsqud":
         if o.get(opt.SHORT[code]):
             lines.append(f"• {LABELS[code]}")
+    for code in GAME_CODES:
+        if o.get(_key_of(code)):
+            lines.append(f"• {e(_label_of(code))}")
     if "compress" in o:
         lines.append(f"• Compression {int(o['compress'])}")
     if o.get("ignore_encrypted"):
@@ -425,6 +489,7 @@ def _change_plain(o: dict) -> list[str]:
         if key in o:
             out.append(f"{label} → {o[key]}")
     out += [LABELS[c] for c in "egwsqud" if o.get(opt.SHORT[c])]
+    out += [_label_of(c) for c in GAME_CODES if o.get(_key_of(c))]
     if "compress" in o:
         out.append(f"Compression {int(o['compress'])}")
     if o.get("ignore_encrypted"):
@@ -442,9 +507,9 @@ def _kb(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[r for r in rows if r])
 
 
-def _toggle(tag: str, code: str, o: dict) -> InlineKeyboardButton:
-    on = bool(o.get(opt.SHORT[code]))
-    return _btn(f"{'✅' if on else '▫️'} {LABELS[code]}", tag, f"t:{code}:{0 if on else 1}")
+def _toggle(tag: str, code: str, o: dict, suffix: str = "") -> InlineKeyboardButton:
+    on = bool(o.get(_key_of(code)))
+    return _btn(f"{'✅' if on else '▫️'} {_label_of(code)}{suffix}", tag, f"t:{code}:{0 if on else 1}")
 
 
 # ---------- views ----------
@@ -499,9 +564,11 @@ def _home(ctx: Ctx, tag: str, notice) -> tuple[str, InlineKeyboardMarkup]:
         start = _btn("🚀 Start patching", tag, "go")
     else:
         start = _btn("⏬ Receiving…", tag, "p:h")
+    n_lib = len(_library(ctx))
+    lib = [_btn(f"📚 Library ({n_lib})", tag, "p:b")] if n_lib else []
     kb = _kb([[_btn("⚙️ Options", tag, "p:o"), _btn("✏️ Name & icon", tag, "p:d")],
               [_btn(f"📎 Add-ons ({_n_addons(ctx)})", tag, "p:f"), _btn("🧪 Advanced", tag, "p:a")],
-              [start], [_btn("🗑 Discard", tag, "x")]])
+              lib, [start], [_btn("🗑 Discard", tag, "x")]])
     return text, kb
 
 
@@ -515,14 +582,22 @@ def _opts_view(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
             "<b>Remove encrypted extensions</b> — only the ones that can't be patched\n"
             "<b>Remove Watch app</b> — avoids many install errors\n"
             "<b>Fake-sign</b> — needed by some installers\n"
-            "<b>Thin to arm64</b> — smaller and faster to patch\n"
+            "<b>Thin to arm64</b> — smaller and faster to patch; recommended with tweaks\n"
             "<b>No device limits</b> — removes UISupportedDevices\n"
-            "<b>Documents</b> — shows the app in the Files app</blockquote>")
+            "<b>Documents</b> — shows the app in the Files app</blockquote>\n"
+            "🎮 <b>Game</b>\n<blockquote expandable>"
+            + "\n".join(f"<b>{e(_label_of(c))}</b> — {_GAME_HELP[c]}" for c in GAME_CODES)
+            + "</blockquote>")
     rows = [[_toggle(tag, "e", o)]]
     if not o.get("remove_extensions"):
         rows.append([_toggle(tag, "g", o)])
-    rows += [[_toggle(tag, "w", o)], [_toggle(tag, "s", o), _toggle(tag, "q", o)],
-             [_toggle(tag, "u", o), _toggle(tag, "d", o)], [_btn("⬅️ Back", tag, "p:h")]]
+    if has_tweaks(ctx.spec):
+        rows += [[_toggle(tag, "w", o), _toggle(tag, "s", o)], [_toggle(tag, "q", o, THIN_HINT)]]
+    else:
+        rows += [[_toggle(tag, "w", o)], [_toggle(tag, "s", o), _toggle(tag, "q", o)]]
+    rows += [[_toggle(tag, "u", o), _toggle(tag, "d", o)],
+             [_toggle(tag, "p", o), _toggle(tag, "gm", o)], [_toggle(tag, "fs", o), _toggle(tag, "lg", o)],
+             [_btn("⬅️ Back", tag, "p:h")]]
     return text, _kb(rows)
 
 
@@ -577,8 +652,7 @@ _PROMPT_CODES = {"name": "n", "version": "v", "bundle_id": "b", "min_os": "m",
 _PROMPTS = {
     "n": ("app name", "Up to 64 characters."),
     "v": ("version", "Like 2.5.1 — letters, digits, dots and dashes, up to 32."),
-    "b": ("bundle ID", "Like com.you.appname. A new ID installs next to the original, but push and "
-                       "iCloud stop working."),
+    "b": ("bundle ID", "Like com.you.appname — or tap 🎲 Random suffix."),
     "m": ("Min iOS", "Like 14.0 or 15.4.1."),
     "k": ("icon", "Square — 1024×1024 looks best."),
     "l": ("Info.plist merge", "Up to 256 KB, with a dictionary at the top."),
@@ -591,6 +665,22 @@ _PROMPT_HOW = {
     "x": ("🔐", "Send the .entitlements file."),
 }
 _TYPE_IT = ("✏️", "Type the new value and send it.")
+BUNDLE_WARNING = ("A new ID installs next to the original. iCloud, Game Center and saved progress tied "
+                  "to the old ID won't carry over.")
+_SUFFIX_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+
+def random_bundle_id(original, choice=secrets.choice) -> Optional[str]:
+    """'<original>.<6 random [a-z0-9]>', validated; None when the original is unknown or invalid.
+
+    original is the app card's bundle ID (spec['info']['bundle_id']), not the current override,
+    so pressing again replaces the suffix instead of stacking a new one.
+    """
+    base = opt.validate_value("bundle_id", original) if isinstance(original, str) else None
+    if not base:
+        return None
+    suffix = "".join(choice(_SUFFIX_CHARS) for _ in range(6))
+    return opt.validate_value("bundle_id", f"{base}.{suffix}")
 
 
 def prompt_code(key) -> Optional[str]:
@@ -621,6 +711,9 @@ def _prompt(ctx: Ctx, tag: str, key, error) -> tuple[str, InlineKeyboardMarkup]:
     now = f"<code>{_short(current, 160)}</code>" if current else "<i>couldn't read</i>"
     lines += [f"Now: {now}", "", e(how), f"<i>{e(rule)}</i>"]
     rows = []
+    if code == "b":
+        lines.append(f"⚠️ <i>{e(BUNDLE_WARNING)}</i>")
+        rows.append([_btn("🎲 Random suffix", tag, "rb")])
     if is_set:
         rows.append([_btn("↩️ Use original", tag, f"clr:{code}")])
     rows.append([_btn("⬅️ Back", tag, "p:a" if code in "lx" else "p:d")])
@@ -632,7 +725,7 @@ def _files(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
     sizes = ctx.file_sizes if isinstance(ctx.file_sizes, dict) else {}
     items = _addons(ctx)
     head = f"📎 <b>Add-ons</b> ({_n_addons(ctx)} of {_lim(ctx.limits, 'max_files')})"
-    foot = "<i>Tap a file to remove it.</i>"
+    foot = "<i>Tap 🗑 to remove a file, 💾 to keep it in your library for later jobs.</i>"
     if items:
         lines = [f"{i}. <code>{e(_mid(n, 60))}</code> — {k} · {_size(sizes.get(n))}"
                  for i, (n, k) in enumerate(items, 1)]
@@ -642,13 +735,34 @@ def _files(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
         text = f"{head}\n\n<i>Nothing added yet.</i>"
     rows = []
     for i, name in enumerate(_strs(s.get("files")) + _strs(s.get("cyan"))):
-        rows.append([_btn(f"🗑 {_mid(name, 28)} · {_size(sizes.get(name))}", tag, f"rm:{i}:{h4(name)}")])
+        rows.append([_btn(f"🗑 {_mid(name, 20)} · {_size(sizes.get(name))}", tag, f"rm:{i}:{h4(name)}"),
+                     _btn("💾", tag, f"sv:{i}:{h4(name)}")])
     if s.get("icon"):
         rows.append([_btn("🗑 Icon", tag, "clr:k")])
     if s.get("plist"):
         rows.append([_btn("🗑 Info.plist merge", tag, "clr:l")])
     if s.get("entitlements"):
         rows.append([_btn("🗑 Entitlements", tag, "clr:x")])
+    rows.append([_btn("⬅️ Back", tag, "p:h")])
+    return text, _kb(rows)
+
+
+def _library_view(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
+    items = _library(ctx)
+    head = f"📚 <b>Your library</b> ({len(items)} of {MAX_LIBRARY})"
+    foot = "<i>Tap ➕ to add one to this job, 🗑 to forget it (the job keeps its copy).</i>"
+    rows = []
+    if items:
+        lines = [f"{i}. <code>{e(_mid(it.get('name') or 'file', 60))}</code> — "
+                 f"{_short(it.get('kind') or 'file', 32)} · {_size(it.get('size'))}"
+                 for i, it in enumerate(items, 1)]
+        lines = fit_lines(lines, TARGET_TEXT - ulen(head) - ulen(foot) - 4)
+        text = "\n".join([head, ""] + lines + ["", foot])
+        for it in items:
+            rows.append([_btn(f"➕ {_mid(it.get('name') or 'file', 20)}", tag, f"lb:{it['id']}"),
+                         _btn("🗑", tag, f"lr:{it['id']}")])
+    else:
+        text = f"{head}\n\n<i>Nothing saved yet — tap 💾 next to an add-on to keep it.</i>"
     rows.append([_btn("⬅️ Back", tag, "p:h")])
     return text, _kb(rows)
 
@@ -803,6 +917,8 @@ def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
         text, kb = _details(ctx, tag)
     elif name == "files":
         text, kb = _files(ctx, tag)
+    elif name == "library":
+        text, kb = _library_view(ctx, tag)
     elif name == "prompt":
         text, kb = _prompt(ctx, tag, view.prompt_key, view.error)
     elif name == "discard":
@@ -955,6 +1071,8 @@ def notice(kind: str, /, **kw) -> Html:
     invalid: input=, reason=   low_disk: free_gb=
     again (Patch again loaded)   again_fetching: n=, total= (the add-on being fetched, of all)
     again_missing: names= (list of file names that couldn't be fetched)
+    saved: name=, replaced= (bool: an item with the same name was replaced)
+    lib_dup: name=   lib_removed: name=   lib_full: max_items=   lib_failed: name=
     """
     name = _short(kw.get("name") or "file", 100)
     if kind in ("added", "replaced"):
@@ -1003,6 +1121,19 @@ def notice(kind: str, /, **kw) -> Html:
         more = f" and {len(names) - 5} more" if len(names) > 5 else ""
         it = "them" if len(names) > 1 else "it"
         return Html(f"⚠️ <i>Couldn't fetch again:</i> {shown}{more} — <i>send {it} again if you need {it}.</i>")
+    if kind == "saved":
+        older = " <i>(replaced the older one)</i>" if kw.get("replaced") is True else ""
+        return Html(f"💾 <i>Saved</i> <code>{name}</code> <i>to your library</i>{older}")
+    if kind == "lib_dup":
+        return Html(f"💾 <i>Already in your library:</i> <code>{name}</code>")
+    if kind == "lib_removed":
+        return Html(f"🗑 <i>Removed</i> <code>{name}</code> <i>from your library</i>")
+    if kind == "lib_full":
+        return Html(f"⚠️ <i>Your library is full — {e(kw.get('max_items') or MAX_LIBRARY)} items. "
+                    "Remove one in</i> 📚 <b>Library</b> <i>first.</i>")
+    if kind == "lib_failed":
+        return Html(f"⚠️ <i>Couldn't fetch</i> <code>{name}</code> <i>from your library — send it "
+                    "again.</i>")
     raise ValueError(f"unknown notice {kind!r}")
 
 
@@ -1063,6 +1194,11 @@ def queue_full_alert(n: int, max_queue: int) -> str:
 STALE_ALERT = "⌛ This panel is out of date. Send /status to get the current one."
 AGAIN_STALE_ALERT = "⌛ Only the latest job can be patched again — send the .ipa"
 AGAIN_RECEIVING_ALERT = "📥 Your .ipa is still arriving. Wait for it, or /cancel it first."
+LIB_STALE_ALERT = "⌛ That item is no longer in your library."
+LIB_SAVE_FAILED_ALERT = "⚠️ Couldn't save that to your library. Try again later."
+LIB_NO_SOURCE_ALERT = "⚠️ Couldn't save that to your library — send the file again first."
+LIB_UPDATE_FAILED_ALERT = "⚠️ Couldn't update your library. Try again later."
+RB_UNKNOWN_ALERT = "Couldn't read the app's bundle ID — type one instead."
 ALREADY_QUEUED_TOAST = "✅ Already queued"
 ALREADY_RUNNING_TOAST = "🛠 Already patching — settings are locked."
 NOTHING_TO_CANCEL = "🤷 Nothing to cancel."

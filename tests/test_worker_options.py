@@ -42,14 +42,62 @@ class OptionsConstantsTest(unittest.TestCase):
         self.assertEqual(opt.SHORT, {
             "e": "remove_extensions", "g": "remove_encrypted", "w": "no_watch",
             "s": "fakesign", "q": "thin", "u": "remove_supported_devices",
-            "d": "enable_documents", "i": "ignore_encrypted"})
+            "d": "enable_documents", "i": "ignore_encrypted",
+            "p": "promotion", "gm": "game_mode", "fs": "full_screen", "lg": "no_liquid_glass"})
         self.assertEqual(opt.VALUE_CODES, {"n": "name", "v": "version", "b": "bundle_id",
                                            "m": "min_os"})
         for key in opt.SHORT.values():
-            self.assertTrue(key in opt.TOGGLES or key in opt.ADVANCED_TOGGLES)
+            self.assertTrue(key in opt.TOGGLES or key in opt.ADVANCED_TOGGLES
+                            or key in opt.PLIST_TOGGLES)
         self.assertEqual(set(opt.VALUE_CODES.values()), set(opt.VALUES))
         self.assertEqual(opt.COMPRESS_CHOICES, (0, 1, 6, 9))
         self.assertEqual(opt.COMPRESS_DEFAULT, 6)
+
+
+class PlistTogglesTest(unittest.TestCase):
+    def test_constants(self):
+        self.assertEqual(opt.PLIST_TOGGLES, {
+            "promotion": ("CADisableMinimumFrameDurationOnPhone", True, "120 Hz (ProMotion)"),
+            "game_mode": ("GCSupportsGameMode", True, "Game Mode"),
+            "full_screen": ("UIRequiresFullScreen", True, "iPad full screen"),
+            "no_liquid_glass": ("UIDesignRequiresCompatibility", True, "Liquid Glass off")})
+        self.assertEqual(list(opt.PLIST_SHORT.values()), list(opt.PLIST_TOGGLES))
+        for code, key in opt.PLIST_SHORT.items():
+            self.assertEqual(opt.SHORT[code], key)
+            self.assertNotIn(key, opt.TOGGLES)
+            self.assertNotIn(key, safety._CYAN_TOGGLE_KEYS)
+
+    def test_callbacks_fit(self):
+        # "<6 hex tag>:t:<code>:<0|1>" stays well under Telegram's 64 bytes and the ui grammar.
+        import re
+        for code in opt.SHORT:
+            self.assertRegex(code, r"^[0-9a-z]{1,4}$")
+            self.assertLessEqual(len(f"abcdef:t:{code}:1".encode()), 64)
+            self.assertIsNotNone(re.fullmatch(r"[0-9a-z]{1,4}", code))
+
+    def test_clean_only_true(self):
+        for key in opt.PLIST_TOGGLES:
+            self.assertEqual(opt.clean_options({key: True}), {key: True})
+            for v in (1, "true", False, None, [True], "1"):
+                self.assertNotIn(key, opt.clean_options({key: v}), (key, v))
+
+    def test_no_cyan_flags(self):
+        all_on = {k: True for k in opt.PLIST_TOGGLES}
+        self.assertEqual(opt.option_args(all_on), ["-c", "6"])
+        self.assertEqual(opt.option_args({**all_on, "fakesign": True}), ["-s", "-c", "6"])
+
+    def test_plist_keys(self):
+        self.assertEqual(opt.plist_keys({}), {})
+        self.assertEqual(opt.plist_keys({"promotion": True, "game_mode": True, "thin": True}),
+                         {"CADisableMinimumFrameDurationOnPhone": True, "GCSupportsGameMode": True})
+        self.assertEqual(opt.plist_keys({"full_screen": "yes", "no_liquid_glass": True}),
+                         {"UIDesignRequiresCompatibility": True})
+
+    def test_labels(self):
+        self.assertEqual(opt.change_labels({"no_liquid_glass": True, "promotion": True,
+                                            "fakesign": True, "compress": 1}),
+                         ["Fake-sign", "120 Hz (ProMotion)", "Liquid Glass off", "Compression 1"])
+        self.assertIn("Game Mode", opt.describe({"game_mode": True}))
 
 
 class CleanOptionsTest(unittest.TestCase):
@@ -371,6 +419,83 @@ class WorkerCommandTest(_WorkerBase):
         self.assertIn("app.entitlements: it isn't a valid plist", job.status["log"])
 
 
+class WorkerGamePlistTest(_WorkerBase):
+    def plist_arg(self, cmd):
+        self.assertEqual(cmd.count("-l"), 1)
+        return cmd[cmd.index("-l") + 1]
+
+    def test_toggles_only(self):
+        job = self.job(options={"promotion": True, "game_mode": True})
+        path = self.plist_arg(self.run.build_command(job))
+        self.assertEqual(path, job.p("tmp", "game-merge.plist"))
+        with open(path, "rb") as f:
+            self.assertEqual(plistlib.loads(f.read()), {
+                "CADisableMinimumFrameDurationOnPhone": True, "GCSupportsGameMode": True})
+
+    def test_user_plist_wins(self):
+        job = self.job(plist="merge.plist", options={"promotion": True, "full_screen": True})
+        self.put(job, "merge.plist", plistlib.dumps(
+            {"UIRequiresFullScreen": False, "A": "b"}, fmt=plistlib.FMT_BINARY))
+        cmd = self.run.build_command(job)
+        path = self.plist_arg(cmd)
+        self.assertEqual(path, job.p("tmp", "game-merge.plist"))
+        self.assertNotIn(job.p("in", "merge.plist"), cmd)
+        with open(path, "rb") as f:
+            data = f.read()
+        self.assertTrue(data.startswith(b"bplist00"))
+        self.assertEqual(plistlib.loads(data), {
+            "CADisableMinimumFrameDurationOnPhone": True, "UIRequiresFullScreen": False, "A": "b"})
+        self.assertEqual(cmd[-2:], ["-c", "6"])
+
+    def test_user_plist_near_the_key_limit(self):
+        # 510 keys pass check_plist on their own; three game keys on top must not fail the job.
+        user = {f"K{n:03d}": n for n in range(510)}
+        job = self.job(plist="merge.plist",
+                       options={"promotion": True, "game_mode": True, "full_screen": True})
+        self.put(job, "merge.plist", plistlib.dumps(user, fmt=plistlib.FMT_BINARY))
+        path = self.plist_arg(self.run.build_command(job))
+        with open(path, "rb") as f:
+            merged = plistlib.loads(f.read())
+        self.assertEqual(len(merged), 513)
+        self.assertEqual(merged["K509"], 509)
+        self.assertIs(merged["GCSupportsGameMode"], True)
+
+    def test_compact_binary_user_plist_stays_small(self):
+        # 20 KB as a binary plist, far over 256 KB once written as indented XML.
+        user = {"A": ["x"] * 20000}
+        raw = plistlib.dumps(user, fmt=plistlib.FMT_BINARY)
+        self.assertLess(len(raw), pc.MAX_PLIST_BYTES)
+        self.assertGreater(len(plistlib.dumps(user, fmt=plistlib.FMT_XML)), pc.MAX_PLIST_BYTES)
+        job = self.job(plist="merge.plist", options={"game_mode": True})
+        self.put(job, "merge.plist", raw)
+        path = self.plist_arg(self.run.build_command(job))
+        with open(path, "rb") as f:
+            data = f.read()
+        self.assertLess(len(data), pc.MAX_PLIST_BYTES)
+        self.assertEqual(plistlib.loads(data), {"A": ["x"] * 20000, "GCSupportsGameMode": True})
+
+    def test_uid_in_user_plist_survives(self):
+        job = self.job(plist="merge.plist", options={"game_mode": True})
+        self.put(job, "merge.plist", plistlib.dumps({"U": plistlib.UID(7)}, fmt=plistlib.FMT_BINARY))
+        path = self.plist_arg(self.run.build_command(job))
+        with open(path, "rb") as f:
+            self.assertEqual(plistlib.loads(f.read()),
+                             {"U": plistlib.UID(7), "GCSupportsGameMode": True})
+
+    def test_no_toggles_keeps_user_plist(self):
+        job = self.job(plist="merge.plist", options={"fakesign": True})
+        self.put(job, "merge.plist", xml_plist({"A": 1}))
+        cmd = self.run.build_command(job)
+        self.assertEqual(self.plist_arg(cmd), job.p("in", "merge.plist"))
+        self.assertFalse(os.path.exists(job.p("tmp", "game-merge.plist")))
+
+    def test_bad_user_plist_still_rejected(self):
+        job = self.job(plist="merge.plist", options={"game_mode": True})
+        self.put(job, "merge.plist", b"not a plist")
+        with self.assertRaises(safety.UnsafeInput):
+            self.run.build_command(job)
+
+
 class WorkerStatusTest(_WorkerBase):
     def run_with(self, outcome, tail, write_out=False, timings=None):
         job = self.job()
@@ -455,6 +580,67 @@ class WorkerStatusTest(_WorkerBase):
         self.assertEqual(job.status["size"], 4)
         self.assertEqual(job.status["result"], "out/patched.ipa")
         self.assertEqual(job.status["log"], ["[*] done"])
+
+    def test_thumbnail_made_before_done(self):
+        calls = []
+
+        def fake_thumb(ipa, dest, prefer_custom, limit):
+            calls.append((ipa, dest, prefer_custom, limit))
+            self.assertTrue(os.path.isfile(ipa))
+            job = jq.Job(root=self.root, id=os.path.basename(os.path.dirname(os.path.dirname(dest))))
+            job.reload()
+            self.assertNotEqual(job.state, jq.DONE)  # in place before the bot can see DONE
+            with open(dest, "wb") as f:
+                f.write(b"jpg")
+            return True, "ok"
+
+        with mock.patch.object(self.run.thumb, "make_thumb", fake_thumb):
+            job = self.run_with("ok", ["[*] done"], write_out=True)
+        self.assertEqual(job.state, jq.DONE)
+        self.assertEqual(calls, [(job.p("out", "patched.ipa"), job.p("out", "thumb.jpg"), False,
+                                  self.run.THUMB_LIMIT)])
+        self.assertTrue(os.path.isfile(job.p("out", "thumb.jpg")))
+
+    def test_thumbnail_never_fails_the_job(self):
+        def boom(*a, **k):
+            raise RuntimeError("x")
+
+        for fake in (boom, lambda *a, **k: (False, "timeout")):
+            with mock.patch.object(self.run.thumb, "make_thumb", fake):
+                with self.assertLogs("worker", "INFO") as logs:
+                    job = self.run_with("ok", ["[*] done"], write_out=True)
+            self.assertEqual(job.state, jq.DONE)
+            self.assertEqual(job.status["reason"], "ok")
+            self.assertFalse(os.path.exists(job.p("out", "thumb.jpg")))
+            self.assertTrue(any(f"job {job.id}: no thumbnail (" in m for m in logs.output))
+
+    def test_real_thumbnail_path_on_a_fake_ipa(self):
+        # The fake run writes b"ipa!" (not a zip): no thumbnail, still DONE.
+        job = self.run_with("ok", ["[*] done"], write_out=True)
+        self.assertEqual(job.state, jq.DONE)
+        self.assertEqual(sorted(os.listdir(job.p("out"))), ["patched.ipa"])
+
+    def test_custom_icon_preferred(self):
+        job = self.job(icon="icon.png")
+        self.put(job, "icon.png", b"\x89PNG")
+        seen = []
+
+        def fake(j, cmd, started=None, tm=None, seen_=None, report=None):
+            with open(j.p("out", "patched.ipa"), "wb") as f:
+                f.write(b"ipa!")
+            return "ok", []
+
+        with mock.patch.object(self.run, "run_tool", fake), \
+                mock.patch.object(self.run.thumb, "make_thumb",
+                                  lambda ipa, dest, pc, limit: (seen.append(pc), (False, "x"))[1]):
+            self.run.process(job)
+        self.assertEqual(seen, [True])
+
+    def test_no_thumbnail_when_failed(self):
+        with mock.patch.object(self.run.thumb, "make_thumb") as mt:
+            job = self.run_with("failed", ["[!] boom"], write_out=True)
+        mt.assert_not_called()
+        self.assertEqual(job.state, jq.FAILED)
 
     def test_ok_without_output(self):
         job = self.run_with("ok", [])

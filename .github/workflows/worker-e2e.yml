@@ -29,6 +29,12 @@ jobs:
           load: true
           tags: ipabot-worker:e2e
           cache-from: type=gha,scope=worker
+      - name: Run the thumbnail unit tests with Pillow (the worker image has it)
+        run: |
+          docker run --rm --network none --read-only --user 101:101 \
+            --tmpfs /tmp:size=64m -v "$PWD/tests":/tests:ro -w / \
+            -e IPABOT_REQUIRE_PIL=1 \
+            ipabot-worker:e2e python -m unittest -v tests.test_thumb
       - name: Run real jobs in the locked-down container
         run: |
           work=$(mktemp -d)
