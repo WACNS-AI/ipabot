@@ -1310,6 +1310,43 @@ async def more_patch_again_checks(app, feed, check, wait_gone, staging, ids, ans
     check(staging() and staging()[0].spec.get("ipa") == "app.ipa", "the arriving .ipa lands")
     await feed(msg(111, "/cancel"))
 
+    # ----- an add-on that couldn't be restored and is re-sent while a later one is still restoring:
+    #       the restore's clean-up must not drop the user's own in-flight upload (review on PR #9) -----
+    recache()
+    r = json.load(open(rpath, encoding="utf-8"))
+    macho = b"\xcf\xfa\xed\xfe" + b"\0" * 60
+    gone, later, resent = "FILEID-SECRET-gone", "FILEID-SECRET-later", "FILEID-SECRET-resent"
+    r["items"] = [{"kind": "files", "name": "gone.dylib", "file_id": gone},
+                  {"kind": "files", "name": "later.dylib", "file_id": later}]
+    r["saved"] = time.time()
+    with open(rpath, "w", encoding="utf-8") as f:
+        json.dump(r, f)
+    bad_files.add(gone)
+    cached(later, macho)
+    cached(resent, macho)
+    g_later = gates[later] = asyncio.Event()
+    g_resent = gates[resent] = asyncio.Event()
+    await feed(cb(111, f"{ui.tag_of(r['job_id'])}:ra", 7))
+    await wait_for(lambda: staging() and (staging()[0].id, "later.dylib") in app.session(111).pending
+                   and (staging()[0].id, "gone.dylib") not in app.session(111).pending, tries=200)
+    job = staging()[0]
+    t = asyncio.create_task(feed(msg(111, document=doc("gone.dylib", file_id=resent))))
+    await wait_for(lambda: (job.id, "gone.dylib") in app.session(111).pending, tries=200)
+    g_later.set()
+    await wait_for(lambda: job.id not in app.restoring, tries=200)
+    check((job.id, "gone.dylib") in app.session(111).pending,
+          "the restore's clean-up keeps the user's re-sent upload reserved")
+    g_resent.set()
+    await t
+    job.reload()
+    check(set(job.spec.get("files") or []) == {"later.dylib", "gone.dylib"},
+          f"the re-sent add-on lands next to the restored one ({job.spec.get('files')})")
+    for fid_ in (later, resent):
+        gates.pop(fid_, None)
+    bad_files.discard(gone)
+    await settle()
+    await feed(msg(111, "/cancel"))
+
     # ----- the recipe's .ipa can't be fetched again: no job is left, the panel says so -----
     for how in ("telegram error", "file gone"):
         if how == "telegram error":

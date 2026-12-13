@@ -1229,6 +1229,9 @@ class App:
         s = self.session(uid)
         missing = []
         total, mine = len(recipe["items"]), None
+        # Reservations in s.pending that still belong to this restore. Once an item is handled its
+        # reservation is released; a later upload of the same name by the user is theirs, never ours.
+        owned = {it["name"] for it in recipe["items"]}
         try:
             ipa = recipe["ipa"]
             if not await self.download_ipa(uid, job, ipa["file_id"], self.safe_name(ipa["name"]),
@@ -1252,6 +1255,7 @@ class App:
                 error, keys = await self.download_addon(kind, it["file_id"], name, tmp)
                 async with self.lock(uid):
                     s.pending.pop((job.id, name), None)
+                    owned.discard(name)
                     cur = self.staging_job(uid)
                     if cur is None or cur.id != job.id:
                         self.remove_quietly(tmp)
@@ -1279,13 +1283,14 @@ class App:
             async with self.lock(uid):
                 cur = self.staging_job(uid)
                 if cur is not None and cur.id == job.id:
-                    for it in recipe["items"]:
-                        s.pending.pop((job.id, it["name"]), None)
+                    for name in owned:
+                        s.pending.pop((job.id, name), None)
+                    owned.clear()
                     await self.show(cur, self.current_view(cur), bump=True)
         finally:
             self.restoring.discard(job.id)
-            for it in recipe["items"]:  # only the recipe's own: a file the user sent meanwhile stays
-                s.pending.pop((job.id, it["name"]), None)
+            for name in owned:  # only reservations this restore still holds; the user's own stay
+                s.pending.pop((job.id, name), None)
             if missing:
                 log.info("Patch again: %d file(s) could not be fetched again", len(missing))
 
