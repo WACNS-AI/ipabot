@@ -92,7 +92,7 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     environment: production
-    timeout-minutes: 20
+    timeout-minutes: 35
     permissions:
       contents: read
       packages: read
@@ -120,7 +120,7 @@ jobs:
               *) printf '%s\n' "$line" ;;
             esac
           done > ~/.ssh/known_hosts
-          printf 'Host target\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id_deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n  LogLevel ERROR\n' "$HOST" "$SSH_USER" > ~/.ssh/config
+          printf 'Host target\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id_deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n  LogLevel ERROR\n  ServerAliveInterval 30\n  ServerAliveCountMax 10\n' "$HOST" "$SSH_USER" > ~/.ssh/config
 
       - name: Copy compose file and setup script
         run: |

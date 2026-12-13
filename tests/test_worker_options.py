@@ -302,11 +302,13 @@ class _WorkerBase(unittest.TestCase):
         from worker import run
         self.run = run
         self.root = tempfile.mkdtemp()
-        self._saved = (run.JOBS_DIR, run.CYAN)
+        self._saved = (run.JOBS_DIR, run.CYAN, run.TIMEOUT, run.TICK)
         run.JOBS_DIR = self.root
+        run.TIMEOUT = 60  # other tests shorten it
+        run.TICK = 0.1
 
     def tearDown(self):
-        self.run.JOBS_DIR, self.run.CYAN = self._saved
+        self.run.JOBS_DIR, self.run.CYAN, self.run.TIMEOUT, self.run.TICK = self._saved
 
     def job(self, **spec):
         job = jq.create(self.root, 1, 1)
@@ -368,13 +370,15 @@ class WorkerCommandTest(_WorkerBase):
 
 
 class WorkerStatusTest(_WorkerBase):
-    def run_with(self, outcome, tail, write_out=False):
+    def run_with(self, outcome, tail, write_out=False, timings=None):
         job = self.job()
 
-        def fake(j, cmd):
+        def fake(j, cmd, started=None, tm=None):
             if write_out:
                 with open(j.p("out", "patched.ipa"), "wb") as f:
                     f.write(b"ipa!")
+            if tm is not None and timings:
+                tm.update(timings)
             return outcome, list(tail)
 
         t0 = time.time()
@@ -444,6 +448,46 @@ class WorkerStatusTest(_WorkerBase):
         self.assertEqual(other.status["reason"], "restarted")
         self.assertIsInstance(other.status["started"], float)
 
+    def test_done_sizes_and_timings(self):
+        with self.assertLogs("worker", "INFO") as logs:
+            job = self.run_with("ok", ["[*] done"], write_out=True,
+                                timings={"unpack": 1.2, "patch": 0.5, "pack": 3.0})
+        self.assertEqual(set(job.status["timings"]), {"check", "unpack", "patch", "pack"})
+        self.assertIsInstance(job.status["timings"]["check"], float)
+        self.assertEqual(job.status["timings"]["pack"], 3.0)
+        for key in ("in_mb", "unpacked_mb", "out_mb"):
+            self.assertIsInstance(job.status[key], int, key)
+        self.assertNotIn("stage", job.status)
+        line = [m for m in logs.output if f"job {job.id}: ok " in m]
+        self.assertEqual(len(line), 1)
+        self.assertRegex(line[0], r"in_mb=\d+ unpacked_mb=\d+ out_mb=\d+ check=\d+\.\d "
+                                  r"unpack=1\.2 patch=0\.5 pack=3\.0 total=\d+\.\d$")
+
+    def test_terminal_statuses_carry_sizes(self):
+        for outcome, state in (("failed", jq.FAILED), ("cancelled", jq.CANCELLED)):
+            job = self.run_with(outcome, [])
+            self.assertEqual(job.state, state)
+            self.assertIn("check", job.status["timings"])
+            self.assertIsInstance(job.status["in_mb"], int)
+            self.assertIsInstance(job.status["unpacked_mb"], int)
+            self.assertNotIn("out_mb", job.status)
+
+    def test_oom(self):
+        job = self.run_with("oom", ["[*] extracting ipa.."])
+        self.assertEqual(job.state, jq.FAILED)
+        self.assertEqual(job.status["reason"], "oom")
+        self.assertEqual(job.status["error"], "stopped: ran out of memory (2 GB limit)")
+
+    def test_rejected_has_no_unpacked_size(self):
+        job = self.job()
+        job.spec["ipa"] = "../x"
+        job.save_spec()
+        self.run.process(job)
+        job.reload()
+        self.assertEqual(job.status["reason"], "rejected")
+        self.assertIn("check", job.status["timings"])
+        self.assertNotIn("unpacked_mb", job.status)
+
     @unittest.skipUnless(os.name == "posix", "needs process groups")
     def test_real_tool_encrypted(self):
         script = os.path.join(self.root, "fake_cyan.py")
@@ -459,6 +503,128 @@ class WorkerStatusTest(_WorkerBase):
         self.run.process(job)
         job.reload()
         self.assertEqual(job.status["reason"], "encrypted")
+
+
+# Real cyan output, as seen in the e2e CI log.
+CYAN_LINES = [
+    ("[*] extracting ipa..", "unpack"),
+    ("[*] extracted ipa", "patch"),
+    ("[*] injecting Tweak.dylib", "patch"),
+    ("[*] generating ipa with compression level 6..", "pack"),
+    ("[*] generated ipa at /jobs/x/out/patched.ipa", None),
+    ("[*] deleting temporary directory..", None),
+    ("[!] Test.app is encrypted", None),
+    ("", None),
+    ("Traceback (most recent call last):", None),
+]
+
+FAKE_CYAN = r"""
+import os, sys, time
+C, R = "\x1b[96m", "\x1b[0m"
+def say(s):
+    print(s)
+    time.sleep(0.6)
+say(f"{C}[*]{R} extracting ipa..")
+say(f"[*] extracted ipa")
+say(f"[*] injecting {C}1{R} file")
+say(f"[*] generating ipa with compression level {C}6{R}..")
+say("[*] generated ipa at out")
+print("[*] deleting temporary directory..")
+open(sys.argv[1], "wb").write(b"ipa!")
+"""
+
+
+class StageTest(unittest.TestCase):
+    def test_stage_of_real_lines(self):
+        from worker import run
+        for line, stage in CYAN_LINES:
+            self.assertEqual(run.stage_of(line), stage, line)
+        self.assertEqual(run.STAGES, ("check", "unpack", "patch", "pack"))
+
+    def test_ansi_strip(self):
+        from worker import run
+        raw = "\x1b[96m[*]\x1b[0m generating ipa with compression level \x1b[96m3\x1b[0m.."
+        clean = run.ANSI.sub("", raw)
+        self.assertEqual(clean, "[*] generating ipa with compression level 3..")
+        self.assertEqual(run.stage_of(clean), "pack")
+        self.assertNotIn("\x1b", run.ANSI.sub("", "\x1b[1;31mred\x1b[m"))
+
+    def test_timings(self):
+        from worker import run
+        t = run._timings({"unpack": 10.0, "patch": 12.34, "pack": 13.0, "generated": 15.06}, 20.0)
+        self.assertEqual(t, {"unpack": 2.3, "patch": 0.7, "pack": 2.1})
+        self.assertEqual(run._timings({"unpack": 1.0, "pack": 2.0}, 5.0), {"unpack": 1.0, "pack": 3.0})
+        self.assertEqual(run._timings({}, 5.0), {})
+
+
+@unittest.skipUnless(os.name == "posix", "needs process groups")
+class RealToolStageTest(_WorkerBase):
+    def fake_cyan(self, body):
+        script = os.path.join(self.root, "fake_cyan.py")
+        with open(script, "w") as f:
+            f.write(f"#!{sys.executable}\n" + body)
+        os.chmod(script, 0o755)
+        return script
+
+    def test_stages_and_timings(self):
+        script = self.fake_cyan(FAKE_CYAN)
+        job = self.job()
+        out = job.p("out", "patched.ipa")
+        seen = []
+        real_set = jq.Job.set_status
+
+        def spy(j, state, **extra):
+            if state == jq.RUNNING:
+                seen.append(extra.get("stage"))
+                self.assertIsInstance(extra.get("started"), float)
+            return real_set(j, state, **extra)
+
+        timings = {}
+        with mock.patch.object(jq.Job, "set_status", spy):
+            outcome, tail = self.run.run_tool(job, [script, out], time.time(), timings)
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(seen, ["unpack", "patch", "pack"])
+        self.assertEqual(set(timings), {"unpack", "patch", "pack"})
+        for v in timings.values():
+            self.assertGreaterEqual(v, 0.4)
+        self.assertFalse(any("[96m" in line or "\x1b" in line for line in tail), tail)
+        self.assertIn("[*] generating ipa with compression level 6..", tail)
+
+    def test_process_writes_stage_sequence(self):
+        self.run.CYAN = self.fake_cyan(FAKE_CYAN.replace("sys.argv[1]", "sys.argv[sys.argv.index('-o') + 1]"))
+        job = self.job()
+        seen = []
+        real_set = jq.Job.set_status
+
+        def spy(j, state, **extra):
+            seen.append((state, extra.get("stage")))
+            return real_set(j, state, **extra)
+
+        with mock.patch.object(jq.Job, "set_status", spy):
+            self.run.process(job)
+        job.reload()
+        self.assertEqual(job.state, jq.DONE, job.status)
+        self.assertEqual(seen, [(jq.RUNNING, "check"), (jq.RUNNING, "unpack"), (jq.RUNNING, "patch"),
+                                (jq.RUNNING, "pack"), (jq.DONE, None)])
+        self.assertEqual(set(job.status["timings"]), {"check", "unpack", "patch", "pack"})
+        self.assertEqual(job.status["out_mb"], 0)
+
+    def test_sigkill_is_oom(self):
+        script = self.fake_cyan("import os\nprint('[*] extracting ipa..', flush=True)\nos.kill(os.getpid(), 9)\n")
+        outcome, tail = self.run.run_tool(self.job(), [script])
+        self.assertEqual(outcome, "oom")
+        self.assertEqual(tail, ["[*] extracting ipa.."])
+
+    def test_status_write_error_does_not_fail(self):
+        script = self.fake_cyan(FAKE_CYAN)
+        job = self.job()
+
+        def boom(j, state, **extra):
+            raise OSError("gone")
+
+        with mock.patch.object(jq.Job, "set_status", boom):
+            outcome, _ = self.run.run_tool(job, [script, job.p("out", "patched.ipa")])
+        self.assertEqual(outcome, "ok")
 
 
 if __name__ == "__main__":

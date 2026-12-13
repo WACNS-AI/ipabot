@@ -325,6 +325,7 @@ class Escaping(unittest.TestCase):
         texts = [t for _, t, _ in every_view(ctx)]
         texts += [ui.caption(ctx), ui.welcome(ctx.limits), ui.status_idle(EVIL, EVIL, EVIL),
                   ui.refused_reply(EVIL), ui.SEND_IPA_FIRST, ui.ALREADY_BUSY, ui.UPLOAD_FAILED,
+                  ui.DONE_ABOVE,
                   ui.NOTHING_TO_CANCEL]
         for k in ("added", "replaced"):
             texts.append(ui.notice(k, name=EVIL, kind=EVIL, size=EVIL))
@@ -335,14 +336,14 @@ class Escaping(unittest.TestCase):
                   ui.notice("invalid", input=EVIL, reason=EVIL), ui.notice("low_disk", free_gb=EVIL),
                   ui.notice("icon_hint")]
         for reason in ("ok", "timeout", "too_big", "rejected", "encrypted", "failed", "cancelled",
-                       "restarted", "???", None):
+                       "restarted", "oom", "???", None):
             texts.append(ui.hint(reason))
         for t in texts:
             check_html(self, t, t[:60])
             self.assertNotIn("<b>&", t.replace("<b>&lt;", ""))  # hostile markup never survives raw
 
     def test_plain_texts(self):
-        for t in (ui.STALE_ALERT, ui.ALREADY_QUEUED_TOAST, ui.queue_full_alert(3, 3)):
+        for t in (ui.STALE_ALERT, ui.ALREADY_QUEUED_TOAST, ui.ALREADY_RUNNING_TOAST, ui.queue_full_alert(3, 3)):
             self.assertLessEqual(len(t), 200)
             self.assertNotIn("<", t)
 
@@ -353,7 +354,8 @@ class Content(unittest.TestCase):
         self.assertIn("encrypted", ui.hint("encrypted"))
         self.assertIn("Thin to arm64", ui.hint("timeout"))
         self.assertIn("too big", ui.hint("too_big"))
-        self.assertIn("restarted", ui.hint("restarted"))
+        self.assertIn("Send the .ipa again", ui.hint("restarted"))
+        self.assertIn("Thin to arm64", ui.hint("oom"))
         self.assertEqual(ui.hint("failed"), ui.hint("whatever"))
 
     def test_out_name(self):
@@ -361,12 +363,206 @@ class Content(unittest.TestCase):
         self.assertEqual(ui.out_name({"ipa_name": "My_App.ipa", "options": {"name": "Hello"}}),
                          "Hello-patched.ipa")
         self.assertEqual(ui.out_name({"ipa_name": "x.ipa", "info": {"name": "Info"}}), "x-patched.ipa")
-        self.assertEqual(ui.out_name({"options": {"name": "Wéird / App"}}), "W_ird___App-patched.ipa")
+        self.assertEqual(ui.out_name({"options": {"name": "Wéird / App"}}), "Wéird___App-patched.ipa")
+        self.assertEqual(ui.out_name({"ipa_name": "Hello.ipa"}), "Hello-patched.ipa")
         n = ui.out_name({"ipa_name": "x" * 300 + ".ipa"})
         self.assertLessEqual(len(n), 100)
         self.assertRegex(n, r"^[A-Za-z0-9._+\-]+$")
         self.assertEqual(ui.out_name({"options": {"name": "..."}}), "app-patched.ipa")
         self.assertEqual(ui.out_name({}), "app-patched.ipa")
+        self.assertEqual(ui.out_name({"options": {"name": "..."}, "info": {"bundle_id": "com.example.Foo"}}),
+                         "Foo-patched.ipa")
+
+    def test_out_name_unicode(self):
+        arabic = "تطبيق رائع"
+        n = ui.out_name({"ipa_name": arabic + ".ipa"})
+        self.assertEqual(n, "تطبيق_رائع-patched.ipa")
+        n = ui.out_name({"ipa_name": "مرحباً" + BIDI + "/..\\\x00\x1b" * 40 + "عالم" * 60 + ".ipa"})
+        self.assertIn("مرحب", n)
+        self.assertLessEqual(len(n), 100)
+        for ch in "/\\\x00\x1b" + BIDI:
+            self.assertNotIn(ch, n)
+        self.assertTrue(n.endswith("-patched.ipa"))
+        for raw in (EVIL, "\u202e" * 5, "a\u0000b", "Ünïcødé 日本語 😀"):
+            n = ui.out_name({"options": {"name": raw}}) if "\u0000" not in raw else ui.out_name({"ipa_name": raw})
+            self.assertTrue(all(ch.isalnum() or ch in "._+-" or ui.unicodedata.category(ch) in ("Mn", "Mc")
+                                for ch in n), n)
+
+    def test_display_file_name(self):
+        self.assertEqual(ui.display_file_name("تطبيق.ipa"), "تطبيق.ipa")
+        self.assertEqual(ui.display_file_name("C:\\x\\y/My App.ipa"), "My App.ipa")
+        self.assertEqual(ui.display_file_name("a" + BIDI + "\x00b.ipa"), "ab.ipa")
+        long = ui.display_file_name("ن" * 300 + ".ipa")
+        self.assertEqual(len(long), 100)
+        self.assertTrue(long.endswith(".ipa"))
+        self.assertEqual(ui.display_file_name(None), "")
+
+    def test_mid_keeps_extension(self):
+        self.assertEqual(ui._mid("short.deb", 28), "short.deb")
+        for name in ("YTLite_5.0.1_iphoneos-arm.deb", "x" * 300 + ".dylib", "a." + "z" * 200, EVIL * 20 + ".cyan"):
+            for n in (28, 60):
+                m = ui._mid(name, n)
+                with self.subTest(name=name[:20], n=n):
+                    self.assertLessEqual(len(m), n)
+                    if len(name) > n:
+                        self.assertIn("…", m)
+                    ext = name.rsplit(".", 1)[-1]
+                    if len(ext) < n // 2:
+                        self.assertTrue(m.endswith("." + ext), m)
+        self.assertEqual(ui._mid("YTLite_5.0.1_iphoneos-arm.deb", 29), "YTLite_5.0.1_iphoneos-arm.deb")
+        self.assertEqual(ui._mid("YTLite_5.0.1_iphoneos-arm.deb", 25), "YTLite_5.0.1_ipho…arm.deb")
+
+    def test_plurals(self):
+        self.assertEqual(ui._n(0, "extension"), "No extensions")
+        self.assertEqual(ui._n(1, "extension"), "1 extension")
+        self.assertEqual(ui._n(9, "extension"), "9 extensions")
+        self.assertEqual(ui._n(2, "child", "children"), "2 children")
+        ctx = max_ctx()
+        for count in (0, 1, 2):
+            ctx.spec["files"] = [f"f{i}.dylib" for i in range(count)]
+            ctx.spec["cyan"] = []
+            ctx.spec["info"]["n_ext"] = count
+            ctx.spec["options"] = {"thin": True} if count == 1 else {}
+            for label, text, _kb in every_view(ctx):
+                with self.subTest(count=count, view=label):
+                    self.assertNotIn("(s)", text)
+                    self.assertNotIn("……", text)
+
+    def test_no_double_ellipsis_or_plural_s(self):
+        for ctx in (max_ctx(), max_ctx(EVIL), max_ctx("…"), ui.Ctx(job_id=JOB_ID)):
+            for label, text, _kb in every_view(ctx):
+                with self.subTest(view=label):
+                    self.assertNotIn("(s)", text)
+                    if "…" not in str(ctx.spec.get("ipa_name")):
+                        self.assertNotIn("……", text)
+
+    def test_running_stages(self):
+        ctx = max_ctx()
+        ctx.status = {"state": "running", "started": 1000.0}
+        labels = ("Checking files", "Unpacking", "Injecting 20 add-ons", "Packing (compression 9)")
+        for i, stage in enumerate(ui.STAGES):
+            ctx.status["stage"] = stage
+            text, kb = ui.render(ui.View("running"), ctx)
+            with self.subTest(stage=stage):
+                check_html(self, text, stage)
+                self.assertIn("<b>Patching</b>", text)
+                self.assertIn("⏱ 5m 00s · max 10 min", text)
+                self.assertIn("You can leave", text)
+                for j, label in enumerate(labels):
+                    mark = "✅" if j < i else "▶️" if j == i else "▫️"
+                    self.assertIn(f"{mark} {label}", text)
+                self.assertIn(f"{TAG}:k", callbacks(kb))
+        for bad in (None, "", "evil<b>", EVIL, 5, ["pack"], "PACK", "done"):
+            ctx.status["stage"] = bad
+            text, _ = ui.render(ui.View("running"), ctx)
+            with self.subTest(stage=bad):
+                check_html(self, text, repr(bad))
+                for mark in ("✅", "▶️", "▫️", "Unpacking"):
+                    self.assertNotIn(mark, text)
+        ctx.status.pop("stage")
+        text, _ = ui.render(ui.View("running"), ctx)
+        self.assertNotIn("▶️", text)
+        ctx.spec["files"], ctx.spec["cyan"], ctx.spec["options"] = [], [], {}
+        ctx.status["stage"] = "patch"
+        text, _ = ui.render(ui.View("running"), ctx)
+        self.assertIn("▶️ Applying changes", text)
+        self.assertIn("▫️ Packing (compression 6)", text)
+
+    def test_failed_reasons(self):
+        phrases = {"timeout": "took longer than 10 min", "too_big": "went over the disk limit",
+                   "encrypted": "still encrypted", "restarted": "server restarted",
+                   "oom": "ran out of memory", "failed": "this app couldn't be patched"}
+        for hostile in ("", EVIL):
+            for reason in list(phrases) + ["weird", None, 5]:
+                ctx = max_ctx(hostile)
+                ctx.status["reason"] = reason
+                ctx.status["error"] = "UNIQUE-ERROR" + hostile
+                text, kb = ui.render(ui.View("failed"), ctx)
+                with self.subTest(reason=reason, hostile=bool(hostile)):
+                    self.assertIsNone(kb)
+                    check_html(self, text, str(reason))
+                    self.assertIn("❌ <b>Patching failed</b> — ", text)
+                    self.assertLessEqual(text.count("UNIQUE-ERROR"), 1)
+                    self.assertLessEqual(ui.ulen(text), ui.MAX_TEXT)
+                    self.assertNotIn("cyan", text.split("<blockquote")[0])
+                    if reason in phrases:
+                        self.assertIn(phrases[reason], text)
+                    else:
+                        self.assertIn("UNIQUE-ERROR", text)
+        ctx = max_ctx()
+        ctx.status.update(reason="restarted", log=[])
+        text, _ = ui.render(ui.View("failed"), ctx)
+        self.assertEqual(text.count("Send the .ipa again"), 1)
+        ctx.status["reason"] = "oom"
+        text, _ = ui.render(ui.View("failed"), ctx)
+        self.assertIn("Thin to arm64", text)
+        ctx.status.update(reason="encrypted", log=["[!] main binary is encrypted"])
+        text, _ = ui.render(ui.View("failed"), ctx)
+        self.assertIn("main binary is encrypted", text)
+
+    def test_prompts_say_what_to_send(self):
+        ctx = max_ctx()
+        for code, want in (("k", "photo"), ("l", ".plist file"), ("x", ".entitlements file"),
+                           ("n", "Type the new value"), ("v", "Type the new value"),
+                           ("b", "Type the new value"), ("m", "Type the new value")):
+            text, _ = ui.render(ui.View("prompt", prompt_key=code), ctx)
+            with self.subTest(code=code):
+                self.assertIn("New", text)
+                self.assertIn(want, text)
+                self.assertNotIn("Send it as a message", text)
+        self.assertTrue(ui.render(ui.View("prompt", prompt_key="k"), ctx)[0].startswith("🖼"))
+        self.assertTrue(ui.render(ui.View("prompt", prompt_key="l"), ctx)[0].startswith("📄"))
+        self.assertTrue(ui.render(ui.View("prompt", prompt_key="x"), ctx)[0].startswith("🔐"))
+
+    def test_queued_done_kill_copy(self):
+        ctx = max_ctx()
+        ctx.queue_pos, ctx.queue_total = 1, 3
+        self.assertIn("<b>Next up</b> — starting in a moment", ui.render(ui.View("queued"), ctx)[0])
+        ctx.queue_pos = 2
+        self.assertIn("position 2 of 3", ui.render(ui.View("queued"), ctx)[0])
+        ctx.status.update(state="done", size=5 * 1024 * 1024)
+        ctx.spec["options"] = {"name": "Hello"}
+        text, _ = ui.render(ui.View("done"), ctx)
+        self.assertIn("✅ <b>Done</b> in 10m 00s", text)
+        self.assertIn("<code>Hello-patched.ipa</code> · 5.0 MB — it's right below.", text)
+        labels = [b.text for row in ui.render(ui.View("kill"), ctx)[1].inline_keyboard for b in row]
+        self.assertEqual(labels, ["🛑 Yes, stop and delete", "⬅️ Keep going"])
+        self.assertNotIn("cyan", ui.render(ui.View("cancelling"), ctx)[0])
+
+    def test_details_copy(self):
+        ctx = ui.Ctx(job_id=JOB_ID, spec={"ipa": "app.ipa", "ipa_name": "Foo.ipa"})
+        text, _ = ui.render(ui.View("details"), ctx)
+        self.assertIn("Name &amp; icon", text)
+        self.assertIn("Name: <code>Foo</code>", text)
+        self.assertIn("Min iOS: <i>couldn't read</i>", text)
+        self.assertNotIn("unknown", text)
+        # The prompt for the same missing value says the same thing, not a code-styled 'unknown'.
+        text, _ = ui.render(ui.View("prompt", prompt_key="m"), ctx)
+        self.assertIn("Now: <i>couldn't read</i>", text)
+        self.assertNotIn("unknown", text)
+        text, _ = ui.render(ui.View("prompt", prompt_key="n"), ctx)
+        self.assertIn("Now: <code>Foo</code>", text)
+        ctx.spec["info"] = {"min_os": "14.0"}
+        self.assertIn("Now: <code>14.0</code>", ui.render(ui.View("prompt", prompt_key="m"), ctx)[0])
+
+    def test_copy_never_names_the_tool(self):
+        ctx = max_ctx()
+        for name in ("adv", "files", "home", "opts", "details"):
+            text, _ = ui.render(ui.View(name), ctx)
+            self.assertNotIn("cyan file", text, name)
+            self.assertNotIn("cyan signs", text, name)
+        self.assertIn("applied when the app is signed", ui.render(ui.View("adv"), ctx)[0])
+
+    def test_home_footer_only_with_addons(self):
+        ctx = ui.Ctx(job_id=JOB_ID, spec={"ipa": "app.ipa", "ipa_name": "x.ipa"})
+        self.assertNotIn("Send tweaks any time", ui.render(ui.View("home"), ctx)[0])
+        ctx.spec["files"] = ["a.dylib"]
+        self.assertIn("Send tweaks any time", ui.render(ui.View("home"), ctx)[0])
+
+    def test_arabic_name_in_panel(self):
+        name = ui.display_file_name("تطبيق رائع.ipa")
+        ctx = ui.Ctx(job_id=JOB_ID, spec={"ipa": "app.ipa", "ipa_name": name})
+        self.assertIn("تطبيق رائع", ui.render(ui.View("home"), ctx)[0])
 
     def test_home_without_info_and_sparse_ctx(self):
         ctx = ui.Ctx(job_id=JOB_ID, spec={"ipa": "app.ipa", "ipa_name": "x.ipa"})
@@ -421,7 +617,18 @@ class Content(unittest.TestCase):
         t = ui.welcome({"max_upload_mb": 1536, "max_unpacked_mb": 4096, "timeout_min": 10,
                         "max_files": 20, "max_queue": 3, "ttl_min": 60})
         self.assertIn("private iOS app patcher", t)
-        self.assertIn("Upload: 1536 MB per file", t)
+        self.assertIn("Upload: 1.5 GB per file", t)
+        self.assertIn("Unpacked app: 4 GB", t)
+        t = ui.welcome({"max_upload_mb": 512, "max_unpacked_mb": 1024})
+        self.assertIn("Upload: 512 MB per file", t)
+        self.assertIn("Unpacked app: 1 GB", t)
+        # Rounded down: a limit just under a whole GB never shows as more than it is.
+        t = ui.welcome({"max_upload_mb": 2000, "max_unpacked_mb": 2047})
+        self.assertIn("Upload: 1.9 GB per file", t)
+        self.assertIn("Unpacked app: 1.9 GB", t)
+        t = ui.welcome({"max_upload_mb": 2048, "max_unpacked_mb": 1023})
+        self.assertIn("Upload: 2 GB per file", t)
+        self.assertIn("Unpacked app: 1023 MB", t)
 
 
 if __name__ == "__main__":

@@ -164,6 +164,45 @@ def _num(x) -> Optional[float]:
     return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) else None
 
 
+def _n(count, word: str, plural: Optional[str] = None) -> str:
+    """'No extensions', '1 extension', '9 extensions'."""
+    try:
+        count = max(int(count), 0)
+    except (TypeError, ValueError):
+        count = 0
+    many = plural or word + "s"
+    if count == 0:
+        return f"No {many}"
+    return f"1 {word}" if count == 1 else f"{count} {many}"
+
+
+def _mid(name, n: int) -> str:
+    """Raw name cut to n characters in the middle, keeping the extension and the tail.
+
+    'YTLite_5.0.1_iphoneos-arm.deb' -> 'YTLite_5.0.1_ipho…arm.deb'. Escape it at render time.
+    """
+    s = _clean(name)
+    if len(s) <= n:
+        return s
+    if n < 3:
+        return s[:n]
+    ext = os.path.splitext(s)[1]
+    tail = min(max(len(ext) + 3, n // 4), n // 2)
+    return s[:n - 1 - tail] + "…" + s[len(s) - tail:]
+
+
+def display_file_name(s) -> str:
+    """Readable name of an uploaded file: the base name, any script, at most 100 characters.
+
+    Control and bidi characters are dropped; escaping happens at render time.
+    """
+    s = _clean(s).replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if len(s) <= 100:
+        return s
+    root, ext = os.path.splitext(s)
+    return root[:100 - len(ext)] + ext if 0 < len(ext) <= 20 else s[:100]
+
+
 # ---------- callbacks ----------
 
 CB_RE = re.compile(r"([0-9a-f]{6}):([a-z]{1,3}!?)(?::([0-9a-z]{1,4}))?(?::([0-9a-z]{1,4}))?")
@@ -303,7 +342,7 @@ LABELS = {
 }
 _COMPRESS_NAMES = {0: "Store", 1: "Fast", 6: "Normal", 9: "Max"}
 
-_KIND_BY_EXT = {".deb": "tweak", ".dylib": "dylib", ".zip": "bundle zip", ".cyan": "cyan file"}
+_KIND_BY_EXT = {".deb": "tweak", ".dylib": "dylib", ".zip": "bundle zip", ".cyan": "options file"}
 
 
 def _addons(ctx: Ctx) -> list[tuple[str, str]]:
@@ -397,7 +436,7 @@ def _home(ctx: Ctx, tag: str, notice) -> tuple[str, InlineKeyboardMarkup]:
         head.append(" · ".join(second))
         n_ext = info.get("n_ext") if isinstance(info.get("n_ext"), int) else 0
         watch = " · includes a Watch app" if info.get("has_watch") is True else ""
-        head.append(f"🧩 {n_ext} extension(s){watch}")
+        head.append(f"🧩 {_n(n_ext, 'extension')}{watch}")
     elif not s.get("ipa"):  # the .ipa is still arriving: nothing has been read yet
         head = [f"📥 <b>Receiving</b> <code>{_short(s.get('ipa_name') or 'app.ipa', 100)}</code>",
                 f"<i>{_mb(s.get('ipa_size'))} MB — large apps take a moment.</i>"]
@@ -407,14 +446,15 @@ def _home(ctx: Ctx, tag: str, notice) -> tuple[str, InlineKeyboardMarkup]:
     items = _addons(ctx)
     changes = _change_lines(o) or ["<i>None — the app will be repacked as is.</i>"]
     top = _notice_html(notice)
+    foot = ["", "<i>Send tweaks any time, or tap 🚀 Start patching.</i>"] if items else []
 
     def assemble(lines: list[str]) -> str:
         return "\n".join(([top, ""] if top else []) + head + [
             "", f"<b>Add-ons</b> ({_n_addons(ctx)} of {_lim(ctx.limits, 'max_files')})"] + lines + [
-            "", "<b>Changes</b>"] + changes + ["", "<i>Send tweaks any time, or tap 🚀 Start patching.</i>"])
+            "", "<b>Changes</b>"] + changes + foot)
 
     if items:
-        lines = [f"• <code>{_short(n, 100)}</code> — {k}" for n, k in items]
+        lines = [f"• <code>{e(_mid(n, 60))}</code> — {k}" for n, k in items]
         lines = fit_lines(lines, TARGET_TEXT - ulen(assemble([])) - 1, max_lines=8)
     else:
         lines = ["<i>None yet — send .deb, .dylib, .zip or .cyan files here.</i>"]
@@ -464,8 +504,8 @@ def _adv(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
             f"<b>Ignore encryption check</b>: {'on' if o.get('ignore_encrypted') else 'off'} — "
             "<i>the app won't launch if its binary really is encrypted.</i>\n"
             f"<b>Info.plist merge</b>: {_keys(ctx.plist_keys, s.get('plist'))}\n"
-            f"<b>Entitlements</b>: {_keys(ctx.ent_keys, s.get('entitlements'))} — <i>applied when cyan "
-            "signs; most sideloaders re-sign and may replace them.</i>")
+            f"<b>Entitlements</b>: {_keys(ctx.ent_keys, s.get('entitlements'))} — <i>applied when the "
+            "app is signed; most sideloaders re-sign and may replace them.</i>")
     comp = []
     for c in opt.COMPRESS_CHOICES:
         label = f"{c} {_COMPRESS_NAMES.get(c, '')}".strip()
@@ -480,13 +520,14 @@ def _details(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
     o, info = _opts(ctx), _info(ctx)
 
     def line(label: str, key: str) -> str:
-        now = info.get(key) or "unknown"
+        now = info.get(key) or (_ipa_stem(ctx.spec) if key == "name" else None)
+        shown = f"<code>{_short(now, 64)}</code>" if now else "<i>couldn't read</i>"
         ch = f" → <b>{_short(o[key], 160)}</b>" if key in o else ""
-        return f"{label}: <code>{_short(now, 64)}</code>{ch}"
+        return f"{label}: {shown}{ch}"
 
-    text = "\n".join(["✏️ <b>Name, version and icon</b>", "",
+    text = "\n".join(["✏️ <b>Name &amp; icon</b>", "",
                       line("Name", "name"), line("Version", "version"),
-                      line("Bundle ID", "bundle_id"), line("Minimum iOS", "min_os"),
+                      line("Bundle ID", "bundle_id"), line("Min iOS", "min_os"),
                       f"Icon: {'<b>custom</b>' if ctx.spec.get('icon') else 'original'}", "",
                       "<i>Tap what you want to change.</i>"])
     rows = [[_btn("✏️ Name", tag, "v:n"), _btn("🔢 Version", tag, "v:v")],
@@ -502,11 +543,18 @@ _PROMPTS = {
     "v": ("version", "Like 2.5.1 — letters, digits, dots and dashes, up to 32."),
     "b": ("bundle ID", "Like com.you.appname. A new ID installs next to the original, but push and "
                        "iCloud stop working."),
-    "m": ("minimum iOS", "Like 14.0 or 15.4.1."),
-    "k": ("icon", "Send a square image as a photo or a .png/.jpg file — 1024×1024 looks best."),
-    "l": ("Info.plist merge", "Send a .plist file, up to 256 KB, with a dictionary at the top."),
-    "x": ("entitlements", "Send an .entitlements file, up to 256 KB."),
+    "m": ("Min iOS", "Like 14.0 or 15.4.1."),
+    "k": ("icon", "Square — 1024×1024 looks best."),
+    "l": ("Info.plist merge", "Up to 256 KB, with a dictionary at the top."),
+    "x": ("entitlements", "Up to 256 KB."),
 }
+# code -> (title emoji, instruction)
+_PROMPT_HOW = {
+    "k": ("🖼", "Send the image — as a photo or a .png/.jpg file."),
+    "l": ("📄", "Send the .plist file."),
+    "x": ("🔐", "Send the .entitlements file."),
+}
+_TYPE_IT = ("✏️", "Type the new value and send it.")
 
 
 def prompt_code(key) -> Optional[str]:
@@ -522,17 +570,20 @@ def _prompt(ctx: Ctx, tag: str, key, error) -> tuple[str, InlineKeyboardMarkup]:
     o, s, info = _opts(ctx), ctx.spec, _info(ctx)
     if code in opt.VALUE_CODES:
         k = opt.VALUE_CODES[code]
-        current, is_set = o.get(k) or info.get(k) or "unknown", k in o
+        current = o.get(k) or info.get(k) or (_ipa_stem(s) if k == "name" else None)
+        is_set = k in o
     elif code == "k":
         current, is_set = ("custom" if s.get("icon") else "original"), bool(s.get("icon"))
     elif code == "l":
         current, is_set = _keys(ctx.plist_keys, s.get("plist")), bool(s.get("plist"))
     else:
         current, is_set = _keys(ctx.ent_keys, s.get("entitlements")), bool(s.get("entitlements"))
-    lines = [f"✏️ <b>New {label}</b>"]
+    emoji, how = _PROMPT_HOW.get(code, _TYPE_IT)
+    lines = [f"{emoji} <b>New {e(label)}</b>"]
     if error:
         lines.append(_notice_html(error))
-    lines += [f"Now: <code>{_short(current, 160)}</code>", "", "Send it as a message.", f"<i>{rule}</i>"]
+    now = f"<code>{_short(current, 160)}</code>" if current else "<i>couldn't read</i>"
+    lines += [f"Now: {now}", "", e(how), f"<i>{e(rule)}</i>"]
     rows = []
     if is_set:
         rows.append([_btn("↩️ Use original", tag, f"clr:{code}")])
@@ -547,7 +598,7 @@ def _files(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
     head = f"📎 <b>Add-ons</b> ({_n_addons(ctx)} of {_lim(ctx.limits, 'max_files')})"
     foot = "<i>Tap a file to remove it.</i>"
     if items:
-        lines = [f"{i}. <code>{_short(n, 100)}</code> — {k} · {_size(sizes.get(n))}"
+        lines = [f"{i}. <code>{e(_mid(n, 60))}</code> — {k} · {_size(sizes.get(n))}"
                  for i, (n, k) in enumerate(items, 1)]
         lines = fit_lines(lines, TARGET_TEXT - ulen(head) - ulen(foot) - 4)
         text = "\n".join([head, ""] + lines + ["", foot])
@@ -555,7 +606,7 @@ def _files(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
         text = f"{head}\n\n<i>Nothing added yet.</i>"
     rows = []
     for i, name in enumerate(_strs(s.get("files")) + _strs(s.get("cyan"))):
-        rows.append([_btn(f"🗑 {_plain(name, 28)} · {_size(sizes.get(name))}", tag, f"rm:{i}:{h4(name)}")])
+        rows.append([_btn(f"🗑 {_mid(name, 28)} · {_size(sizes.get(name))}", tag, f"rm:{i}:{h4(name)}")])
     if s.get("icon"):
         rows.append([_btn("🗑 Icon", tag, "clr:k")])
     if s.get("plist"):
@@ -584,6 +635,15 @@ def _log_lines(status: dict) -> list[str]:
     return [clip(x, 300) for x in log if isinstance(x, str)] if isinstance(log, list) else []
 
 
+_FAILED_PHRASES = {
+    "too_big": "the unpacked app went over the disk limit",
+    "encrypted": "the app is still encrypted",
+    "restarted": "the server restarted during this job",
+    "oom": "ran out of memory",
+    "failed": "this app couldn't be patched",
+}
+
+
 def _failed(ctx: Ctx) -> str:
     st = ctx.status or {}
     reason = st.get("reason")
@@ -593,8 +653,16 @@ def _failed(ctx: Ctx) -> str:
         why = " ".join(log) or st.get("error") or "unknown reason"
         return ("🚫 <b>Stopped before patching</b> — a file didn't pass the safety checks.\n"
                 f"<code>{e(clip(why, 600))}</code>\n\n💡 {hint(reason)}\n{foot}")
-    err = e(clip(st.get("error") or "unknown error", 300))
-    head = f"❌ <b>Patching failed</b> — {err}\n\n💡 {hint(reason)}"
+    if reason == "timeout":
+        phrase = e(f"took longer than {_lim(ctx.limits, 'timeout_min')} min")
+    elif reason in _FAILED_PHRASES:
+        phrase = e(_FAILED_PHRASES[reason])
+    else:
+        phrase = e(clip(st.get("error") or "unknown error", 300))
+    head = f"❌ <b>Patching failed</b> — {phrase}"
+    tip = hint(reason)
+    if tip.rstrip(".") not in foot:  # only when it adds something new
+        head += f"\n\n💡 {tip}"
     if not log:
         return f"{head}\n{foot}"
     wrap = ("<blockquote expandable>", "</blockquote>")
@@ -603,6 +671,24 @@ def _failed(ctx: Ctx) -> str:
     if not kept:
         return f"{head}\n{foot}"
     return f"{head}\n{wrap[0]}{chr(10).join(kept)}{wrap[1]}\n{foot}"
+
+
+STAGES = ("check", "unpack", "patch", "pack")
+
+
+def _stage_lines(ctx: Ctx) -> list[str]:
+    """Checklist for the running view; empty unless status['stage'] is one of STAGES."""
+    stage = (ctx.status or {}).get("stage")
+    if not isinstance(stage, str) or stage not in STAGES:
+        return []
+    n = _n_addons(ctx)
+    level = _opts(ctx).get("compress", opt.COMPRESS_DEFAULT)
+    labels = ("Checking files", "Unpacking",
+              f"Injecting {_n(n, 'add-on')}" if n else "Applying changes",
+              f"Packing (compression {e(level)})")
+    cur = STAGES.index(stage)
+    marks = ["✅" if i < cur else "▶️" if i == cur else "▫️" for i in range(len(STAGES))]
+    return [f"{m} {label}" for m, label in zip(marks, labels)]
 
 
 def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
@@ -629,38 +715,46 @@ def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
         text, kb = _prompt(ctx, tag, view.prompt_key, view.error)
     elif name == "discard":
         n = _n_addons(ctx)
+        also = f" and {_n(n, 'add-on')}" if n else ""
         text = ("🗑 <b>Discard this job?</b>\n\n"
-                f"<code>{_short(ctx.spec.get('ipa_name') or 'app.ipa', 100)}</code> and {n} add-on(s) "
+                f"<code>{_short(ctx.spec.get('ipa_name') or 'app.ipa', 100)}</code>{also} "
                 "will be deleted. This can't be undone.")
         kb = _kb([[_btn("🗑 Yes, discard", tag, "x!"), _btn("↩️ Keep", tag, "p:h")]])
     elif name == "receiving":
         text = (f"📥 <b>Receiving</b> <code>{_short(ctx.spec.get('ipa_name') or 'app.ipa', 100)}</code>\n"
                 f"<i>{_mb(ctx.spec.get('ipa_size'))} MB — large apps take a moment.</i>")
     elif name == "queued":
-        text = (f"⏳ <b>Queued</b> — position {int(ctx.queue_pos)} of {int(ctx.queue_total)}\n"
-                f"📦 {_short(_display(ctx), 64)} · {_n_addons(ctx)} add-on(s) · "
-                f"{len(_change_plain(_opts(ctx)))} change(s)\n\n"
+        if int(ctx.queue_pos) == 1:
+            where = "⏳ <b>Next up</b> — starting in a moment"
+        else:
+            where = f"⏳ <b>Queued</b> — position {int(ctx.queue_pos)} of {int(ctx.queue_total)}"
+        text = (f"{where}\n"
+                f"📦 {_short(_display(ctx), 64)} · {_n(_n_addons(ctx), 'add-on')} · "
+                f"{_n(len(_change_plain(_opts(ctx))), 'change')}\n\n"
                 "<i>I'll update this message as it moves.</i>")
         kb = _cancel_kb(tag)
     elif name == "running":
         started = _started(ctx)
         el = _dur(ctx.now - started) if started is not None and _num(ctx.now) is not None else "0s"
-        text = (f"🛠 <b>Patching {_short(_display(ctx), 64)}…</b>\n"
-                f"⏱ {el} <i>(limit {_lim(ctx.limits, 'timeout_min')} min)</i>\n\n"
-                "<i>You can leave — the app will arrive here.</i>")
+        steps = _stage_lines(ctx)
+        text = "\n".join([f"🛠 <b>Patching</b> {_short(_display(ctx), 64)}"]
+                         + ([""] + steps if steps else [])
+                         + ["", f"⏱ {el} · max {_lim(ctx.limits, 'timeout_min')} min", "",
+                            "<i>You can leave — the app will arrive here.</i>"])
         kb = _cancel_kb(tag)
     elif name == "kill":
         text = "🛑 <b>Stop this job?</b>\nPatching stops and all files are deleted."
-        kb = _kb([[_btn("✅ Yes, stop it", tag, "k!"), _btn("⬅️ Keep going", tag, "p:q")]])
+        kb = _kb([[_btn("🛑 Yes, stop and delete", tag, "k!"), _btn("⬅️ Keep going", tag, "p:q")]])
     elif name == "cancelling":
-        text = "⏳ <b>Stopping…</b> <i>cyan is being stopped and the files deleted.</i>"
+        text = "⏳ <b>Stopping…</b> <i>deleting this job's files.</i>"
     elif name == "uploading":
         text = (f"📤 <b>Uploading</b> <code>{e(out_name(ctx.spec))}</code> · {_mb(st.get('size'))} MB\n"
                 "<i>Big apps can take a minute.</i>")
     elif name == "done":
         el = _elapsed(ctx)
         took = f" in {_dur(el)}" if el is not None else ""
-        text = f"✅ <b>Done</b>{took} — your app is below."
+        text = (f"✅ <b>Done</b>{took}\n"
+                f"📦 <code>{e(out_name(ctx.spec))}</code> · {_mb(st.get('size'))} MB — it's right below.")
     elif name == "failed":
         text = _failed(ctx)
     elif name == "cancelled":
@@ -712,13 +806,14 @@ _HINTS = {
     "too_big": "The app is too big once unpacked. Remove extensions or the Watch app.",
     "rejected": "Check the file named above: zip the .framework / .appex / .bundle folders themselves, "
                 "re-create .cyan files with cgen, and keep plists as dictionaries under 256 KB.",
-    "restarted": "The server restarted mid-job. Just send it again.",
+    "restarted": "Send the .ipa again.",
+    "oom": "Try <i>Thin to arm64</i>, <i>Remove extensions</i>, or a smaller app.",
 }
 _DEFAULT_HINT = "A tweak may not match this app version. Try again with fewer add-ons."
 
 
 def hint(reason) -> str:
-    """HTML hint for a worker reason code (ok, timeout, too_big, rejected, encrypted, ...)."""
+    """HTML hint for a worker reason code (ok, timeout, too_big, rejected, encrypted, oom, ...)."""
     return _HINTS.get(reason, _DEFAULT_HINT) if isinstance(reason, str) else _DEFAULT_HINT
 
 
@@ -779,6 +874,14 @@ def notice(kind: str, /, **kw) -> Html:
     raise ValueError(f"unknown notice {kind!r}")
 
 
+def _mb_or_gb(mb: int) -> str:
+    """'512 MB', '1.5 GB', '4 GB'; rounded down, so 2000 MB is '1.9 GB', never more than the limit."""
+    if mb < 1024:
+        return f"{mb} MB"
+    tenths = mb * 10 // 1024
+    return (f"{tenths // 10}" if tenths % 10 == 0 else f"{tenths / 10:.1f}") + " GB"
+
+
 def welcome(limits: dict) -> str:
     L = {k: _lim(limits, k) for k in _LIMIT_DEFAULTS}
     return ("👋 <b>ipabot</b> — your private iOS app patcher\n\n"
@@ -795,8 +898,8 @@ def welcome(limits: dict) -> str:
             "<code>.plist</code> — keys merged into the app's Info.plist\n"
             "<code>.entitlements</code> — entitlements applied when signing\n\n"
             "<b>Limits</b>\n"
-            f"Upload: {L['max_upload_mb']} MB per file\n"
-            f"Unpacked app: {L['max_unpacked_mb']} MB\n"
+            f"Upload: {_mb_or_gb(L['max_upload_mb'])} per file\n"
+            f"Unpacked app: {_mb_or_gb(L['max_unpacked_mb'])}\n"
             f"Time: {L['timeout_min']} min per job\n"
             f"Add-ons: {L['max_files']} per job\n"
             f"Queue: {L['max_queue']} jobs, one per user\n"
@@ -825,22 +928,33 @@ def queue_full_alert(n: int, max_queue: int) -> str:
 # Fixed copy. *_ALERT / *_TOAST are plain text for answer(); the rest is HTML.
 STALE_ALERT = "⌛ This panel is out of date. Send /status to get the current one."
 ALREADY_QUEUED_TOAST = "✅ Already queued"
+ALREADY_RUNNING_TOAST = "🛠 Already patching — settings are locked."
 NOTHING_TO_CANCEL = "🤷 Nothing to cancel."
 SEND_IPA_FIRST = "📦 Send the <code>.ipa</code> first — then add tweaks to it."
 ALREADY_BUSY = "⏳ You already have a job in progress. Wait for it, or /cancel it."
 DONE_ABOVE = "✅ <b>Done</b> — your app is above."
-UPLOAD_FAILED = ("⚠️ <b>Patched, but sending the file failed.</b>\n"
-                 "<i>Try again with Compression 9 or fewer add-ons.</i>")
+UPLOAD_FAILED = ("⚠️ <b>Patched, but the file couldn't be sent.</b>\n"
+                 "<i>It may be too big for Telegram — try Compression 9 (smaller file) or fewer add-ons.</i>")
 
-_SAFE_RE = re.compile(r"[^A-Za-z0-9._+\-]")
+
+def _safe_stem(s) -> str:
+    """Letters and digits of any script (with their combining marks) and ._+- ; the rest -> '_'."""
+    return "".join(ch if (ch.isalnum() or ch in "._+-" or unicodedata.category(ch) in ("Mn", "Mc"))
+                   else "_" for ch in _clean(s)).strip("._")
 
 
 def out_name(spec: dict) -> str:
-    """'<override-name-or-ipa-stem>-patched.ipa', made of [A-Za-z0-9._+-] only, at most 100 characters."""
+    """'<override-name-or-ipa-stem>-patched.ipa', at most 100 characters.
+
+    Unicode letters are kept; '/', '\\', control and bidi characters never survive.
+    Falls back to the last part of the bundle ID, then to 'app'.
+    """
     spec = spec if isinstance(spec, dict) else {}
     o = opt.clean_options(spec.get("options") or {})
-    base = o.get("name") or _ipa_stem(spec)
-    stem = _SAFE_RE.sub("_", str(base)).lstrip(".")
     suffix = "-patched.ipa"
+    stem = _safe_stem(o.get("name") or _ipa_stem(spec))
+    if not stem:
+        info = spec.get("info") if isinstance(spec.get("info"), dict) else {}
+        stem = _safe_stem(str(info.get("bundle_id") or "").rsplit(".", 1)[-1])
     stem = stem[:100 - len(suffix)] or "app"
     return stem + suffix

@@ -266,6 +266,45 @@ class JanitorTest(unittest.TestCase):
         self.assertEqual(removed, 2)
         self.assertEqual({j.id for j in jq.all_jobs(root)}, {running.id, fresh.id})
 
+    def _finished_job(self, root, created_ago, finished_ago, state=jq.DONE):
+        now = time.time()
+        job = jq.create(root, 1, 1)
+        job.spec["created"] = now - created_ago
+        job.save_spec()
+        job.set_status(state, started=now - created_ago, finished=now - finished_ago)
+        return job
+
+    def test_jobs_finished_just_now_survive(self):
+        root = tempfile.mkdtemp()
+        long_job = self._finished_job(root, 61 * 60, 5)
+        failed = self._finished_job(root, 61 * 60, 5, jq.FAILED)
+        self.assertEqual(janitor.sweep_jobs(root, 3600, 600), 0)
+        self.assertEqual({j.id for j in jq.all_jobs(root)}, {long_job.id, failed.id})
+
+    def test_jobs_finished_long_ago_removed(self):
+        root = tempfile.mkdtemp()
+        self._finished_job(root, 2 * 3600, 61 * 60)
+        self._finished_job(root, 2 * 3600, 61 * 60, jq.CANCELLED)
+        self.assertEqual(janitor.sweep_jobs(root, 3600, 600), 2)
+        self.assertEqual(jq.all_jobs(root), [])
+
+    def test_jobs_finished_without_finished_uses_updated(self):
+        root = tempfile.mkdtemp()
+        job = jq.create(root, 1, 1)
+        job.spec["created"] -= 7200
+        job.save_spec()
+        job.set_status(jq.DONE)  # 'updated' is now
+        self.assertEqual(janitor.sweep_jobs(root, 3600, 600), 0)
+
+    def test_jobs_keep_tracked(self):
+        root = tempfile.mkdtemp()
+        tracked = self._finished_job(root, 3 * 3600, 2 * 3600)
+        other = self._finished_job(root, 3 * 3600, 2 * 3600)
+        removed = janitor.sweep_jobs(root, 3600, 600, keep=frozenset({tracked.id}))
+        self.assertEqual(removed, 1)
+        self.assertEqual({j.id for j in jq.all_jobs(root)}, {tracked.id})
+        self.assertFalse(os.path.exists(other.path))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -148,6 +148,7 @@ The **deploy** workflow (`.github/workflows/deploy.yml`) has three jobs:
    - It then runs `setup.sh sha-<commit>`, which:
      - logs in to ghcr.io with the job's short-lived token. The login is kept in a throwaway Docker config, never in root's own, which the website's deploy uses;
      - pulls the images;
+     - waits for queued and running jobs, and for a result still being uploaded, to finish: at most `JOB_TIMEOUT_SEC` + 60 s (11 minutes by default). Jobs still being set up are reset. To skip the wait when running it by hand, use `sudo /opt/ipabot/setup.sh sha-<commit> --force` or `sudo FORCE=1 /opt/ipabot/setup.sh sha-<commit>` (`FORCE=1 sudo ...` does not work: sudo drops it);
      - runs `docker compose -p ipabot up -d --remove-orphans` inside `/opt/ipabot` only;
      - checks that the 3 containers are running;
      - checks that `https://kingshot.wacns.com/healthz` still returns `"db":"ok"`;
@@ -224,6 +225,14 @@ The manual steps it automates are below.
 - With `aiogram==3.34.0` installed, the same command also runs `tests/test_ui.py` (every panel view, the callback grammar, escaping and length limits); without aiogram those tests are skipped.
 - `tests/e2e_worker.py` runs real patch jobs through the worker inside the real worker image, locked down as on the server: a `.dylib` with every common option, a `.deb`, an icon, the advanced options (Info.plist merge, entitlements, compression 1, ignore encryption check), and a hostile `.ipa`. CI runs it on GitHub's arm64 runner (`worker-e2e` workflow).
 - `python tests/smoke_bot.py .` (needs `aiogram==3.34.0`) drives the bot's handlers against a fake Bot API: allow-list (messages and buttons), the panel lifecycle, uploads (including two at once, `.plist`, refused and oversized files), removing add-ons, options, stale buttons, the queue limit, queueing, sending the result as a reply to the panel, and the failure view.
+
+## Development
+
+Read [AGENTS.md](AGENTS.md) first: layout, PR flow, required checks and the gotchas already hit.
+One command runs the unit tests and the bot smoke test in a git-ignored `.venv` (it installs `aiogram==3.34.0`):
+
+- Windows: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1`
+- Linux / WSL: `bash scripts/check.sh`
 
 ## Research (2026-12-09)
 

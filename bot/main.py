@@ -17,6 +17,7 @@ switch to QUEUED one step.
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
 import re
@@ -56,7 +57,7 @@ RESERVED = frozenset(["app.ipa", *FIXED.values()])
 CODE_OF = {"icon": "k", "plist": "l", "entitlements": "x"}
 KEY_OF = {v: k for k, v in CODE_OF.items()}
 KEYS_FIELD = {"plist": "plist_keys", "entitlements": "ent_keys"}
-KIND_LABEL = {".deb": "tweak", ".dylib": "dylib", ".zip": "bundle zip", ".cyan": "cyan file"}
+KIND_LABEL = {".deb": "tweak", ".dylib": "dylib", ".zip": "bundle zip", ".cyan": "options file"}
 PAGES = {"h": "home", "o": "opts", "a": "adv", "d": "details", "f": "files"}
 STAGING_PAGES = ("home", "opts", "adv", "details", "files", "prompt")
 GONE = ("message to edit not found", "message can't be edited", "message_id_invalid",
@@ -151,13 +152,36 @@ class App:
         name = SAFE_NAME.sub("_", os.path.basename(name or "file")).lstrip(".")
         return name[-100:] or "file"
 
-    async def fetch(self, file_id: str, dest: str) -> None:
-        """Have the local Bot API server download the file, then move it into the job."""
+    async def fetch(self, file_id: str, dest: str) -> tuple[float, float, str]:
+        """Have the local Bot API server download the file, then move it into the job.
+
+        Returns (download seconds, move seconds, 'rename' or 'copy') for the timing log.
+        """
+        t0 = time.monotonic()
         f = await self.bot.get_file(file_id, request_timeout=1800)
+        dl = time.monotonic() - t0
         src = os.path.realpath(f.file_path or "")
         if not src.startswith(self.cfg.bot_api_dir + os.sep) or not os.path.isfile(src):
             raise RuntimeError("the Bot API server returned an unexpected file location")
-        await asyncio.to_thread(shutil.move, src, dest)
+        t1 = time.monotonic()
+        how = await asyncio.to_thread(self.move_file, src, dest)
+        return dl, time.monotonic() - t1, how
+
+    @staticmethod
+    def move_file(src: str, dest: str) -> str:
+        """Move src to dest; returns 'rename' or 'copy', whichever really happened.
+
+        The jobs dir and the Bot API data are separate mounts, and Linux refuses rename() across
+        mount points (EXDEV) even on one filesystem, so the outcome is only known by trying.
+        """
+        try:
+            os.rename(src, dest)
+            return "rename"
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+        shutil.move(src, dest)
+        return "copy"
 
     @staticmethod
     async def quietly(aw: Awaitable) -> Any:
@@ -421,7 +445,7 @@ class App:
         safe = self.safe_name(name)
         size = doc.file_size or 0
         if low.endswith(".ipa"):
-            await self.receive_ipa(m, doc.file_id, safe, size)
+            await self.receive_ipa(m, doc.file_id, safe, size, ui.display_file_name(name))
             return
         kind = self.upload_kind(uid, low)
         if kind is None:
@@ -446,7 +470,10 @@ class App:
         limit = plistcheck.MAX_PLIST_BYTES if kind in ("plist", "entitlements") else self.cfg.max_upload
         return limit if size > limit else None
 
-    async def receive_ipa(self, m: Message, file_id: str, safe: str, size: int) -> None:
+    async def receive_ipa(self, m: Message, file_id: str, safe: str, size: int,
+                          shown: Optional[str] = None) -> None:
+        """safe: the ASCII-safe name, for notices. shown: the readable (Unicode) name kept as
+        ipa_name for the panel and the result's file name; the file on disk is always in/app.ipa."""
         uid = m.from_user.id
         if size > self.cfg.max_upload:
             await self.notify(m, ui.notice("too_big", name=safe, size=size, limit=self.cfg.max_upload))
@@ -463,7 +490,7 @@ class App:
                     await self.discard(old, s)
                 job = jq.create(self.cfg.jobs_dir, uid, m.chat.id)
                 s.job_id, s.awaiting, s.view = job.id, None, "home"
-                job.spec.update(ipa_name=safe, ipa_size=size)
+                job.spec.update(ipa_name=shown or safe, ipa_size=size)
                 job.save_spec()
                 await self.show(job, ui.View("receiving"))
         if busy:
@@ -473,7 +500,8 @@ class App:
         path = job.p("in", "app.ipa")
         ok, info = True, None
         try:
-            await self.fetch(file_id, path)
+            dl, move, how = await self.fetch(file_id, path)
+            log.info("ipa received: mb=%d dl=%.1f move=%.1f (%s)", size // MB, dl, move, how)
         except Exception as e:
             ok = False
             log.warning("ipa download failed: %s", type(e).__name__)
@@ -700,6 +728,8 @@ class App:
         progress_verb = verb in ("k", "k!") or (verb == "p" and args == ["q"])
         if job.state in jq.ACTIVE_STATES:
             if not progress_verb:
+                if job.state == jq.RUNNING:
+                    return ui.ALREADY_RUNNING_TOAST, False
                 return ui.ALREADY_QUEUED_TOAST, False
             if job.cancel_requested():
                 await self.show(job, ui.View("cancelling"))
@@ -883,6 +913,22 @@ class App:
         if await self.put(job, text, kb):
             self.shown[job.id] = Shown(view.name, text, now)
 
+    @staticmethod
+    def wire_name(spec: dict) -> str:
+        """The result's file name as sent in the multipart header.
+
+        aiohttp writes it raw (UTF-8) inside filename="...", the browser form (RFC 7578), and
+        refuses control characters with a ValueError. ui.out_name never yields those, but if a
+        name ever carries one, or a quote, backslash or slash, fall back to an ASCII name from the
+        bundle ID so the upload itself cannot fail on the name.
+        """
+        name = ui.out_name(spec)
+        if not any(ord(ch) < 32 or ord(ch) == 127 or ch in '"\\/' for ch in name):
+            return name
+        info = spec.get("info") if isinstance(spec.get("info"), dict) else {}
+        stem = SAFE_NAME.sub("_", str(info.get("bundle_id") or "").rsplit(".", 1)[-1]).strip("._")
+        return (stem[:80] or "app") + "-patched.ipa"
+
     async def chat_action(self, chat_id) -> None:
         while True:
             await self.quietly(self.bot.send_chat_action(chat_id, "upload_document"))
@@ -894,20 +940,27 @@ class App:
             ctx = self.ctx(job)
             await self.show(job, ui.View("uploading"))
             cap = ui.caption(ctx)
-            name = ui.out_name(job.spec)
+            name = self.wire_name(job.spec)
             panel = self.panel_id(job)
         action = asyncio.create_task(self.chat_action(chat))
         sent = False
+        out = job.p("out", "patched.ipa")
+        try:
+            mb = os.path.getsize(out) // MB
+        except OSError:
+            mb = 0
+        t0 = time.monotonic()
         try:
             reply = (ReplyParameters(message_id=panel, allow_sending_without_reply=True)
                      if panel is not None else None)
-            await self.bot.send_document(chat, FSInputFile(job.p("out", "patched.ipa"), filename=name),
+            await self.bot.send_document(chat, FSInputFile(out, filename=name),
                                          caption=cap, reply_parameters=reply, request_timeout=1800)
             sent = True
         except Exception as e:
             log.warning("upload failed: %s", type(e).__name__)
         finally:
             action.cancel()
+        log.info("job %s: upload mb=%d up=%.1f ok=%s", job.id, mb, time.monotonic() - t0, sent)
         # Show the result on the panel. A failed edit is retried a few times; every wait happens
         # with the user lock released. As a last resort the result goes out as a plain message.
         for _ in range(self.final_tries):
@@ -936,7 +989,8 @@ class App:
         while True:
             try:
                 n1 = await asyncio.to_thread(janitor.sweep_jobs, self.cfg.jobs_dir,
-                                             self.cfg.job_ttl, self.cfg.job_timeout)
+                                             self.cfg.job_ttl, self.cfg.job_timeout,
+                                             keep=frozenset(self.tracked))
                 n2 = await asyncio.to_thread(janitor.sweep_bot_api_cache, self.cfg.bot_api_dir,
                                              self.cfg.job_ttl)
                 if n1 or n2:
