@@ -676,6 +676,7 @@ _FAILED_PHRASES = {
     "encrypted": "the app is still encrypted",
     "restarted": "the server restarted during this job",
     "oom": "ran out of memory",
+    "nothing_injected": "no tweak could be injected",
     "failed": "this app couldn't be patched",
 }
 
@@ -902,6 +903,10 @@ _HINTS = {
                 "re-create .cyan files with cgen, and keep plists as dictionaries under 256 KB.",
     "restarted": "Send the .ipa again.",
     "oom": "Try <i>Thin to arm64</i>, <i>Remove extensions</i>, or a smaller app.",
+    "nothing_injected": "The tweak couldn't be unpacked, or it holds nothing that can be injected "
+                        "into an app. Jailbreak-only tweaks (ones that need Substrate or a jailbreak "
+                        "to install) usually don't work sideloaded: look for a version made for "
+                        "sideloading or non-jailbroken devices.",
 }
 _DEFAULT_HINT = "A tweak may not match this app version. Try again with fewer add-ons."
 

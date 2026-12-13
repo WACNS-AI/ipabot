@@ -375,7 +375,7 @@ class WorkerStatusTest(_WorkerBase):
     def run_with(self, outcome, tail, write_out=False, timings=None):
         job = self.job()
 
-        def fake(j, cmd, started=None, tm=None, report=None):
+        def fake(j, cmd, started=None, tm=None, seen=None, report=None):
             self.assertIsInstance(report, safety.ZipReport)
             j.set_status(jq.RUNNING, started=started, stage="patch",
                          progress={"done": 1, "item": "Tweak.dylib"})
@@ -396,6 +396,57 @@ class WorkerStatusTest(_WorkerBase):
         self.assertGreaterEqual(job.status["started"], t0 - 1)
         self.assertGreaterEqual(job.status["finished"], job.status["started"])
         return job
+
+    def run_tweak(self, files, tail):
+        """A job with tweak files whose (faked) cyan run printed `tail` and produced an .ipa."""
+        job = self.job()
+        for name in files:  # real headers, so the safety checks pass and the faked cyan run is reached
+            self.put(job, name, b"!<arch>\n" if name.lower().endswith(".deb") else b"\xcf\xfa\xed\xfe" + b"\0" * 60)
+        job.spec["files"] = list(files)
+        job.save_spec()
+
+        def fake(j, cmd, started=None, tm=None, seen=None, report=None):
+            with open(j.p("out", "patched.ipa"), "wb") as f:
+                f.write(b"ipa!")
+            return "ok", list(tail)
+
+        with mock.patch.object(self.run, "run_tool", fake):
+            self.run.process(job)
+        job.reload()
+        return job
+
+    def test_nothing_injected_from_a_deb_fails(self):
+        # The real failure: tar could not unpack data.tar.lzma, cyan said "extracted" and went on.
+        job = self.run_tweak(["igg.deb"], ["[*] extracting ipa..", "[*] extracted ipa",
+                                           "tar (child): xz: Cannot exec: No such file or directory",
+                                           "[*] extracted igg.deb",
+                                           "[*] generating ipa with compression level 6..",
+                                           "[*] generated ipa at /jobs/x/out/patched.ipa"])
+        self.assertEqual(job.state, jq.FAILED)
+        self.assertEqual(job.status["reason"], "nothing_injected")
+        self.assertEqual(job.status["error"], "no tweak was injected")
+        self.assertFalse(os.path.exists(job.p("out", "patched.ipa")))
+
+    def test_injected_tweak_is_done(self):
+        for line in ("[*] injected DebTweak.dylib", "[*] auto-injected CydiaSubstrate.framework",
+                     "[?] DebTweak.dylib already existed, replacing"):
+            job = self.run_tweak(["t.deb"], ["[*] extracted t.deb", line, "[*] generated ipa at x"])
+            self.assertEqual(job.state, jq.DONE, line)
+
+    def test_dylib_not_injected_fails(self):
+        job = self.run_tweak(["a.dylib"], ["[*] generated ipa at x"])
+        self.assertEqual(job.status["reason"], "nothing_injected")
+
+    def test_no_tweaks_means_no_injection_needed(self):
+        job = self.run_tweak([], ["[*] changed name to \"X\"", "[*] generated ipa at x"])
+        self.assertEqual(job.state, jq.DONE)
+
+    def test_expects_injection(self):
+        self.assertTrue(self.run.expects_injection({"files": ["A.DEB"]}))
+        self.assertTrue(self.run.expects_injection({"files": ["x.zip", "b.dylib"]}))
+        self.assertFalse(self.run.expects_injection({"files": ["bundles.zip"]}))
+        self.assertFalse(self.run.expects_injection({}))
+        self.assertFalse(self.run.injected_any(["[?] injected nothing", "x [*] injected y"]))
 
     def test_done(self):
         job = self.run_with("ok", ["[*] done"], write_out=True)
@@ -796,6 +847,31 @@ class RealToolStageTest(_WorkerBase):
             f.write(f"#!{sys.executable}\n" + body)
         os.chmod(script, 0o755)
         return script
+
+    def test_injection_seen_beyond_the_log_tail(self):
+        # More than LOG_TAIL lines after the injection line: it falls out of the tail, but the job
+        # must still count as injected (review finding on PR #7).
+        n = self.run.LOG_TAIL + 5
+        script = self.fake_cyan(
+            "import sys\n"
+            "print('[*] extracting ipa..'); print('[*] extracted ipa')\n"
+            "print('[*] injected Tweak.dylib')\n"
+            f"for i in range({n}): print(f'[*] changed something {{i}}')\n"
+            "print('[*] generated ipa at out')\n"
+            "open(sys.argv[1], 'wb').write(b'ipa!')\n")
+        job = self.job()
+        self.put(job, "Tweak.dylib", b"\xcf\xfa\xed\xfe" + b"\0" * 60)
+        job.spec["files"] = ["Tweak.dylib"]
+        job.save_spec()
+        out = job.p("out", "patched.ipa")
+        real = self.run.build_command_report
+        with mock.patch.object(self.run, "build_command_report",
+                               lambda j: ([script, out], real(j)[1])):
+            self.run.process(job)
+        job.reload()
+        self.assertFalse(any("injected" in line for line in job.status.get("log", [])),
+                         "precondition: the injection line is no longer in the tail")
+        self.assertEqual(job.state, jq.DONE, job.status)
 
     def test_stages_and_timings(self):
         script = self.fake_cyan(FAKE_CYAN)
