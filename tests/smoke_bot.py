@@ -187,14 +187,16 @@ def btn(text):
     return None
 
 
-def make_ipa(name="Demo"):
+def make_ipa(name="Demo", bundle="com.example.demo", extra=()):
     buf = io.BytesIO()
-    info = {"CFBundleDisplayName": name, "CFBundleIdentifier": "com.example.demo",
+    info = {"CFBundleDisplayName": name, "CFBundleIdentifier": bundle,
             "CFBundleShortVersionString": "1.2.3", "CFBundleVersion": "45", "MinimumOSVersion": "14.0"}
     with zipfile.ZipFile(buf, "w") as z:
         z.writestr(f"Payload/{name}.app/Info.plist", plistlib.dumps(info))
         z.writestr(f"Payload/{name}.app/{name}", b"\0" * 16)
         z.writestr(f"Payload/{name}.app/PlugIns/W.appex/Info.plist", b"x")
+        for member in extra:  # paths inside the .app (an already-patched app)
+            z.writestr(f"Payload/{name}.app/{member}", b"x")
     return buf.getvalue()
 
 
@@ -718,6 +720,7 @@ async def main():
     await shortcut_checks(app, feed, check, wait_gone, staging)
     await small_batch_checks(app, feed, check, wait_gone, staging)
     await command_checks(app, feed, check, wait_gone, staging)
+    await preset_checks(app, feed, check, wait_gone, staging)
 
     print("ALL PASS" if ok else "SOME FAILED")
     shutil.rmtree(TMP, ignore_errors=True)
@@ -2187,6 +2190,446 @@ async def more_patch_again_checks(app, feed, check, wait_gone, staging, ids, ans
     finally:
         app.final_tries = tries
         fail_send[0] = 0
+
+
+
+async def preset_checks(app, feed, check, wait_gone, staging):
+    """Presets (save, apply, default and per-app auto-apply, delete, rename, commands), the
+    'already contains' card line and the checks on the Done panel."""
+    import logging
+    from bot import janitor
+    from common import options as opt
+    app.wait_poll = 0.02
+    logs = io.StringIO()
+    handler = logging.StreamHandler(logs)
+    handler.setLevel(logging.DEBUG)
+    root = logging.getLogger()
+    old_level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    logging.getLogger("aiogram").setLevel(logging.WARNING)
+    app.poll = 0.05
+    ldir, pdir = os.path.join(JOBS, ".library"), os.path.join(JOBS, ".presets")
+    lpath, ppath = os.path.join(ldir, "111.json"), os.path.join(pdir, "111.json")
+    macho = b"\xcf\xfa\xed\xfe" + b"\0" * 60
+    code = {v: k for k, v in opt.SHORT.items()}
+    seen, shown = [], []
+
+    def secret(name):
+        v = f"FILEID-SECRET-{name}-{os.urandom(4).hex()}"
+        seen.append(v)
+        return v
+
+    def clear():
+        shown.append(" ".join(texts()) + " ".join(str(b.callback_data) + b.text for b in all_buttons()))
+        calls.clear()
+
+    def answers():
+        return [(a.text or "", a.show_alert) for a in of_type(AnswerCallbackQuery)]
+
+    def presets():
+        try:
+            return json.load(open(ppath, encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def plist():
+        return presets().get("presets") or []
+
+    def by_name(name):
+        return next((p for p in plist() if p.get("name") == name), None)
+
+    def mine(state):
+        return [j for j in jq.all_jobs(JOBS) if j.spec.get("user_id") == 111 and j.state == state]
+
+    async def settle():
+        await wait_for(lambda: not app.tasks, tries=200)
+
+    speed_id = secret("speed")
+
+    def recache():
+        cached(speed_id, macho)
+
+    async def new_job(name, bundle, extra=()):
+        recache()
+        fid = secret("ipa")
+        cached(fid, make_ipa(name, bundle, extra))
+        clear()
+        await feed(msg(111, document=doc(f"{name}.ipa", file_id=fid)))
+        await settle()
+        j = staging()[0]
+        return j, ui.tag_of(j.id)
+
+    async def press(j, data):
+        await feed(cb(111, data, j.spec["panel"]))
+        await settle()
+        j.reload()
+
+    async def cancel_all():
+        for j in mine(jq.QUEUED):
+            await feed(msg(111, "/cancel"))
+            check(await wait_gone(j.path, tries=200), "queued preset job cancelled and cleaned up")
+        if staging():
+            await feed(msg(111, "/cancel"))
+
+    def reply_ipa(name, bundle):
+        recache()
+        fid = secret("ipa")
+        cached(fid, make_ipa(name, bundle))
+        return doc(f"{name}.ipa", file_id=fid)
+
+    try:
+        await cancel_all()
+        for path in (lpath, ppath):
+            if os.path.exists(path):
+                os.remove(path)
+        os.makedirs(ldir, exist_ok=True)
+        with open(lpath, "w", encoding="utf-8") as f:
+            json.dump({"user_id": 111, "items": [
+                {"id": "d4d4d4", "name": "Speed.dylib", "stored_name": "Speed.dylib", "kind": "files",
+                 "size": len(macho), "file_id": speed_id, "saved_at": time.time(), "cmd": "speed"}]}, f)
+
+        # ----- no presets yet: nothing applied; Home shows the Presets button -----
+        j, tag = await new_job("PresetOne", "com.example.one")
+        check(not any("Applied" in t for t in texts()) and not (j.spec.get("options") or {}),
+              "no presets: a new .ipa gets nothing applied")
+        check(btn("Presets (0)") == f"{tag}:p:s", "Home shows the Presets button with its count")
+
+        # ----- set up a job and save it as a preset -----
+        await press(j, f"{tag}:lb:d4d4d4")
+        other = secret("other")
+        cached(other, b"deb")
+        await feed(msg(111, document=doc("Other.deb", file_id=other)))
+        j.reload()
+        await press(j, f"{tag}:t:{code['fakesign']}:1")
+        await press(j, f"{tag}:t:{code['thin']}:0")
+        await press(j, f"{tag}:v:n")
+        await feed(msg(111, "Renamed"))
+        j.reload()
+        check(j.spec.get("files") == ["Speed.dylib", "Other.deb"] and j.spec["options"].get("fakesign")
+              and not j.spec["options"].get("thin") and j.spec["options"].get("name") == "Renamed",
+              "the job to save: two tweaks (one from the library), Fake-sign on, Thin off by hand, a name")
+        await press(j, f"{tag}:p:o")
+        check(btn("Save as preset") == f"{tag}:ps", "Options has the Save as preset button")
+        clear()
+        await press(j, f"{tag}:ps")
+        check(any("Save as preset" in t for t in texts()), "Save as preset asks for a name")
+        clear()
+        await feed(msg(111, "x" * 30))
+        check(not plist() and any("won't work" in t or "preset name" in t for t in texts())
+              and app.session(111).awaiting == (j.id, "preset"), "a 30-character name is refused; the prompt stays")
+        clear()
+        await feed(msg(111, "Free Fire"))
+        ff = by_name("Free Fire")
+        check(ff is not None and ff["cmd"] == "freefire" and ff["items"] == ["d4d4d4"]
+              and ff["options"].get("fakesign") is True and not ff["options"].get("thin")
+              and "name" not in ff["options"] and "thin" in ff["touched"]
+              and ff["bundles"] == ["com.example.one"] and presets().get("default") is None,
+              f"saved: options (no per-app name), the library tweak, Thin set by hand, the app's bundle id ({ff})")
+        check(any("Saved preset" in t and "Other.deb" in t and "Not saved" in t for t in texts()),
+              "the saved notice names the add-on that is not in the library")
+        check(app.session(111).awaiting is None, "the name prompt is closed after saving")
+        raw = open(ppath, encoding="utf-8").read()
+        check("FILEID-SECRET" not in raw, "the presets file holds no file id")
+        if hasattr(os, "getuid"):
+            check(os.stat(ppath).st_mode & 0o777 == 0o600, "the presets file is mode 0600")
+        ffid = ff["id"]
+        clear()
+        await press(j, f"{tag}:p:s")
+        names = [b.callback_data for b in all_buttons()]
+        check(all(f"{tag}:{v}:{ffid}" in names for v in ("pa", "pd", "px", "pr"))
+              and any("Free Fire" in t for t in texts()), "the presets view: apply, default, delete, rename")
+        await cancel_all()
+
+        # ----- another app, no default: nothing applied; apply by button -----
+        j, tag = await new_job("PresetTwo", "com.example.two")
+        check(not any("Applied" in t for t in texts()), "a preset for another app is not applied by itself")
+        clear()
+        await press(j, f"{tag}:pa:{ffid}")
+        await settle()
+        j.reload()
+        check(j.spec.get("files") == ["Speed.dylib"] and j.spec["options"].get("fakesign")
+              and not j.spec["options"].get("thin") and not app.session(111).pending,
+              "apply: its options and its library tweak; Thin stays off (the preset's own choice)")
+        check(any("Applied" in t and "Free Fire" in t for t in texts()), "apply shows the Applied notice")
+        clear()
+        await press(j, f"{tag}:pa:abcdef")
+        check(answers() and answers()[-1] == (ui.PRESET_STALE_ALERT, True), "an unknown preset id: stale alert")
+        await cancel_all()
+
+        # ----- default: applied to every new .ipa -----
+        j, tag = await new_job("PresetTwo", "com.example.two")
+        await press(j, f"{tag}:pd:{ffid}")
+        check(presets().get("default") == ffid and btn("★") == f"{tag}:pd:{ffid}", "the star button makes it the default")
+        await cancel_all()
+        j, tag = await new_job("PresetThree", "com.example.three")
+        check(j.spec.get("files") == ["Speed.dylib"] and j.spec["options"].get("fakesign")
+              and any("default preset" in t and "Free Fire" in t for t in texts()),
+              "the default preset is applied to a new .ipa (with its library tweak)")
+
+        # ----- a second preset remembered for this app wins over the default -----
+        await press(j, f"{tag}:t:{code['fakesign']}:0")
+        await press(j, f"{tag}:t:{code['enable_documents']}:1")
+        await press(j, f"{tag}:ps")
+        await feed(msg(111, "Docs"))
+        docs = by_name("Docs")
+        check(docs is not None and docs["cmd"] == "docs2" and docs["bundles"] == ["com.example.three"]
+              and by_name("Free Fire")["bundles"] == ["com.example.one"],
+              f"a second preset: its command avoids the /docs option ({docs and docs['cmd']})")
+        await cancel_all()
+        j, tag = await new_job("PresetThree", "com.example.three")
+        check(j.spec["options"].get("enable_documents") and not j.spec["options"].get("fakesign")
+              and any("your preset for this game" in t and "Docs" in t for t in texts()),
+              "the preset remembered for this app wins over the default")
+        await cancel_all()
+        j, tag = await new_job("PresetOne", "com.example.one")
+        check(j.spec["options"].get("fakesign") and any("your preset for this game" in t for t in texts()),
+              "the first app gets its own preset")
+        # saving the same name again replaces it, and remembers this app for it instead of the other
+        await press(j, f"{tag}:ps")
+        await feed(msg(111, "docs"))
+        check(len(plist()) == 2 and by_name("docs") is not None and by_name("docs")["id"] == docs["id"]
+              and sorted(by_name("docs")["bundles"]) == ["com.example.one", "com.example.three"]
+              and by_name("Free Fire")["bundles"] == [], "the same name replaces that preset; one preset per app")
+        await cancel_all()
+
+        # ----- a reply command message carries its own setup: no auto-apply -----
+        clear()
+        await feed(msg(111, "/thin", reply_doc=reply_ipa("PresetFour", "com.example.four")))
+        q = mine(jq.QUEUED)
+        check(len(q) == 1 and q[0].spec["options"] == {"thin": True} and not q[0].spec.get("files"),
+              "a reply command message gets no preset applied")
+        await cancel_all()
+
+        # ----- a preset command in a reply: its options and its library tweak, started at once -----
+        clear()
+        await feed(msg(111, "/freefire", reply_doc=reply_ipa("PresetFour", "com.example.four")))
+        q = mine(jq.QUEUED)
+        check(len(q) == 1 and q[0].spec.get("files") == ["Speed.dylib"] and q[0].spec["options"].get("fakesign")
+              and not q[0].spec["options"].get("thin"),
+              "reply /freefire: the preset's options and tweak, queued at once")
+        await cancel_all()
+        # named twice (directly and through the preset): fetched once, still started
+        clear()
+        await feed(msg(111, "/speed /freefire", reply_doc=reply_ipa("PresetFour", "com.example.four")))
+        q = mine(jq.QUEUED)
+        check(len(q) == 1 and q[0].spec.get("files") == ["Speed.dylib"], "a tweak named directly and by a preset: once")
+        await cancel_all()
+        clear()
+        await feed(msg(111, "/library"))
+        t = texts()
+        check(t and "/freefire" in t[-1] and "/docs2" in t[-1] and ui.ulen(t[-1]) <= 4096,
+              "/library lists the preset commands")
+
+        # ----- rename a preset's command -----
+        j, tag = await new_job("PresetFive", "com.example.five")
+        await press(j, f"{tag}:p:s")
+        await press(j, f"{tag}:pr:{ffid}")
+        clear()
+        await feed(msg(111, "/speed"))
+        check(by_name("Free Fire")["cmd"] == "freefire" and any("already used" in t for t in texts()),
+              "a preset command can't take a library item's name")
+        await feed(msg(111, "/ff"))
+        check(by_name("Free Fire")["cmd"] == "ff" and app.session(111).awaiting is None, "rename: /ff")
+        await press(j, f"{tag}:p:b")
+        await press(j, f"{tag}:lc:d4d4d4")
+        await feed(msg(111, "ff"))
+        lib = json.load(open(lpath, encoding="utf-8"))["items"]
+        check(lib[0]["cmd"] == "speed", "a library command can't take a preset's name")
+        await feed(msg(111, "/cancel"))
+
+        # ----- a tweak sent while the .ipa arrives: the default preset goes under it, and its own
+        # Thin-off (set by hand) wins over the Thin the tweak turned on by itself -----
+        check(presets().get("default") == ffid, "Free Fire is still the default")
+        slow = secret("slowipa")
+        cached(slow, make_ipa("PresetSlow", "com.example.slow"))
+        gate = gates[slow] = asyncio.Event()
+        recache()
+        up = asyncio.create_task(feed(msg(111, document=doc("PresetSlow.ipa", file_id=slow))))
+        check(await wait_for(lambda: bool(staging())), "a slow .ipa opens a staging job (preset, tweak)")
+        deb = secret("slowdeb")
+        cached(deb, b"deb")
+        await feed(msg(111, document=doc("Other.deb", file_id=deb)))
+        j = staging()[0]
+        check(j.spec["options"].get("thin") is True and "thin" not in (j.spec.get("touched") or []),
+              "a tweak while receiving: Thin on by itself")
+        gate.set()
+        await up
+        await settle()
+        gates.pop(slow, None)
+        j.reload()
+        check(sorted(j.spec.get("files") or []) == ["Other.deb", "Speed.dylib"]
+              and j.spec["options"].get("fakesign") and not j.spec["options"].get("thin")
+              and "thin" in j.spec.get("touched", []) and any("default preset" in t for t in texts()),
+              f"the default preset goes under the tweak; its Thin-off wins over the automatic Thin ({j.spec.get('options')})")
+        await cancel_all()
+
+        # ----- a command message while the .ipa arrives is the job's setup: no auto-apply -----
+        # without /go: the panel never says the default was applied
+        slow2 = secret("slowipa")
+        cached(slow2, make_ipa("PresetSlow", "com.example.slow"))
+        gate2 = gates[slow2] = asyncio.Event()
+        recache()
+        clear()
+        up2 = asyncio.create_task(feed(msg(111, document=doc("PresetSlow.ipa", file_id=slow2))))
+        check(await wait_for(lambda: bool(staging())), "a second slow .ipa opens a staging job (preset)")
+        await feed(msg(111, "/fakesign /nowatch"))
+        gate2.set()
+        await up2
+        await settle()
+        gates.pop(slow2, None)
+        js = staging()[0] if staging() else None
+        check(js is not None and js.spec.get("ipa") and js.spec["options"] == {"fakesign": True, "no_watch": True}
+              and not js.spec.get("files") and not any("default preset" in t for t in texts()),
+              "a command message (no /go) while the .ipa arrives: no default preset applied")
+        if js is not None:
+            await feed(msg(111, "/cancel"))
+
+        # with /go: it starts with only what was named
+        slow = secret("slowipa")
+        cached(slow, make_ipa("PresetSlow", "com.example.slow"))
+        gate = gates[slow] = asyncio.Event()
+        recache()
+        up = asyncio.create_task(feed(msg(111, document=doc("PresetSlow.ipa", file_id=slow))))
+        check(await wait_for(lambda: bool(staging())), "a slow .ipa opens a staging job (preset)")
+        clear()
+        go = asyncio.create_task(feed(msg(111, "/thin /go")))
+        check(await wait_for(lambda: any("as soon as everything has arrived" in x for x in texts())),
+              "/thin /go while the .ipa arrives: waits")
+        gate.set()
+        await up
+        await go
+        await settle()
+        gates.pop(slow, None)
+        q = mine(jq.QUEUED)
+        check(len(q) == 1 and q[0].spec["options"] == {"thin": True} and "thin" in q[0].spec.get("touched", [])
+              and not q[0].spec.get("files") and not any("default preset" in t for t in texts()),
+              f"a command message while the .ipa arrives: no default preset on top ({q and q[0].spec.get('options')})")
+        # ----- Patch again carries its own setup: no preset applied -----
+        jq_ = q[0] if q else None
+        data = presets()
+        data["presets"].append({"id": "f0f0f0", "name": "Opts", "cmd": "opts",
+                                "options": {"enable_documents": True}, "touched": [], "items": [], "bundles": []})
+        data["default"] = "f0f0f0"
+        with open(ppath, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        if jq_ is not None:
+            with open(jq_.p("out", "patched.ipa"), "wb") as f:
+                f.write(b"patched")
+            jq_.set_status(jq.DONE, result="out/patched.ipa", size=7, log=[], started=time.time() - 3,
+                           finished=time.time(), reason="ok")
+            check(await wait_gone(jq_.path, tries=200), "the preset job is delivered")
+            cached(slow, make_ipa("PresetSlow", "com.example.slow"))
+            recache()
+            clear()
+            await feed(cb(111, f"{ui.tag_of(jq_.id)}:ra", 7))
+            await settle()
+            jj = staging()[0] if staging() else None
+            check(jj is not None and jj.spec.get("ipa") and not jj.spec["options"].get("enable_documents")
+                  and jj.spec["options"].get("thin") and not any("Applied" in t for t in texts()),
+                  "Patch again: the recipe's setup, no preset applied")
+        await cancel_all()
+        # ----- reply to start with a tweak: the default preset is applied to the new job -----
+        clear()
+        oth = secret("other2")
+        cached(oth, b"deb")
+        await feed(msg(111, document=doc("Other.deb", file_id=oth),
+                       reply_doc=reply_ipa("PresetSeven", "com.example.seven")))
+        await settle()
+        j = staging()[0] if staging() else None
+        check(j is not None and j.spec.get("files") == ["Other.deb"] and j.spec["options"].get("enable_documents")
+              and j.spec["options"].get("thin") and any("default preset" in t and "Opts" in t for t in texts()),
+              "reply to start: the default preset is applied, Thin on for the tweak")
+        # ----- applying an options-only preset to a job with a tweak keeps Thin on -----
+        await press(j, f"{ui.tag_of(j.id)}:t:{code['enable_documents']}:0")
+        await press(j, f"{ui.tag_of(j.id)}:pa:f0f0f0")
+        check(j.spec["options"].get("thin") is True and j.spec["options"].get("enable_documents"),
+              "apply by button: a job with a tweak keeps Thin on")
+        # ----- a preset command gives the preset's own Thin-off, as its apply button does -----
+        check("thin" not in (j.spec.get("touched") or []), "Thin is on only because of the tweak")
+        clear()
+        await feed(msg(111, "/ff"))
+        await settle()
+        j.reload()
+        check(not j.spec["options"].get("thin") and "thin" in j.spec.get("touched", [])
+              and j.spec["options"].get("fakesign") and "Speed.dylib" in (j.spec.get("files") or []),
+              f"/ff on a job with a tweak: the preset's Thin-off wins ({j.spec.get('options')})")
+        await cancel_all()
+        data = presets()
+        data["presets"] = [x for x in data["presets"] if x["id"] != "f0f0f0"]
+        data["default"] = ffid
+        with open(ppath, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+        # ----- delete: the default goes with it -----
+        j, tag = await new_job("PresetFive", "com.example.five")
+        await press(j, f"{tag}:px:{ffid}")
+        check(by_name("Free Fire") is None and presets().get("default") is None and len(plist()) == 1,
+              "delete removes the preset and clears the default")
+
+        # ----- a preset whose library item is gone: named, dropped from the preset -----
+        data = presets()
+        data["presets"][0]["items"].append("eeeeee")
+        data["presets"][0]["labels"]["eeeeee"] = "Gone.deb"
+        with open(ppath, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        clear()
+        await press(j, f"{tag}:pa:{docs['id']}")
+        check(any("Gone.deb" in t and "Couldn't add" in t for t in texts()) and "eeeeee" not in by_name("docs")["items"],
+              "a library item that is gone: named on apply and dropped from the preset")
+        await cancel_all()
+
+        # ----- the app card says when the app already carries injected items -----
+        j, tag = await new_job("Patched", "com.example.six",
+                               extra=("Frameworks/iGameGod.framework/iGameGod", "Frameworks/Hack.dylib"))
+        check(j.spec["info"].get("known") == ["iGameGod"] and j.spec["info"].get("loose_dylibs") == 1
+              and any("Already contains" in t and "iGameGod" in t for t in texts()),
+              "an already-patched app: the card says what it contains")
+        await cancel_all()
+
+        # ----- checks after patching: shown on the Done panel and in the caption -----
+        jw = jq.create(JOBS, 111, 111)
+        jw.spec["panel"] = 9400
+        jw.save_spec()
+        with open(jw.p("out", "patched.ipa"), "wb") as f:
+            f.write(b"patched")
+        clear()
+        jw.set_status(jq.DONE, result="out/patched.ipa", size=7, log=[], started=time.time() - 3,
+                      finished=time.time(), reason="ok",
+                      warnings=[{"code": "missing_dep", "name": "Hack.dylib", "detail": "@rpath/Lib.dylib"},
+                                {"code": "arm64e", "name": "Other.dylib", "detail": ""}])
+        app.track(jw.id)
+        check(await wait_gone(jw.path, tries=200), "a done job with warnings is delivered")
+        sd = of_type(SendDocument)
+        check(any("2 checks to look at" in t and "Hack.dylib" in t for t in texts())
+              and sd and "check" in (sd[-1].caption or ""), "the checks are shown on Done and in the caption")
+        jc = jq.create(JOBS, 111, 111)
+        with open(jc.p("out", "patched.ipa"), "wb") as f:
+            f.write(b"patched")
+        clear()
+        jc.set_status(jq.DONE, result="out/patched.ipa", size=7, log=[], started=time.time() - 3,
+                      finished=time.time(), reason="ok")
+        app.track(jc.id)
+        check(await wait_gone(jc.path, tries=200) and not any("to look at" in t for t in texts()),
+              "no warnings: nothing extra on Done")
+
+        # ----- the janitor never sweeps the presets -----
+        old = time.time() - 90 * 86400
+        for path in (ppath, pdir):
+            os.utime(path, (old, old))
+        janitor.sweep_jobs(JOBS, app.cfg.job_ttl, app.cfg.job_timeout)
+        check(os.path.isfile(ppath), "the janitor leaves .presets alone")
+
+        clear()
+        out = " ".join(shown)
+        check(not any(v in out for v in seen) and "FILEID-SECRET" not in out,
+              "presets: no file id in any panel text, reply or button")
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(old_level)
+    out = logs.getvalue()
+    check("FILEID-SECRET" not in out and "file_id" not in out,
+          f"presets: no file id in the logs ({len(out.splitlines())} log lines captured)")
 
 
 asyncio.run(main())

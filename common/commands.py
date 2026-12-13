@@ -1,8 +1,11 @@
-"""Reply commands: names for library items, the fixed option commands, and the message tokenizer.
+"""Reply commands: names for library items and presets, the fixed option commands, and the
+message tokenizer.
 
 Pure functions, stdlib only (the unit tests run without aiogram). A command message is a text made
 only of '/name' tokens (each may carry '@botusername'); the bot maps each name to one of the
-owner's own library items or to one of ipabot's existing options. Nothing here names a file id.
+owner's own library items or presets, or to one of ipabot's existing options. Library and preset
+commands share one namespace: a name is unique across both and never reserved. Nothing here names
+a file id.
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ COMMON_WORDS = frozenset(["tweak", "iphoneos", "arm", "arm64", "arm64e", "jailed
 _TLDS = frozenset(["com", "org", "net", "io", "me", "co", "dev", "app", "xyz", "de", "uk", "cn", "ru"])
 _VERSION_RE = re.compile(r"v?\d+(?:(?:alpha|beta|rc|a|b)\d*)?")
 _FALLBACK = "tweak"
+PRESET_FALLBACK = "preset"
 
 
 def _base(file_name: str) -> str:
@@ -74,8 +78,11 @@ def derive(file_name: str, taken: Iterable[str] = ()) -> str:
     'iGameGod.deb' and 'com.gamegod.igg_1.0_iphoneos-arm.deb' give 'igg'; versions, architectures
     and common words are dropped; when nothing is left the name is 'tweak'. Clashes get 2, 3, ...
     """
+    return _unique(_base(file_name), taken)
+
+
+def _unique(base: str, taken: Iterable[str]) -> str:
     used = {t for t in taken if isinstance(t, str)} | RESERVED
-    base = _base(file_name)
     if base not in used:
         return base
     n = 2
@@ -85,6 +92,18 @@ def derive(file_name: str, taken: Iterable[str] = ()) -> str:
         if cand not in used:
             return cand
         n += 1
+
+
+def derive_preset(name: str, taken: Iterable[str] = ()) -> str:
+    """A command name for a preset called name: its letters and digits, lowercased and joined
+    ('Free Fire' gives 'freefire'), unique among taken and not reserved; 'preset' when nothing
+    usable is left. taken: the library's and the other presets' commands.
+    """
+    words = re.split(r"[^a-z0-9]+", str(name or "").lower())
+    base = re.sub(r"^[0-9]+", "", "".join(w for w in words if w))[:MAX_CMD]
+    if not CMD_RE.fullmatch(base):
+        base = PRESET_FALLBACK
+    return _unique(base, taken)
 
 
 def is_valid(name) -> bool:
@@ -100,7 +119,7 @@ def normalize(text) -> str:
 
 
 def check_rename(text, taken: Iterable[str]) -> tuple[Optional[str], Optional[str]]:
-    """Validate a typed command name. taken: the names the other library items use.
+    """Validate a typed command name. taken: the names the other library items and presets use.
 
     Returns (name, None) when it can be used, else (None, 'bad' | 'reserved' | 'taken').
     """

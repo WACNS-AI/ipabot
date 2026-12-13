@@ -573,6 +573,103 @@ class WorkerStatusTest(_WorkerBase):
         self.assertFalse(self.run.expects_injection({}))
         self.assertFalse(self.run.injected_any(["[?] injected nothing", "x [*] injected y"]))
 
+    def test_warnings_on_done(self):
+        # The fake output is not a zip: the check finds nothing and the job is still DONE.
+        job = self.run_with("ok", ["[*] done"], write_out=True)
+        self.assertEqual(job.status["warnings"], [])
+
+    def test_warnings_from_a_real_output(self):
+        from tests.test_preflight import ARM64E_SUB, fat_macho, lc_dylib, lc_rpath, make_app_ipa, thin_macho
+        main = thin_macho([lc_dylib("@rpath/Tweak.dylib"), lc_rpath("@executable_path/Frameworks")],
+                          filetype=2)
+        tweak = fat_macho([thin_macho([lc_dylib("@rpath/Missing.framework/Missing")]),
+                           thin_macho(subtype=ARM64E_SUB)])
+        for thin in (False, True):
+            job = self.job(options={"thin": True} if thin else {})
+
+            def fake(j, cmd, started=None, tm=None, seen=None, report=None):
+                make_app_ipa(j.p("out", "patched.ipa"), {"Test": main, "Frameworks/Tweak.dylib": tweak})
+                return "ok", ["[?] Tweak.dylib already existed, replacing"]
+
+            with mock.patch.object(self.run, "run_tool", fake), \
+                    self.assertLogs("worker", "INFO") as logs:
+                self.run.process(job)
+            job.reload()
+            self.assertEqual(job.state, jq.DONE)
+            got = [w["code"] for w in job.status["warnings"]]
+            want = ["missing_dep"] + ([] if thin else ["arm64e"]) + ["dup"]
+            self.assertEqual(got, want, thin)
+            line = [m for m in logs.output if f"job {job.id}: ok " in m]
+            self.assertTrue(line[0].endswith(f"warnings={len(want)}"), line)
+            text = "\n".join(logs.output)
+            self.assertNotIn("Missing", text)  # counts only, never names
+            self.assertNotIn("Tweak.dylib", text)
+
+    def test_arm64e_only_tweak_flagged_with_thin_on(self):
+        # cyan's Thin can't thin a binary with no arm64 slice; the check reads the output.
+        from tests.test_preflight import ARM64E_SUB, lc_rpath, make_app_ipa, thin_macho
+        main = thin_macho([lc_rpath("@executable_path/Frameworks")], filetype=2)
+        job = self.job(options={"thin": True})
+
+        def fake(j, cmd, started=None, tm=None, seen=None, report=None):
+            make_app_ipa(j.p("out", "patched.ipa"),
+                         {"Test": main, "Frameworks/E.dylib": thin_macho(subtype=ARM64E_SUB)})
+            return "ok", []
+
+        with mock.patch.object(self.run, "run_tool", fake):
+            self.run.process(job)
+        job.reload()
+        self.assertEqual(job.state, jq.DONE)
+        self.assertEqual(job.status["warnings"], [{"code": "arm64e", "name": "Frameworks/E.dylib",
+                                                   "detail": self.run.preflight.ARM64E_ONLY}])
+
+    def test_check_never_fails_the_job(self):
+        def boom(*a, **k):
+            raise RuntimeError("x")
+
+        with mock.patch.object(self.run.preflight, "scan", boom), \
+                self.assertLogs("worker", "INFO") as logs:
+            job = self.run_with("ok", ["[*] done"], write_out=True)
+        self.assertEqual(job.state, jq.DONE)
+        self.assertEqual(job.status["warnings"], [])
+        self.assertTrue(any(f"job {job.id}: checks skipped (RuntimeError)" in m for m in logs.output))
+
+    def test_check_gets_thin_and_runs_before_done(self):
+        calls = []
+
+        def fake_scan(ipa, thin, replaced, limit):
+            j = jq.Job(root=self.root, id=os.path.basename(os.path.dirname(os.path.dirname(ipa))))
+            j.reload()
+            self.assertNotEqual(j.state, jq.DONE)
+            calls.append((thin, list(replaced), limit))
+            return [{"code": "arm64e", "name": "Frameworks/A.dylib", "detail": ""}], False
+
+        job = self.job(options={"thin": True})
+
+        def fake(j, cmd, started=None, tm=None, seen=None, report=None):
+            with open(j.p("out", "patched.ipa"), "wb") as f:
+                f.write(b"ipa!")
+            seen["replaced"] = ["A.dylib"]
+            return "ok", []
+
+        with mock.patch.object(self.run.preflight, "scan", fake_scan), \
+                mock.patch.object(self.run, "run_tool", fake), \
+                self.assertLogs("worker", "INFO") as logs:
+            self.run.process(job)
+        job.reload()
+        self.assertEqual(calls, [(True, ["A.dylib"], self.run.CHECK_LIMIT)])
+        self.assertEqual(job.status["warnings"][0]["code"], "arm64e")
+        self.assertTrue(any(f"job {job.id}: checks incomplete" in m for m in logs.output))
+
+    def test_no_warnings_unless_done(self):
+        with mock.patch.object(self.run.preflight, "scan") as scan:
+            for outcome in ("failed", "cancelled", "timeout"):
+                with self.assertLogs("worker", "INFO") as logs:
+                    job = self.run_with(outcome, ["[?] A already existed, replacing"], write_out=True)
+                self.assertNotIn("warnings", job.status, outcome)
+                self.assertFalse(any("warnings=" in m for m in logs.output), outcome)
+        scan.assert_not_called()
+
     def test_done(self):
         job = self.run_with("ok", ["[*] done"], write_out=True)
         self.assertEqual(job.state, jq.DONE)
@@ -706,7 +803,7 @@ class WorkerStatusTest(_WorkerBase):
         line = [m for m in logs.output if f"job {job.id}: ok " in m]
         self.assertEqual(len(line), 1)
         self.assertRegex(line[0], r"in_mb=\d+ unpacked_mb=\d+ out_mb=\d+ check=\d+\.\d "
-                                  r"unpack=1\.2 patch=0\.5 pack=3\.0 total=\d+\.\d$")
+                                  r"unpack=1\.2 patch=0\.5 pack=3\.0 total=\d+\.\d warnings=0$")
 
     def test_terminal_statuses_carry_sizes(self):
         for outcome, state in (("failed", jq.FAILED), ("cancelled", jq.CANCELLED)):
@@ -1058,6 +1155,29 @@ class RealToolStageTest(_WorkerBase):
         self.assertFalse(any("injected" in line for line in job.status.get("log", [])),
                          "precondition: the injection line is no longer in the tail")
         self.assertEqual(job.state, jq.DONE, job.status)
+
+    def test_replaced_seen_beyond_the_log_tail(self):
+        n = self.run.LOG_TAIL + 5
+        script = self.fake_cyan(
+            "import sys\n"
+            "print('[*] extracting ipa..'); print('[*] extracted ipa')\n"
+            "print('[?] \\x1b[93mOld.dylib\\x1b[0m already existed, replacing')\n"
+            "print('[?] Old.dylib already existed, replacing')\n"
+            f"for i in range({n}): print(f'[*] changed something {{i}}')\n"
+            "print('[*] generated ipa at out')\n"
+            "open(sys.argv[1], 'wb').write(b'ipa!')\n")
+        job = self.job()
+        self.put(job, "Tweak.dylib", b"\xcf\xfa\xed\xfe" + b"\0" * 60)
+        job.spec["files"] = ["Tweak.dylib"]
+        job.save_spec()
+        out = job.p("out", "patched.ipa")
+        real = self.run.build_command_report
+        with mock.patch.object(self.run, "build_command_report",
+                               lambda j: ([script, out], real(j)[1])):
+            self.run.process(job)
+        job.reload()
+        self.assertEqual(job.state, jq.DONE, job.status)
+        self.assertEqual(job.status["warnings"], [{"code": "dup", "name": "Old.dylib", "detail": ""}])
 
     def test_stages_and_timings(self):
         script = self.fake_cyan(FAKE_CYAN)

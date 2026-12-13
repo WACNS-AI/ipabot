@@ -22,7 +22,7 @@ from typing import Optional
 from common import jobqueue as jq
 from common import options as opt
 from common import plistcheck
-from worker import safety, thumb
+from worker import preflight, safety, thumb
 
 log = logging.getLogger("worker")
 
@@ -305,7 +305,9 @@ def run_tool(job: jq.Job, cmd: list[str], started: Optional[float] = None,
     effort); seconds per stage are added to `timings` when a dict is given. Unpack and pack
     percentages need `report` (the .ipa's unpacked size); without it only the stage is shown.
     `seen["injected"]` becomes True when any injection line appears anywhere in the output
-    (the returned tail keeps only the last LOG_TAIL lines, so it cannot answer that on its own).
+    (the returned tail keeps only the last LOG_TAIL lines, so it cannot answer that on its own),
+    and `seen["replaced"]` lists the cleaned names cyan said it replaced ("[?] X already existed,
+    replacing"), at most preflight.MAX_WARNINGS.
     """
     env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -348,6 +350,11 @@ def run_tool(job: jq.Job, cmd: list[str], started: Optional[float] = None,
                 injected[0] = (injected[0][0] + 1, item or injected[0][1])
             if seen is not None and _INJECTED.match(line):
                 seen["injected"] = True
+                dup = preflight.dup_item(line)
+                if dup:
+                    replaced = seen.setdefault("replaced", [])
+                    if dup not in replaced and len(replaced) < preflight.MAX_WARNINGS:
+                        replaced.append(dup)
             stage = stage_of(line)
             if stage is None:
                 if "pack" in marks and "generated" not in marks \
@@ -450,13 +457,13 @@ def process(job: jq.Job) -> None:
     timings: dict[str, float] = {}
     report: Optional[safety.ZipReport] = None
     in_bytes = jq.dir_size(job.p("in"))
+    seen: dict = {}
     try:
         t0 = time.monotonic()
         try:
             cmd, report = build_command_report(job)
         finally:
             timings["check"] = round(time.monotonic() - t0, 1)
-        seen: dict = {}
         outcome, tail = run_tool(job, cmd, started, timings, seen, report=report)
         # cyan carries on when a .deb can't be unpacked (e.g. tar lacking a decompressor) or holds
         # nothing injectable, and then repacks the app unchanged. Never report that as a success.
@@ -477,13 +484,16 @@ def process(job: jq.Job) -> None:
         sizes["unpacked_mb"] = _mb(report.unpacked)
     timings = {k: timings[k] for k in STAGES if k in timings}
     out = job.p("out", "patched.ipa")
+    warnings: Optional[list] = None
     if outcome == "ok" and os.path.isfile(out):
         size = os.path.getsize(out)
         sizes["out_mb"] = _mb(size)
         add_thumbnail(job, out)
+        replaced = list(seen.get("replaced") or []) or preflight.dup_items(tail)
+        warnings = check_output(job, out, replaced)
         job.set_status(jq.DONE, result="out/patched.ipa", size=size, log=tail,
                        started=started, finished=time.time(), reason="ok",
-                       timings=timings, **sizes)
+                       timings=timings, warnings=warnings, **sizes)
     elif outcome == "cancelled":
         job.set_status(jq.CANCELLED, started=started, finished=time.time(), reason="cancelled",
                        timings=timings, **sizes)
@@ -509,7 +519,24 @@ def process(job: jq.Job) -> None:
                        timings=timings, **sizes)
         if outcome == "ok":
             outcome = "failed"  # no .ipa: log it as the failure it is
-    log.info("%s", _summary(job.id, outcome, sizes, timings, time.time() - started))
+    log.info("%s", _summary(job.id, outcome, sizes, timings, time.time() - started, warnings))
+
+
+CHECK_LIMIT = preflight.TIME_LIMIT
+
+
+def check_output(job: jq.Job, ipa: str, replaced: list) -> list:
+    """The pre-flight warnings for the patched .ipa (worker/preflight.py), before DONE is written.
+    Best effort, time-boxed: it never fails the job. Logs counts only, never names."""
+    thin = bool((job.spec.get("options") or {}).get("thin")) if isinstance(job.spec, dict) else False
+    try:
+        warnings, complete = preflight.scan(ipa, thin, replaced, CHECK_LIMIT)
+    except Exception as e:  # noqa: BLE001 - scan does not raise; belt and braces
+        log.info("job %s: checks skipped (%s)", job.id, type(e).__name__)
+        return []
+    if not complete:
+        log.info("job %s: checks incomplete", job.id)
+    return warnings
 
 
 THUMB = "thumb.jpg"
@@ -529,14 +556,18 @@ def add_thumbnail(job: jq.Job, ipa: str) -> bool:
     return made
 
 
-def _summary(job_id: str, outcome: str, sizes: dict, timings: dict, total: float) -> str:
-    """One log line per job: the random job id, sizes and seconds only (no names, no user ids)."""
+def _summary(job_id: str, outcome: str, sizes: dict, timings: dict, total: float,
+             warnings: Optional[list] = None) -> str:
+    """One log line per job: the random job id, sizes, seconds and the warning count only (no
+    names, no user ids). warnings=N appears on a DONE job only."""
     def num(v, f):
         return "-" if v is None else f % v
     parts = [f"job {job_id}: {outcome}"]
     parts += [f"{k}={num(sizes.get(k), '%d')}" for k in ("in_mb", "unpacked_mb", "out_mb")]
     parts += [f"{k}={num(timings.get(k), '%.1f')}" for k in STAGES]
     parts.append(f"total={total:.1f}")
+    if warnings is not None:
+        parts.append(f"warnings={len(warnings)}")
     return " ".join(parts)
 
 

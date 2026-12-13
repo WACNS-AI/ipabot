@@ -15,15 +15,16 @@ for the full picture.
 
 | Path | What |
 |---|---|
-| `bot/main.py` | aiogram app: allow-list, uploads, the one-panel UI, queueing, delivery (with the icon thumbnail), reply to start, Patch again, the tweak library, reply commands, janitor loop |
+| `bot/main.py` | aiogram app: allow-list, uploads, the one-panel UI, queueing, delivery (with the icon thumbnail), reply to start, Patch again, the tweak library, presets, reply commands, janitor loop |
 | `bot/ui.py` | every user-facing string and view (pure functions, no I/O) |
-| `bot/janitor.py` | deletes old job folders, week-old Patch again recipes and the Bot API cache (never the tweak library) |
-| `bot/appinfo.py` | reads Info.plist out of the `.ipa` for the app card (display only) |
+| `bot/janitor.py` | deletes old job folders, week-old Patch again recipes and the Bot API cache (never the tweak library or the presets) |
+| `bot/appinfo.py` | reads Info.plist out of the `.ipa` for the app card (display only), and finds known injected items by member name |
 | `common/jobqueue.py` | the file-based queue shared by bot and worker (`<job>/job.json`, `status.json`) |
 | `common/options.py`, `common/plistcheck.py` | option validation, plist checks (shared) |
-| `common/commands.py` | reply commands: library command names, the reserved list, the option-command table, the message tokenizer (stdlib only) |
+| `common/commands.py` | reply commands: library and preset command names, the reserved list, the option-command table, the message tokenizer (stdlib only) |
 | `worker/run.py` | picks queued jobs, runs cyan with a watchdog, writes status, stages and timings |
 | `worker/safety.py` | checks every input before cyan runs |
+| `worker/preflight.py` | checks on the patched `.ipa` after cyan succeeded (read-only, bounded Mach-O parsing): `warnings` on the DONE status only; never fails a job. `arm64e` fires for a fat arm64+arm64e binary with Thin off (detail "") and for an arm64e-only binary whatever Thin is (detail `ARM64E_ONLY`, mirrored in `bot/ui.py` for its own tip) |
 | `worker/thumb.py` | the app's icon as `out/thumb.jpg` (CgBI PNG decode in stdlib, Pillow for the JPEG); best effort, never fails a job |
 | `deploy/compose.yml`, `deploy/setup.sh` | what runs on the server, and the deploy script |
 | `tests/` | unit tests, `smoke_bot.py` (bot against a fake Bot API), `e2e_worker.py` (real worker image) |
@@ -111,6 +112,24 @@ Some worker tests are POSIX-only and skip on Windows; `tests/e2e_worker.py` runs
   library fetches are awaited one by one (reserved in `s.pending` first, lock never held across a
   download). Never log command names or message text. Commands map only to the owner's own library
   items and ipabot's existing options: no built-in tweak catalog.
+- **Presets** live in `<jobs>/.presets/<uid>.json` (0600, atomic, at most 10, `sweep_jobs` skips
+  it): name, `cmd`, options (never `name`/`version`/`bundle_id`: `APP_KEYS` are per-app), `touched`,
+  library item ids (with their names as `labels`, for the "couldn't add" notice), bundle ids (one
+  preset per app) and a `default` id. Never a file id. A replaced library item (same name, new size)
+  keeps its id so presets still point at it. Auto-apply runs only for a new `.ipa` panel (upload,
+  forward, reply to start: `receive_ipa(auto_preset=True)`), never for Patch again or a reply
+  command message, nor when a command message or a preset button already set the job up while its
+  `.ipa` was arriving (`spec["own_setup"]`, checked in `auto_preset`). Applying sets `touched` from
+  the preset, so a preset with Thin off by hand keeps it off when its tweaks arrive. Every apply path
+  (button, auto-apply, preset command) gives the preset's hand-set keys their saved value, offs
+  included (toggles are stored only when on); on auto-apply only keys the job set by hand win over
+  them, not a Thin the job got by itself from a tweak. Library and preset commands share one namespace: `load_library`
+  avoids `raw_preset_cmds` (it must not call `load_presets`, which calls `load_library`), and a
+  stored library command wins over a clashing preset command (re-derived on load). In a command
+  message a tweak named directly and through a preset is fetched once (deduped by id).
+- **The app card's "Already contains"** comes from member names only (`appinfo.KNOWN_ITEMS`, fixed
+  labels, never a string from the zip); `libswift*.dylib` in `Frameworks/` is Apple's runtime in
+  older apps and is not counted as a loose dylib.
 - **Pillow exists only in the worker image.** Import `PIL` lazily inside the function that needs
   it; tests that need it skip without it, and the pure-Python parts (CgBI decode, PNG chunks) are
   tested with the stdlib only. CI's `worker-e2e` runs `tests/test_thumb.py` inside the worker image
