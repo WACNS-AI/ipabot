@@ -32,7 +32,7 @@ TARGET_TEXT = 3800
 MAX_CAPTION = 1024
 MB = 1024 * 1024
 
-VIEWS = ("home", "opts", "adv", "details", "files", "prompt", "discard", "receiving", "queued",
+VIEWS = ("home", "opts", "adv", "details", "files", "prompt", "discard", "again", "receiving", "queued",
          "running", "cancelling", "kill", "uploading", "done", "failed", "cancelled")
 
 
@@ -244,7 +244,7 @@ _PAGES = ("h", "o", "a", "d", "f", "q")
 _UPLOADS = ("k", "l", "x")
 _INDEX_RE = re.compile(r"0|[1-9][0-9]{0,3}")
 _H4_RE = re.compile(r"[0-9a-f]{4}")
-_NO_ARGS = ("go", "x", "x!", "k", "k!")
+_NO_ARGS = ("go", "x", "x!", "k", "k!", "ra", "ra!")  # ra: Patch again; ra!: confirm replacing a job
 VERBS = ("p", "t", "v", "u", "clr", "rm", "c") + _NO_ARGS
 
 
@@ -653,6 +653,11 @@ def _files(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
     return text, _kb(rows)
 
 
+def again_kb(tag: str) -> InlineKeyboardMarkup:
+    """The 🔁 Patch again button of a finished (or cancelled after Start) job."""
+    return _kb([[_btn("🔁 Patch again", tag, "ra")]])
+
+
 def _cancel_kb(tag: str) -> InlineKeyboardMarkup:
     return _kb([[_btn("🛑 Cancel job", tag, "k")]])
 
@@ -685,8 +690,8 @@ def _failed(ctx: Ctx) -> str:
     st = ctx.status or {}
     reason = st.get("reason")
     log = _log_lines(st)
-    foot = "<i>Files deleted. Send the .ipa again to retry.</i>"
-    if reason == "rejected":
+    if reason == "rejected":  # no Patch again button: the same file would only be rejected again
+        foot = "<i>Files deleted. Send the .ipa again to retry.</i>"
         why = " ".join(log) or st.get("error") or "unknown reason"
         return ("🚫 <b>Stopped before patching</b> — a file didn't pass the safety checks.\n"
                 f"<code>{e(clip(why, 600))}</code>\n\n💡 {hint(reason)}\n{foot}")
@@ -696,9 +701,10 @@ def _failed(ctx: Ctx) -> str:
         phrase = e(_FAILED_PHRASES[reason])
     else:
         phrase = e(clip(st.get("error") or "unknown error", 300))
+    foot = "<i>Files deleted. Tap 🔁 Patch again to retry, or send the .ipa again.</i>"
     head = f"❌ <b>Patching failed</b> — {phrase}"
     tip = hint(reason)
-    if tip.rstrip(".") not in foot:  # only when it adds something new
+    if tip.rstrip(".").lower() not in foot.lower():  # only when it adds something new
         head += f"\n\n💡 {tip}"
     if not log:
         return f"{head}\n{foot}"
@@ -806,6 +812,13 @@ def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
                 f"<code>{_short(ctx.spec.get('ipa_name') or 'app.ipa', 100)}</code>{also} "
                 "will be deleted. This can't be undone.")
         kb = _kb([[_btn("🗑 Yes, discard", tag, "x!"), _btn("↩️ Keep", tag, "p:h")]])
+    elif name == "again":  # Patch again while this (staging) job holds add-ons: confirm replacing it
+        n = _n_addons(ctx)
+        also = f" and {_n(n, 'add-on')}" if n else ""
+        text = ("🔁 <b>Patch your last app again?</b>\n\n"
+                f"This job (<code>{_short(ctx.spec.get('ipa_name') or 'app.ipa', 100)}</code>{also}) "
+                "will be replaced by the app, tweaks and options of your last job.")
+        kb = _kb([[_btn("🔁 Yes, replace", tag, "ra!"), _btn("↩️ Keep", tag, "p:h")]])
     elif name == "receiving":
         head = f"📥 <b>Receiving</b> <code>{_short(ctx.spec.get('ipa_name') or 'app.ipa', 100)}</code>"
         dl = _download(ctx)
@@ -850,10 +863,15 @@ def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
         took = f" in {_dur(el)}" if el is not None else ""
         text = (f"✅ <b>Done</b>{took}\n"
                 f"📦 <code>{e(out_name(ctx.spec))}</code> · {_mb(st.get('size'))} MB — it's right below.")
+        kb = again_kb(tag)
     elif name == "failed":
         text = _failed(ctx)
+        if st.get("reason") != "rejected":  # a rejected file would only be rejected again
+            kb = again_kb(tag)
     elif name == "cancelled":
         text = "🛑 <b>Cancelled</b> — all files for this job were deleted."
+        if st.get("state") in ("queued", "running", "cancelled"):  # cancelled after Start: its recipe
+            kb = again_kb(tag)  # is the latest, so Patch again stays one tap away (a discard has none)
     else:
         raise ValueError(f"unknown view {name!r}")
     top = _notice_html(view.notice)
@@ -935,6 +953,8 @@ def notice(kind: str, /, **kw) -> Html:
     refused_type: name=   icon_hint   too_big: name=, size= (bytes), limit= (bytes)
     dup: name=   limit: max_files=   recv_failed: name=   queue_full
     invalid: input=, reason=   low_disk: free_gb=
+    again (Patch again loaded)   again_fetching: n=, total= (the add-on being fetched, of all)
+    again_missing: names= (list of file names that couldn't be fetched)
     """
     name = _short(kw.get("name") or "file", 100)
     if kind in ("added", "replaced"):
@@ -970,6 +990,19 @@ def notice(kind: str, /, **kw) -> Html:
         return Html(f"💽 <b>The server is low on disk space</b> ({e(kw.get('free_gb'))} GB free), so I'm "
                     "not taking new files right now.\n<i>Old jobs are cleaned up automatically — try "
                     "again in a few minutes.</i>")
+    if kind == "again":
+        return Html("🔁 <i>Same setup as last time — add, remove or swap tweaks, then tap Start.</i>")
+    if kind == "again_fetching":
+        return Html(f"🔁 <i>Fetching your add-ons again ({e(kw.get('n'))} of {e(kw.get('total'))})…</i>")
+    if kind == "again_missing":
+        names = kw.get("names")
+        if isinstance(names, str):
+            names = [names]
+        names = list(names) if isinstance(names, (list, tuple)) else []
+        shown = ", ".join(f"<code>{_short(n or 'file', 60)}</code>" for n in names[:5]) or "<code>a file</code>"
+        more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+        it = "them" if len(names) > 1 else "it"
+        return Html(f"⚠️ <i>Couldn't fetch again:</i> {shown}{more} — <i>send {it} again if you need {it}.</i>")
     raise ValueError(f"unknown notice {kind!r}")
 
 
@@ -989,6 +1022,8 @@ def welcome(limits: dict) -> str:
             "2️⃣ Add tweaks if you like: <code>.deb</code> · <code>.dylib</code> · <code>.zip</code> · "
             "<code>.cyan</code>\n"
             "3️⃣ Pick options on the panel and tap <b>🚀 Start patching</b>\n\n"
+            "↩️ Reply to an .ipa in this chat with a tweak to patch it again.\n"
+            "🔁 Tap Patch again on a finished job to reuse its app, tweaks and options.\n\n"
             "/status — bring your panel down here\n"
             "/cancel — stop and delete your job\n"
             "<blockquote expandable><b>Accepted files</b>\n"
@@ -1026,6 +1061,8 @@ def queue_full_alert(n: int, max_queue: int) -> str:
 
 # Fixed copy. *_ALERT / *_TOAST are plain text for answer(); the rest is HTML.
 STALE_ALERT = "⌛ This panel is out of date. Send /status to get the current one."
+AGAIN_STALE_ALERT = "⌛ Only the latest job can be patched again — send the .ipa"
+AGAIN_RECEIVING_ALERT = "📥 Your .ipa is still arriving. Wait for it, or /cancel it first."
 ALREADY_QUEUED_TOAST = "✅ Already queued"
 ALREADY_RUNNING_TOAST = "🛠 Already patching — settings are locked."
 NOTHING_TO_CANCEL = "🤷 Nothing to cancel."

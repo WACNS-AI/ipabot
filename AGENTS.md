@@ -15,9 +15,9 @@ for the full picture.
 
 | Path | What |
 |---|---|
-| `bot/main.py` | aiogram app: allow-list, uploads, the one-panel UI, queueing, delivery, janitor loop |
+| `bot/main.py` | aiogram app: allow-list, uploads, the one-panel UI, queueing, delivery, reply to start, Patch again, janitor loop |
 | `bot/ui.py` | every user-facing string and view (pure functions, no I/O) |
-| `bot/janitor.py` | deletes old job folders and the Bot API cache |
+| `bot/janitor.py` | deletes old job folders, week-old Patch again recipes and the Bot API cache |
 | `bot/appinfo.py` | reads Info.plist out of the `.ipa` for the app card (display only) |
 | `common/jobqueue.py` | the file-based queue shared by bot and worker (`<job>/job.json`, `status.json`) |
 | `common/options.py`, `common/plistcheck.py` | option validation, plist checks (shared) |
@@ -82,4 +82,11 @@ Some worker tests are POSIX-only and skip on Windows; `tests/e2e_worker.py` runs
 - **The Bot API data dir is named after the token.** Files in flight sit in
   `<BOT_API_DIR>/<token>/temp/` (the bot reads their sizes for the download percentage). Never log
   or show any path, file name or error text from under that dir; log sizes and exception types only.
+- **.deb data members may be .lzma/.xz/.zst/.bz2:** the worker image needs `xz-utils`, `zstd` and
+  `bzip2`, and a job that sent tweaks but injected nothing must fail (reason `nothing_injected`); the
+  real case was iOSGods' official jailed iGameGod `.deb`.
+- **Telegram file ids are capabilities.** Reply to start and Patch again keep them in `job.json`
+  (`sources`) and `<jobs>/.recipes/<uid>.json` only; never log or show one. `sweep_jobs` must skip
+  `.recipes` (`sweep_recipes` expires it after 7 days), and Patch again's button handler works on
+  the recipe, because its job folder is already deleted when the button is pressed.
 - **Windows consoles** default to cp1252: keep test labels ASCII, or set `PYTHONIOENCODING=utf-8`.

@@ -48,6 +48,9 @@ refused_keep = []
 gates = {}         # file_id -> asyncio.Event: the fake GetFile waits for it (a slow download)
 send_delay = [0.0]  # seconds the fake SendDocument takes (a slow upload)
 edit_log = []      # (time.monotonic(), EditMessageText) for every edit attempt, to check edit spacing
+sent_ids = {}      # id(SendMessage) -> the message id the fake API gave it (calls keeps them alive)
+bad_files = set()  # file ids the fake GetFile refuses with a Telegram error (a file gone from Telegram)
+fail_send = [0]    # make the next n SendDocument calls fail (a file too big for Telegram)
 
 
 class FakeSession(BaseSession):
@@ -68,9 +71,19 @@ class FakeSession(BaseSession):
                                      retry_after=1)
         if isinstance(method, SendDocument) and send_delay[0] > 0:
             await asyncio.sleep(send_delay[0])
+        if isinstance(method, SendDocument) and fail_send[0] > 0:
+            fail_send[0] -= 1
+            refused.add(id(method))
+            refused_keep.append(method)
+            raise TelegramBadRequest(method=method, message="Bad Request: file is too big")
+        if isinstance(method, GetFile) and method.file_id in bad_files:
+            refused.add(id(method))
+            refused_keep.append(method)
+            raise TelegramBadRequest(method=method, message="Bad Request: wrong file identifier")
         if isinstance(method, (SendMessage, SendDocument, EditMessageText)):
             mid[0] += 1
             m_id = method.message_id if isinstance(method, EditMessageText) else mid[0]
+            sent_ids[id(method)] = m_id
             return Message.model_validate({"message_id": m_id, "date": int(time.time()),
                                            "chat": {"id": 111, "type": "private"},
                                            "text": getattr(method, "text", "") or ""}).as_(bot)
@@ -91,10 +104,15 @@ class FakeSession(BaseSession):
         pass
 
 
-def msg(uid, text=None, document=None, photo=None, n=[0], chat=None):
+def msg(uid, text=None, document=None, photo=None, n=[0], chat=None, reply_doc=None):
     n[0] += 1
     m = {"message_id": n[0], "date": int(time.time()), "chat": chat or {"id": uid, "type": "private"},
          "from": {"id": uid, "is_bot": False, "first_name": "u"}}
+    if reply_doc is not None:  # this message replies to an earlier one that holds reply_doc
+        m["reply_to_message"] = {"message_id": max(1, n[0] - 1), "date": int(time.time()),
+                                 "chat": chat or {"id": uid, "type": "private"},
+                                 "from": {"id": uid, "is_bot": False, "first_name": "u"},
+                                 "document": reply_doc}
     if text is not None:
         m["text"] = text
         if text.startswith("/"):
@@ -690,6 +708,7 @@ async def main():
     kept_job.delete()
 
     await progress_checks(app, feed, check, wait_gone, staging)
+    await shortcut_checks(app, feed, check, wait_gone, staging)
 
     print("ALL PASS" if ok else "SOME FAILED")
     shutil.rmtree(TMP, ignore_errors=True)
@@ -929,6 +948,416 @@ async def progress_checks(app, feed, check, wait_gone, staging):
           f"upload ticker edits the elapsed time while sending ({len(ticks)} edits)")
     check(len(ticks) <= 4, "upload ticker edits only when the text changed")
     check(not app.upload_started, "upload start time cleared after sending")
+
+
+def live_panels():
+    """Message ids of every message the bot sent since calls.clear() (panels with or without a
+    keyboard, such as Receiving, and notices) that it never deleted, oldest first."""
+    deleted = {c.message_id for c in calls if isinstance(c, DeleteMessage)}
+    return [sent_ids[id(c)] for c in calls if isinstance(c, SendMessage)
+            and id(c) in sent_ids and sent_ids[id(c)] not in deleted]
+
+
+async def shortcut_checks(app, feed, check, wait_gone, staging):
+    """Reply to start, Patch again, the recipe on disk, and file ids kept out of the logs."""
+    import logging
+    from aiogram.types import CallbackQuery  # noqa: F401  (keeps the import list honest)
+    from bot import janitor
+    logs = io.StringIO()
+    handler = logging.StreamHandler(logs)
+    handler.setLevel(logging.DEBUG)
+    root = logging.getLogger()
+    old_level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    logging.getLogger("aiogram").setLevel(logging.WARNING)  # as main() does
+    app.poll = 0.05
+
+    def answers():
+        return [(a.text or "", a.show_alert) for a in of_type(AnswerCallbackQuery)]
+
+    def secret(name):
+        return f"FILEID-SECRET-{name}-{os.urandom(4).hex()}"
+
+    try:
+        check(not staging(), "shortcuts start with no staging job")
+        calls.clear()
+        await feed(msg(111, "/start"))
+        check(any("Reply to an .ipa" in t and "Patch again" in t for t in texts()),
+              "/start names both shortcuts")
+
+        # ----- reply to start, no job: a job from the replied .ipa, then the add-on -----
+        ipa_id, deb_id = secret("ipa"), secret("deb")
+        cached(ipa_id, make_ipa("Rep"))
+        cached(deb_id, b"deb")
+        calls.clear()
+        await feed(msg(111, document=doc("rt.deb", file_id=deb_id),
+                       reply_doc=doc("Reply.ipa", file_id=ipa_id)))
+        js = staging()
+        job = js[0] if js else None
+        check(len(js) == 1 and job.spec.get("ipa") == "app.ipa" and job.spec.get("ipa_name") == "Reply.ipa"
+              and job.spec.get("files") == ["rt.deb"] and os.path.isfile(job.p("in", "rt.deb")),
+              "reply to an .ipa with a .deb: job from the replied .ipa with the .deb added")
+        check(job is not None and live_panels() == [job.spec.get("panel")],
+              f"reply to start leaves one live panel ({live_panels()})")
+        check(job is not None and job.spec.get("sources") == {"app.ipa": ipa_id, "rt.deb": deb_id},
+              "file ids of the .ipa and the add-on kept in the job's sources")
+        check(any("Added" in t for t in texts()), "reply to start shows the Added notice")
+
+        # ----- reply to start with a staging job: the add-on goes to that job -----
+        other_ipa, dy_id = secret("ipa2"), secret("dylib")
+        cached(other_ipa, make_ipa("Other"))
+        cached(dy_id, b"dy")
+        await feed(msg(111, document=doc("rt2.dylib", file_id=dy_id),
+                       reply_doc=doc("Other.ipa", file_id=other_ipa)))
+        js = staging()
+        check(len(js) == 1 and js[0].id == job.id and js[0].spec.get("files") == ["rt.deb", "rt2.dylib"]
+              and js[0].spec.get("ipa_name") == "Reply.ipa",
+              "reply with a staging job: add-on added to it, the job is not replaced")
+        check(not any(isinstance(c, GetFile) and c.file_id == other_ipa for c in calls),
+              "reply with a staging job: the replied .ipa is not downloaded")
+        big_reply = secret("dylib3")
+        cached(big_reply, b"dy")
+        calls.clear()
+        await feed(msg(111, document=doc("rt3.dylib", file_id=big_reply),
+                       reply_doc=doc("Huge.ipa", 5 * 1024**3, file_id=secret("huge"))))
+        js = staging()
+        check(len(js) == 1 and js[0].id == job.id and "rt3.dylib" in js[0].spec.get("files", [])
+              and not any("Too big" in t for t in texts()),
+              "reply to an oversized .ipa with a staging job: the add-on still goes to the job")
+        await feed(msg(111, "/cancel"))
+
+        # ----- a reply to a non-.ipa message is an ordinary add-on (no job: send the .ipa first) -----
+        nd = secret("deb3")
+        cached(nd, b"d")
+        calls.clear()
+        await feed(msg(111, document=doc("n.deb", file_id=nd), reply_doc=doc("t.deb", file_id=secret("x"))))
+        check(not staging() and any("first" in t and ".ipa" in t for t in texts()),
+              "reply to a non-.ipa: no job, 'send the .ipa first'")
+
+        # ----- a reply that is itself an .ipa is an ordinary .ipa upload -----
+        sent_ipa, replied_ipa = secret("ipa4"), secret("ipa5")
+        cached(sent_ipa, make_ipa("Sent"))
+        cached(replied_ipa, make_ipa("Replied"))
+        await feed(msg(111, document=doc("Sent.ipa", file_id=sent_ipa),
+                       reply_doc=doc("Replied.ipa", file_id=replied_ipa)))
+        js = staging()
+        check(len(js) == 1 and js[0].spec.get("ipa_name") == "Sent.ipa" and not js[0].spec.get("files"),
+              "reply with an .ipa: the sent .ipa starts the job, as without a reply")
+        await feed(msg(111, "/cancel"))
+
+        # ----- a job that finishes leaves a recipe; Patch again restores its setup -----
+        ids = {k: secret(k) for k in ("ipa", "deb", "dylib", "plist")}
+        cached(ids["ipa"], make_ipa("Again"))
+        await feed(msg(111, document=doc("Again.ipa", file_id=ids["ipa"])))
+        job = staging()[0]
+        tag = ui.tag_of(job.id)
+        for name, k, body in (("one.deb", "deb", b"deb"), ("two.dylib", "dylib", b"dy"),
+                              ("extra.plist", "plist", plistlib.dumps({"K": 1}))):
+            cached(ids[k], body)
+            await feed(msg(111, document=doc(name, file_id=ids[k])))
+        await feed(cb(111, f"{tag}:t:s:1", job.spec["panel"]))
+        await feed(cb(111, f"{tag}:go", job.spec["panel"]))
+        job.reload()
+        check(job.state == jq.QUEUED, "recipe job queued")
+        rpath = os.path.join(JOBS, ".recipes", "111.json")
+        check(os.path.isfile(rpath), "queuing a job writes .recipes/<uid>.json")
+        if hasattr(os, "getuid"):
+            check(os.stat(rpath).st_mode & 0o777 == 0o600, "the recipe file is mode 0600")
+        with open(rpath, encoding="utf-8") as f:
+            rec = json.load(f)
+        check(rec.get("job_id") == job.id and rec["ipa"]["file_id"] == ids["ipa"]
+              and sorted(i["name"] for i in rec["items"]) == ["merge.plist", "one.deb", "two.dylib"]
+              and rec.get("options") == {"fakesign": True}, "the recipe holds the ipa, add-ons and options")
+        panel = job.spec["panel"]
+        calls.clear()
+        with open(job.p("out", "patched.ipa"), "wb") as f:
+            f.write(b"patched")
+        job.set_status(jq.DONE, result="out/patched.ipa", size=7, log=[], started=time.time() - 3,
+                       finished=time.time(), reason="ok")
+        check(await wait_gone(job.path, tries=200), "recipe job delivered")
+        data = btn("Patch again")
+        check(data == f"{tag}:ra", f"the Done panel has a Patch again button ({data})")
+
+        # the cached copies were moved into the job: the Bot API fetches them again (dylib is gone)
+        cached(ids["ipa"], make_ipa("Again"))
+        cached(ids["deb"], b"deb")
+        cached(ids["plist"], plistlib.dumps({"K": 1}))
+        os.remove(paths[ids["dylib"]]) if os.path.exists(paths[ids["dylib"]]) else None
+        calls.clear()
+        await feed(cb(111, data, panel))
+        check(await wait_for(lambda: any("Same setup as last time" in t for t in texts()), tries=200),
+              "Patch again shows the 'same setup' notice")
+        fetching = [t for t in texts() if "Fetching your add-ons again" in t]
+        check(fetching and [f"({i} of 3)" in t for i, t in zip((1, 2, 3), fetching)] == [True] * 3
+              and not any("Receiving" in t for t in texts()[texts().index(fetching[0]):]),
+              f"while the add-ons come back, Home says which one ({len(fetching)} updates)")
+        js = staging()
+        nj = js[0] if js else None
+        check(nj is not None and nj.id != job.id and nj.state == jq.STAGING and nj.spec.get("ipa") == "app.ipa"
+              and nj.spec.get("files") == ["one.deb"] and nj.spec.get("plist") == "merge.plist"
+              and nj.spec.get("options") == {"fakesign": True} and nj.spec.get("plist_keys") == 1,
+              "Patch again: a new staging job with the same .ipa, add-ons and options (not queued)")
+        check(nj is not None and os.path.isfile(nj.p("in", "one.deb")) and os.path.isfile(nj.p("in", "app.ipa")),
+              "Patch again: the files are in the new job")
+        last = [t for t in texts() if "Same setup" in t]
+        check(last and "two.dylib" in last[-1] and "fetch again" in last[-1],
+              "a file that can't be fetched again is named in the notice")
+        check(nj is not None and live_panels()[-1:] == [nj.spec.get("panel")] and not app.session(111).pending,
+              "Patch again: one Home panel, nothing pending")
+        check(not [a for a in answers() if a[1]], "Patch again answers without an alert")
+
+        # ----- with add-ons on a staging job, Patch again asks first -----
+        calls.clear()
+        cached(ids["ipa"], make_ipa("Again"))
+        cached(ids["deb"], b"deb")
+        cached(ids["plist"], plistlib.dumps({"K": 1}))
+        await feed(cb(111, data, panel))
+        conf = btn("Yes, replace")
+        check(conf == f"{ui.tag_of(nj.id)}:ra!" and staging()[0].id == nj.id,
+              "Patch again over a job with add-ons asks to confirm, the job is kept")
+        await feed(cb(111, conf, nj.spec["panel"]))
+        check(await wait_for(lambda: staging() and staging()[0].id != nj.id
+                             and staging()[0].spec.get("files") == ["one.deb"], tries=200),
+              "confirming replaces the job with the recipe's setup")
+        await wait_for(lambda: not app.tasks, tries=200)
+        await feed(msg(111, "/cancel"))
+
+        # ----- the recipe survives a restart: a new App reads .recipes -----
+        app2 = App(Config.from_env())
+        app2.bot.session = FakeSession()
+        app2.poll = 0.05
+        r2 = app2.load_recipe(111)
+        check(r2 is not None and r2["job_id"] == job.id and r2["ipa"]["file_id"] == ids["ipa"],
+              "a new App instance reads the saved recipe")
+        cached(ids["ipa"], make_ipa("Again"))
+        cached(ids["deb"], b"deb")
+        cached(ids["plist"], plistlib.dumps({"K": 1}))
+        calls.clear()
+        await app2.dp.feed_update(app2.bot, cb(111, data, panel))
+        check(await wait_for(lambda: any("Same setup as last time" in t for t in texts()), tries=200),
+              "Patch again works after a restart")
+        await wait_for(lambda: not app2.tasks, tries=200)
+        await app2.dp.feed_update(app2.bot, msg(111, "/cancel"))
+        check(not staging(), "restored job discarded")
+
+        # ----- an older Done panel's button: only the latest job can be patched again -----
+        cached(ids["ipa"], make_ipa("Again"))
+        await feed(msg(111, document=doc("Again.ipa", file_id=ids["ipa"])))
+        j3 = staging()[0]
+        await feed(cb(111, f"{ui.tag_of(j3.id)}:go", j3.spec["panel"]))
+        j3.reload()
+        j3.set_status(jq.FAILED, error="boom", log=[], reason="failed", started=time.time() - 2,
+                      finished=time.time())
+        check(await wait_gone(j3.path, tries=200), "second job failed and cleaned up")
+        check(btn("Patch again") == f"{ui.tag_of(j3.id)}:ra", "a failed panel has the Patch again button")
+        calls.clear()
+        await feed(cb(111, data, panel))
+        ans = answers()
+        check(ans and ans[-1] == (ui.AGAIN_STALE_ALERT, True) and not staging(),
+              "an older Done panel's Patch again answers the only-latest alert")
+        check(of_type(EditMessageReplyMarkup), "the stale Patch again button is removed")
+        calls.clear()
+        await feed(cb(111, "abcdef:ra", panel))
+        check(answers() and answers()[-1] == (ui.AGAIN_STALE_ALERT, True), "an unknown tag gets the alert")
+
+        await more_patch_again_checks(app, feed, check, wait_gone, staging, ids, answers)
+
+        # ----- the janitor leaves .recipes alone and expires week-old recipes -----
+        rdir = os.path.join(JOBS, ".recipes")
+        stale = os.path.join(rdir, "222.json")
+        with open(stale, "w") as f:
+            f.write("{}")
+        week = time.time() - 8 * 86400
+        os.utime(stale, (week, week))
+        os.utime(rdir, (week, week))
+        jan = asyncio.create_task(app.janitor_loop())
+        await wait_gone(stale, tries=100)
+        jan.cancel()
+        try:
+            await jan
+        except asyncio.CancelledError:
+            pass
+        check(not os.path.exists(stale) and os.path.isfile(rpath),
+              "janitor expires a week-old recipe and keeps the fresh one and the folder")
+        check(janitor.sweep_jobs(JOBS, app.cfg.job_ttl, app.cfg.job_timeout) == 0 and os.path.isdir(rdir),
+              "sweep_jobs never removes the .recipes folder")
+        old_ok = time.time() - 6 * 86400
+        os.utime(rpath, (old_ok, old_ok))
+        check(janitor.sweep_recipes(JOBS) == 0 and os.path.isfile(rpath), "a 6-day-old recipe is kept")
+
+        # ----- an expired recipe is not used -----
+        rec = json.load(open(rpath, encoding="utf-8"))
+        rec["saved"] = time.time() - 8 * 86400
+        with open(rpath, "w", encoding="utf-8") as f:
+            json.dump(rec, f)
+        check(app.load_recipe(111) is None, "a recipe saved over 7 days ago is not used")
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(old_level)
+    out = logs.getvalue()
+    check("FILEID-SECRET" not in out and "file_id" not in out,
+          f"no file id in the logs ({len(out.splitlines())} log lines captured)")
+
+
+
+async def more_patch_again_checks(app, feed, check, wait_gone, staging, ids, answers):
+    """Patch again after a cancel, a double tap, work in flight, an unfetchable .ipa, a failed upload."""
+    rpath = os.path.join(JOBS, ".recipes", "111.json")
+
+    def recache():
+        cached(ids["ipa"], make_ipa("Again"))
+
+    async def settle():
+        await wait_for(lambda: not app.tasks, tries=200)
+
+    async def queue_and_finish(sent=True):
+        """Upload the recipe .ipa, Start it and let the worker 'finish' it. Returns (job, its tag)."""
+        recache()
+        await feed(msg(111, document=doc("Again.ipa", file_id=ids["ipa"])))
+        j = staging()[0]
+        await feed(cb(111, f"{ui.tag_of(j.id)}:go", j.spec["panel"]))
+        j.reload()
+        with open(j.p("out", "patched.ipa"), "wb") as f:
+            f.write(b"patched")
+        j.set_status(jq.DONE, result="out/patched.ipa", size=7, log=[], started=time.time() - 3,
+                     finished=time.time(), reason="ok")
+        check(await wait_gone(j.path, tries=200), "finished job delivered and cleaned up")
+        return j, ui.tag_of(j.id)
+
+    # ----- a cancel after Start keeps Patch again working (the cancelled panel carries it) -----
+    recache()
+    last = json.load(open(rpath, encoding="utf-8"))
+    calls.clear()
+    await feed(cb(111, f"{ui.tag_of(last['job_id'])}:ra", 7))
+    await settle()
+    jj = staging()[0] if staging() else None
+    check(jj is not None and jj.spec.get("ipa") == "app.ipa", "Patch again from the latest failed panel")
+    await feed(cb(111, f"{ui.tag_of(jj.id)}:go", jj.spec["panel"]))
+    jj.reload()
+    check(jj.state == jq.QUEUED and json.load(open(rpath, encoding="utf-8"))["job_id"] == jj.id,
+          "starting it makes it the recipe")
+    calls.clear()
+    await feed(msg(111, "/cancel"))
+    check(await wait_gone(jj.path, tries=200), "the queued job is cancelled and cleaned up")
+    check(any("Cancelled" in t for t in texts()) and btn("Patch again") == f"{ui.tag_of(jj.id)}:ra",
+          "a job cancelled after Start shows Patch again on its Cancelled panel")
+    recache()
+    calls.clear()
+    await feed(cb(111, f"{ui.tag_of(jj.id)}:ra", 7))
+    check(await wait_for(lambda: any("Same setup as last time" in t for t in texts()), tries=200),
+          "the cancelled panel's Patch again restores the setup")
+    check(not [a for a in answers() if a[1]], "no stale alert after a cancel")
+    await settle()
+    await feed(msg(111, "/cancel"))
+    check(not staging(), "restored job discarded")
+
+    # ----- a double tap: the second press leaves the restore alone -----
+    tag = ui.tag_of(jj.id)
+    recache()
+    gate = gates[ids["ipa"]] = asyncio.Event()
+    calls.clear()
+    await feed(cb(111, f"{tag}:ra", 7))
+    await feed(cb(111, f"{tag}:ra", 7))
+    js = staging()
+    check(len(js) == 1 and not any("Cancelled" in t for t in texts()),
+          "double tap on Patch again: one staging job, nothing cancelled")
+    n_get = lambda: len([c for c in of_type(GetFile) if c.file_id == ids["ipa"]])  # noqa: E731
+    await wait_for(lambda: n_get() >= 1, tries=100)
+    await asyncio.sleep(0.2)
+    check(n_get() == 1, f"double tap on Patch again: the .ipa is fetched once ({n_get()})")
+    gate.set()
+    gates.pop(ids["ipa"], None)
+    await settle()
+    js = staging()
+    check(len(js) == 1 and js[0].spec.get("ipa") == "app.ipa"
+          and any("Same setup as last time" in t for t in texts()), "double tap: the restore finishes")
+    check(live_panels() == [js[0].spec.get("panel")], f"double tap leaves one live panel ({live_panels()})")
+    check(not app.restoring and not app.session(111).pending, "restore bookkeeping cleared")
+
+    # ----- an add-on still downloading counts as work: Patch again asks first -----
+    slow = "FILEID-SECRET-slowdeb"
+    cached(slow, b"deb")
+    gate = gates[slow] = asyncio.Event()
+    t = asyncio.create_task(feed(msg(111, document=doc("slow.deb", file_id=slow))))
+    await wait_for(lambda: app.session(111).pending, tries=100)
+    job = staging()[0]
+    calls.clear()
+    await feed(cb(111, f"{tag}:ra", 7))
+    check(btn("Yes, replace") == f"{ui.tag_of(job.id)}:ra!" and staging()[0].id == job.id
+          and not any("Cancelled" in t for t in texts()),
+          "Patch again over a job with an add-on in flight asks to confirm, the job is kept")
+    gate.set()
+    gates.pop(slow, None)
+    await t
+    check("slow.deb" in (staging()[0].spec.get("files") or []), "the in-flight add-on still lands")
+    await feed(msg(111, "/cancel"))
+
+    # ----- a job still receiving its .ipa: Patch again answers an alert and leaves it -----
+    other = "FILEID-SECRET-recv"
+    cached(other, make_ipa("Recv"))
+    gate = gates[other] = asyncio.Event()
+    t = asyncio.create_task(feed(msg(111, document=doc("Recv.ipa", file_id=other))))
+    await wait_for(lambda: staging(), tries=100)
+    job = staging()[0]
+    calls.clear()
+    await feed(cb(111, f"{tag}:ra", 7))
+    check(answers() and answers()[-1] == (ui.AGAIN_RECEIVING_ALERT, True) and staging()[0].id == job.id,
+          "Patch again while an .ipa is arriving: alert, the job is kept")
+    gate.set()
+    gates.pop(other, None)
+    await t
+    check(staging() and staging()[0].spec.get("ipa") == "app.ipa", "the arriving .ipa lands")
+    await feed(msg(111, "/cancel"))
+
+    # ----- the recipe's .ipa can't be fetched again: no job is left, the panel says so -----
+    for how in ("telegram error", "file gone"):
+        if how == "telegram error":
+            recache()
+            bad_files.add(ids["ipa"])
+        else:
+            p = paths.get(ids["ipa"])
+            if p and os.path.exists(p):
+                os.remove(p)
+        calls.clear()
+        await feed(cb(111, f"{tag}:ra", 7))
+        await settle()
+        bad_files.discard(ids["ipa"])
+        check(not staging() and not app.session(111).pending and not app.restoring,
+              f"unfetchable .ipa ({how}): no staging job, nothing pending")
+        check(any("Couldn't receive" in t for t in texts()), f"unfetchable .ipa ({how}): the panel says so")
+        check(not any("Same setup" in t for t in texts()), f"unfetchable .ipa ({how}): no 'same setup' notice")
+
+    # ----- a result that can't be sent keeps the Patch again button -----
+    fail_send[0] = 1
+    calls.clear()
+    j, jtag = await queue_and_finish()
+    check(any("couldn't be sent" in t for t in texts()) and btn("Patch again") == f"{jtag}:ra",
+          "the 'couldn't be sent' panel has the Patch again button")
+    recache()
+    calls.clear()
+    await feed(cb(111, f"{jtag}:ra", 7))
+    check(await wait_for(lambda: any("Same setup as last time" in t for t in texts()), tries=200),
+          "Patch again works from the 'couldn't be sent' panel")
+    await settle()
+    await feed(msg(111, "/cancel"))
+
+    # ----- the last-resort message (no panel edit worked) keeps it too -----
+    tries = app.final_tries
+    app.final_tries = 0
+    try:
+        for sent in (True, False):
+            fail_send[0] = 0 if sent else 1
+            calls.clear()
+            j, jtag = await queue_and_finish()
+            last_msg = [c for c in of_type(SendMessage)][-1:]
+            want = ui.DONE_ABOVE if sent else ui.UPLOAD_FAILED
+            check(last_msg and last_msg[0].text == want and last_msg[0].reply_markup is not None
+                  and last_msg[0].reply_markup.inline_keyboard[0][0].callback_data == f"{jtag}:ra",
+                  f"the last-resort message ({'sent' if sent else 'not sent'}) has Patch again")
+    finally:
+        app.final_tries = tries
+        fail_send[0] = 0
 
 
 asyncio.run(main())

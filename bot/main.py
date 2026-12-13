@@ -13,6 +13,12 @@ that user's asyncio.Lock. The lock is never held across a download, the app-info
 thread or send_document. A global enqueue lock makes the queue checks and the
 switch to QUEUED one step.
 
+Shortcuts: a document that replies to an .ipa in the chat starts a job from that .ipa (no
+re-upload) and adds the document to it. Each queued job leaves a "recipe" (Telegram file ids of
+its .ipa and add-ons, plus its options) in <jobs>/.recipes/<uid>.json; the Patch again button on
+the last Done/Failed panel re-fetches those files into a new staging job. File ids are
+capabilities: they live in job.json and the recipe only, never in a log line or a notice.
+
 Progress is cosmetic: the .ipa download percentage comes from the size of the
 Bot API server's partial file, the upload shows elapsed time. Neither side task
 ever logs or shows a path under the Bot API dir (its folder name is the token),
@@ -23,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import logging
 import math
 import os
@@ -53,6 +60,7 @@ from common import plistcheck
 log = logging.getLogger("bot")
 
 INJECT_EXTS = (".deb", ".dylib", ".zip")
+ADDON_EXTS = INJECT_EXTS + (".cyan", ".plist", ".entitlements")  # what a reply to an .ipa may carry
 IMAGE_EXTS = (".png", ".jpg", ".jpeg")
 SAFE_NAME = re.compile(r"[^A-Za-z0-9._+\-]")
 GB = 1024 * MB
@@ -71,6 +79,10 @@ GONE = ("message to edit not found", "message can't be edited", "message_id_inva
 COMMANDS = (("start", "How it works and the limits"), ("status", "Bring your panel down here"),
             ("cancel", "Stop and delete your job"), ("help", "How it works and the limits"))
 APPINFO_TIMEOUT = 10
+RECIPES = janitor.RECIPES                 # <jobs>/.recipes/<uid>.json, one per user (the latest)
+RECIPE_TTL = janitor.RECIPE_TTL           # 7 days
+RECIPE_KINDS = ("files", "cyan", "icon", "plist", "entitlements")
+RECIPE_MAX_BYTES = 256 * 1024
 
 
 @dataclass
@@ -113,6 +125,8 @@ class App:
         # its folder name is the bot token.
         self.dl_dir = os.path.join(cfg.bot_api_dir, cfg.token, "temp")
         self.hold_until: dict[Any, float] = {}  # chat id -> end of a Telegram flood wait
+        self.tasks: set[asyncio.Task] = set()  # Patch again restores running in the background
+        self.restoring: set[str] = set()       # job ids a Patch again restore is still filling
         api = TelegramAPIServer.from_base(cfg.bot_api_url, is_local=True)
         self.bot = Bot(token=cfg.token, session=AiohttpSession(api=api),
                        default=DefaultBotProperties(parse_mode="HTML", link_preview_is_disabled=True))
@@ -591,6 +605,15 @@ class App:
         if low.endswith(".ipa"):
             await self.receive_ipa(m, doc.file_id, safe, size, ui.display_file_name(name))
             return
+        src = m.reply_to_message.document if m.reply_to_message is not None else None
+        if (src is not None and (src.file_name or "").lower().endswith(".ipa")
+                and low.endswith(ADDON_EXTS)):
+            # Reply to start: a tweak sent as a reply to an .ipa in this chat. A staging job keeps
+            # the user's work (the add-on goes to it); otherwise the replied .ipa starts a job first.
+            src_name = src.file_name or "app.ipa"
+            if not await self.receive_ipa(m, src.file_id, self.safe_name(src_name), src.file_size or 0,
+                                          ui.display_file_name(src_name), keep_staging=True):
+                return
         kind = self.upload_kind(uid, low)
         if kind is None:
             await self.react(m, "👎")
@@ -615,35 +638,64 @@ class App:
         return limit if size > limit else None
 
     async def receive_ipa(self, m: Message, file_id: str, safe: str, size: int,
-                          shown: Optional[str] = None) -> None:
+                          shown: Optional[str] = None, keep_staging: bool = False) -> bool:
         """safe: the ASCII-safe name, for notices. shown: the readable (Unicode) name kept as
-        ipa_name for the panel and the result's file name; the file on disk is always in/app.ipa."""
+        ipa_name for the panel and the result's file name; the file on disk is always in/app.ipa.
+
+        keep_staging (reply to start): an existing staging job is kept and nothing is downloaded.
+        Returns True when the user has a staging job with its .ipa (or a kept staging job).
+        """
         uid = m.from_user.id
+        if keep_staging and self.staging_job(uid) is not None:
+            return True  # the replied .ipa is not needed: the add-on goes to the current job
         if size > self.cfg.max_upload:
             await self.notify(m, ui.notice("too_big", name=safe, size=size, limit=self.cfg.max_upload))
-            return
+            return False
         if not self.disk_ok():
             await self.notify(m, ui.notice("low_disk", free_gb=self.free_gb()))
-            return
+            return False
         async with self.lock(uid):
-            s = self.session(uid)
             busy = self.user_active_job(uid) is not None
             if not busy:
-                old = self.staging_job(uid)
-                if old is not None:
-                    await self.discard(old, s)
-                job = jq.create(self.cfg.jobs_dir, uid, m.chat.id)
-                s.job_id, s.awaiting, s.view = job.id, None, "home"
-                job.spec.update(ipa_name=shown or safe, ipa_size=size)
-                job.save_spec()
-                await self.show(job, ui.View("receiving"))
+                if keep_staging and self.staging_job(uid) is not None:
+                    return True
+                job = await self.open_job(uid, m.chat.id, file_id, shown or safe, size)
         if busy:
             await self.reply(m, ui.ALREADY_BUSY)
-            return
+            return False
+        ok = await self.download_ipa(uid, job, file_id, safe, size)
+        await self.react(m, "👌" if ok else "👎")
+        return ok
 
+    async def open_job(self, uid: int, chat_id, ipa_file_id: str, ipa_name: str, size: int,
+                       options: Optional[dict] = None) -> jq.Job:
+        """Replace the user's staging job with a new one waiting for its .ipa. Caller holds the lock.
+
+        The .ipa's Telegram file id is kept in spec["sources"] (for Patch again), never logged.
+        """
+        s = self.session(uid)
+        old = self.staging_job(uid)
+        if old is not None:
+            await self.discard(old, s)
+        job = jq.create(self.cfg.jobs_dir, uid, chat_id)
+        s.job_id, s.awaiting, s.view = job.id, None, "home"
+        job.spec.update(ipa_name=ipa_name, ipa_size=size, sources={"app.ipa": ipa_file_id})
+        if options:
+            job.spec["options"] = opt.clean_options(options)
+        job.save_spec()
+        await self.show(job, ui.View("receiving"))
+        return job
+
+    async def download_ipa(self, uid: int, job: jq.Job, file_id: str, safe: str, size: int,
+                           show_home: bool = True) -> bool:
+        """Fetch the job's .ipa into in/app.ipa and read its app card.
+
+        Returns True when the job is still the user's staging job and has its .ipa. On a failed
+        download the job is deleted and its panel says so. show_home: bump the Home panel.
+        """
         path = job.p("in", "app.ipa")
         ok, info = True, None
-        job_id, chat = job.id, m.chat.id
+        job_id, chat = job.id, job.spec.get("chat_id")
         watch = (lambda before: self.watch_download(uid, job_id, chat, size, before)) if size > 0 else None
         try:
             dl, move, how = await self.fetch(file_id, path, watch)
@@ -661,9 +713,10 @@ class App:
                 info = None
 
         async with self.lock(uid):
+            s = self.session(uid)
             cur = self.staging_job(uid)
             if cur is None or cur.id != job.id:
-                return  # discarded or replaced while downloading
+                return False  # discarded or replaced while downloading
             if not ok:
                 mid = self.panel_id(cur)
                 if mid is not None:
@@ -672,18 +725,16 @@ class App:
                 cur.delete()
                 self.forget_panel(cur.id)
                 s.job_id, s.awaiting = None, None
-            else:
-                try:
-                    real_size = os.path.getsize(path)
-                except OSError:
-                    real_size = size
-                cur.spec.update(ipa="app.ipa", ipa_size=real_size, info=info)
-                cur.save_spec()
+                return False
+            try:
+                real_size = os.path.getsize(path)
+            except OSError:
+                real_size = size
+            cur.spec.update(ipa="app.ipa", ipa_size=real_size, info=info)
+            cur.save_spec()
+            if show_home:
                 await self.show(cur, ui.View("home"), bump=True)
-        if ok:
-            await self.react(m, "👌")
-        else:
-            await self.react(m, "👎")
+        return True
 
     @staticmethod
     def canonicalize(path: str) -> int:
@@ -737,17 +788,7 @@ class App:
             await self.react(m, "👎")
             return
 
-        error = None  # None, or a ui notice
-        keys = None
-        try:
-            await self.fetch(file_id, tmp)
-            if kind in ("plist", "entitlements"):
-                keys = await asyncio.to_thread(self.canonicalize, tmp)
-        except plistcheck.PlistError as e:
-            error = ui.notice("invalid", input=safe, reason=str(e))
-        except Exception as e:
-            log.warning("%s download failed: %s", kind, type(e).__name__)
-            error = ui.notice("recv_failed", name=safe)
+        error, keys = await self.download_addon(kind, file_id, safe, tmp)
 
         accepted = False
         async with self.lock(uid):
@@ -757,11 +798,7 @@ class App:
                 self.remove_quietly(tmp)
                 return  # discarded or replaced while downloading
             if error is None:
-                try:
-                    os.replace(tmp, job.p("in", target))
-                except OSError as e:
-                    log.warning("could not store %s: %s", kind, type(e).__name__)
-                    error = ui.notice("recv_failed", name=safe)
+                error = self.place_addon(job, kind, tmp, target, safe)
             self.remove_quietly(tmp)
             if error is not None:
                 code = CODE_OF.get(kind)
@@ -771,24 +808,8 @@ class App:
                     view = self.current_view(job, error)
                 await self.show(job, view)
             else:
+                note = self.store_addon(job, s, kind, target, file_id, keys)
                 spec = job.spec
-                if kind in ("files", "cyan"):
-                    spec.setdefault(kind, []).append(target)
-                    note = ui.notice("added", name=target, size=os.path.getsize(job.p("in", target)),
-                                     kind=KIND_LABEL.get(os.path.splitext(target)[1].lower(), "file"))
-                else:
-                    replaced = bool(spec.get(kind))
-                    spec[kind] = target
-                    verb = "replaced" if replaced else "added"
-                    if kind == "icon":
-                        note = ui.notice(verb, name=target, kind="icon",
-                                         size=os.path.getsize(job.p("in", target)))
-                    else:
-                        spec[KEYS_FIELD[kind]] = keys
-                        note = ui.notice(verb, what=CODE_OF[kind], keys=keys)
-                    if s.awaiting and s.awaiting == (job.id, CODE_OF[kind]):
-                        s.awaiting = None
-                job.save_spec()
                 accepted = True
                 if (s.awaiting and s.awaiting[0] == job.id) or not spec.get("ipa"):
                     view = self.current_view(job, note)  # keep a pending prompt (or Receiving) on screen
@@ -796,6 +817,60 @@ class App:
                     view = ui.View("home", notice=note)
                 await self.show(job, view, bump=True)
         await self.react(m, "👌" if accepted else "👎")
+
+    async def download_addon(self, kind: str, file_id: str, safe: str,
+                             tmp: str) -> tuple[Optional[ui.Html], Optional[int]]:
+        """Fetch an add-on into tmp (and check a plist). Returns (error notice or None, plist keys)."""
+        try:
+            await self.fetch(file_id, tmp)
+            if kind in ("plist", "entitlements"):
+                return None, await asyncio.to_thread(self.canonicalize, tmp)
+            return None, None
+        except plistcheck.PlistError as e:
+            return ui.notice("invalid", input=safe, reason=str(e)), None
+        except Exception as e:
+            log.warning("%s download failed: %s", kind, type(e).__name__)
+            return ui.notice("recv_failed", name=safe), None
+
+    @staticmethod
+    def place_addon(job: jq.Job, kind: str, tmp: str, target: str, safe: str) -> Optional[ui.Html]:
+        """Move a fetched add-on to in/<target>. Returns an error notice, or None."""
+        try:
+            os.replace(tmp, job.p("in", target))
+            return None
+        except OSError as e:
+            log.warning("could not store %s: %s", kind, type(e).__name__)
+            return ui.notice("recv_failed", name=safe)
+
+    def store_addon(self, job: jq.Job, s: Session, kind: str, target: str, file_id: str,
+                    keys: Optional[int]) -> ui.Html:
+        """Record an add-on already in in/<target> in the spec (with its file id, for Patch again).
+
+        Returns the 'added'/'replaced' notice. Caller holds the lock.
+        """
+        spec = job.spec
+        if kind in ("files", "cyan"):
+            spec.setdefault(kind, []).append(target)
+            note = ui.notice("added", name=target, size=os.path.getsize(job.p("in", target)),
+                             kind=KIND_LABEL.get(os.path.splitext(target)[1].lower(), "file"))
+        else:
+            replaced = bool(spec.get(kind))
+            spec[kind] = target
+            verb = "replaced" if replaced else "added"
+            if kind == "icon":
+                note = ui.notice(verb, name=target, kind="icon",
+                                 size=os.path.getsize(job.p("in", target)))
+            else:
+                spec[KEYS_FIELD[kind]] = keys
+                note = ui.notice(verb, what=CODE_OF[kind], keys=keys)
+            if s.awaiting and s.awaiting == (job.id, CODE_OF[kind]):
+                s.awaiting = None
+        sources = spec.get("sources")
+        if not isinstance(sources, dict):
+            sources = spec["sources"] = {}
+        sources[target] = file_id
+        job.save_spec()
+        return note
 
     async def on_text(self, m: Message) -> None:
         uid = m.from_user.id
@@ -857,6 +932,12 @@ class App:
         uid = q.from_user.id
         msg = q.message
         chat_id = msg.chat.id if msg is not None else uid
+        if verb == "ra":  # Patch again: its job is gone (done/failed); the tag names the user's recipe
+            answer = await self.patch_again(uid, tag, chat_id)
+            if answer == ui.AGAIN_STALE_ALERT and isinstance(msg, Message) and chat_id == uid:
+                await self.quietly(self.bot.edit_message_reply_markup(
+                    chat_id=chat_id, message_id=msg.message_id, reply_markup=None))
+            return (answer, True) if answer is not None else (None, False)
         async with self.lock(uid):
             job = self.resolve(uid, tag, chat_id)
             if job is not None:
@@ -954,6 +1035,16 @@ class App:
             await self.discard(job, s)
         elif verb == "go":
             return await self.start_job(s, job)
+        elif verb == "ra!":  # confirmed: replace this staging job with the last job's setup
+            uid = spec.get("user_id")
+            recipe = self.load_recipe(uid)
+            if recipe is None:
+                await self.show(job, ui.View("home"))
+                return ui.AGAIN_STALE_ALERT, True
+            if not self.disk_ok():
+                await self.show(job, ui.View("home", notice=ui.notice("low_disk", free_gb=self.free_gb())))
+                return None, False
+            await self.begin_again(uid, spec.get("chat_id"), recipe)
         return None, False
 
     async def start_job(self, s: Session, job: jq.Job) -> tuple[Optional[str], bool]:
@@ -975,6 +1066,8 @@ class App:
                 job.spec["options"] = opt.clean_options(job.spec.get("options") or {})
                 job.save_spec()
                 job.set_status(jq.QUEUED)
+        if not (busy or full or low):
+            self.save_recipe(uid, self.build_recipe(job))
         if busy:
             return ui.ALREADY_BUSY, True
         if full:
@@ -989,6 +1082,212 @@ class App:
         await self.show(job, ui.View("queued"))
         self.track(job.id)
         return None, False
+
+    # ---------- Patch again ----------
+
+    def recipe_path(self, uid: int) -> str:
+        return os.path.join(self.cfg.jobs_dir, RECIPES, f"{int(uid)}.json")
+
+    def build_recipe(self, job: jq.Job) -> Optional[dict]:
+        """What Patch again needs from a queued job: file ids of its .ipa and add-ons, its options.
+
+        Only files still in the spec count (removed or replaced ones are not in it any more).
+        None when the .ipa's file id is unknown.
+        """
+        spec = job.spec
+        src = spec.get("sources") if isinstance(spec.get("sources"), dict) else {}
+        ipa_id = src.get("app.ipa")
+        if not isinstance(ipa_id, str) or not ipa_id or spec.get("ipa") != "app.ipa":
+            return None
+        items = []
+        for kind in ("files", "cyan"):
+            for name in spec.get(kind) or []:
+                if self.safe_in_name(name) and isinstance(src.get(name), str) and src.get(name):
+                    items.append({"kind": kind, "name": name, "file_id": src[name]})
+        for kind, fixed in FIXED.items():
+            if spec.get(kind) == fixed and isinstance(src.get(fixed), str) and src.get(fixed):
+                items.append({"kind": kind, "name": fixed, "file_id": src[fixed]})
+        size = spec.get("ipa_size")
+        return {"user_id": spec.get("user_id"), "job_id": job.id, "saved": time.time(),
+                "ipa": {"file_id": ipa_id, "name": str(spec.get("ipa_name") or "app.ipa")[:256],
+                        "size": size if isinstance(size, int) and not isinstance(size, bool) else 0},
+                "options": opt.clean_options(spec.get("options") or {}), "items": items}
+
+    def save_recipe(self, uid: int, recipe: Optional[dict]) -> None:
+        """Keep one recipe per user (the latest): written atomically, mode 0600. None removes it."""
+        path = self.recipe_path(uid)
+        if recipe is None:
+            self.remove_quietly(path)
+            return
+        tmp = f"{path}.{secrets.token_hex(4)}.tmp"
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(recipe, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except (OSError, TypeError, ValueError) as e:
+            log.warning("could not save the Patch again recipe: %s", type(e).__name__)
+            self.remove_quietly(tmp)
+
+    def load_recipe(self, uid: int) -> Optional[dict]:
+        """The user's recipe if it is there, well-formed and under RECIPE_TTL old; else None."""
+        try:
+            with open(self.recipe_path(uid), encoding="utf-8") as f:
+                r = json.loads(f.read(RECIPE_MAX_BYTES + 1))
+        except (OSError, ValueError):
+            return None
+
+        def fid(x) -> bool:
+            return isinstance(x, str) and 0 < len(x) <= 512
+
+        try:
+            ipa, items, saved = r["ipa"], r["items"], float(r["saved"])
+            if (r.get("user_id") != uid or not jq.is_job_id(str(r.get("job_id")))
+                    or not 0 <= time.time() - saved < RECIPE_TTL
+                    or not isinstance(ipa, dict) or not fid(ipa.get("file_id"))
+                    or not isinstance(ipa.get("name"), str) or not isinstance(items, list)
+                    or len(items) > self.cfg.max_files + len(FIXED)):
+                return None
+            size = ipa.get("size")
+            size = size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else 0
+            clean, seen = [], set()
+            for it in items:
+                kind, name = it["kind"], it["name"]
+                if (kind not in RECIPE_KINDS or not fid(it.get("file_id")) or not self.safe_in_name(name)
+                        or name in seen or (kind in FIXED) != (name in RESERVED)
+                        or (kind in FIXED and name != FIXED[kind])):
+                    return None
+                seen.add(name)
+                clean.append({"kind": kind, "name": name, "file_id": it["file_id"]})
+            if sum(1 for it in clean if it["kind"] in ("files", "cyan")) > self.cfg.max_files:
+                return None
+            options = opt.clean_options(r.get("options") or {})
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None
+        return {"job_id": r["job_id"], "ipa": {"file_id": ipa["file_id"], "name": ipa["name"], "size": size},
+                "options": options, "items": clean}
+
+    @staticmethod
+    def n_addons(job: jq.Job) -> int:
+        spec = job.spec
+        return (len(spec.get("files") or []) + len(spec.get("cyan") or [])
+                + sum(1 for k in FIXED if spec.get(k)))
+
+    async def patch_again(self, uid: int, tag: str, chat_id) -> Optional[str]:
+        """The Patch again button of a finished job. Returns an alert text, or None."""
+        if chat_id != uid:
+            return ui.STALE_ALERT
+        async with self.lock(uid):
+            recipe = self.load_recipe(uid)
+            if recipe is None or ui.tag_of(recipe["job_id"]) != tag:
+                return ui.AGAIN_STALE_ALERT
+            if self.user_active_job(uid) is not None:
+                return ui.ALREADY_BUSY
+            old = self.staging_job(uid)
+            if not self.disk_ok():
+                note = ui.notice("low_disk", free_gb=self.free_gb())
+                if old is not None:
+                    await self.show(old, self.current_view(old, note), bump=True)
+                else:
+                    await self.quietly(self.bot.send_message(chat_id, note))
+                return None
+            if old is not None and old.id in self.restoring:
+                # A double tap (or a tap during the restore): that job already is this recipe.
+                await self.show(old, self.current_view(old), bump=True)
+                return None
+            if old is not None and not old.spec.get("ipa"):
+                return ui.AGAIN_RECEIVING_ALERT  # its .ipa is on the way; a confirm view can't stay up
+            if old is not None and (self.n_addons(old) > 0
+                                    or any(jid == old.id for jid, _ in self.session(uid).pending)):
+                await self.show(old, ui.View("again"), bump=True)  # confirm first: ra! replaces it
+                return None
+            await self.begin_again(uid, chat_id, recipe)
+        return None
+
+    async def begin_again(self, uid: int, chat_id, recipe: dict) -> None:
+        """Open a new staging job from a recipe and start re-fetching its files. Caller holds the lock."""
+        ipa = recipe["ipa"]
+        job = await self.open_job(uid, chat_id, ipa["file_id"], ipa["name"], ipa["size"],
+                                  options=recipe["options"])
+        s = self.session(uid)
+        for it in recipe["items"]:
+            s.pending[(job.id, it["name"])] = it["kind"]  # Start waits until they are all back
+        self.restoring.add(job.id)
+        task = asyncio.create_task(self.restore(uid, job, recipe))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def restore(self, uid: int, job: jq.Job, recipe: dict) -> None:
+        """Re-fetch the recipe's .ipa and add-ons into job, then show Home. Never auto-starts.
+
+        Files that can't be fetched any more are left out and named in the notice. The lock is
+        never held across a download.
+        """
+        s = self.session(uid)
+        missing = []
+        total, mine = len(recipe["items"]), None
+        try:
+            ipa = recipe["ipa"]
+            if not await self.download_ipa(uid, job, ipa["file_id"], self.safe_name(ipa["name"]),
+                                           ipa["size"], show_home=False):
+                return
+            for i, it in enumerate(recipe["items"]):
+                kind, name = it["kind"], it["name"]
+                async with self.lock(uid):  # say on Home which add-on is on its way
+                    cur = self.staging_job(uid)
+                    if cur is None or cur.id != job.id:
+                        return
+                    last = self.noticed.get(job.id)
+                    if (s.view == "home" and not (s.awaiting and s.awaiting[0] == job.id)
+                            and self.held(cur.spec.get("chat_id")) <= 0
+                            and (last is None or last == mine
+                                 or time.monotonic() - last >= self.notice_keep)):  # keep others' notices
+                        note = ui.notice("again_fetching", n=i + 1, total=total)
+                        if await self.show(cur, ui.View("home", notice=note)):
+                            mine = self.noticed.get(job.id)
+                tmp = job.p("in", f".upload-{secrets.token_hex(6)}")
+                error, keys = await self.download_addon(kind, it["file_id"], name, tmp)
+                async with self.lock(uid):
+                    s.pending.pop((job.id, name), None)
+                    cur = self.staging_job(uid)
+                    if cur is None or cur.id != job.id:
+                        self.remove_quietly(tmp)
+                        return  # discarded or replaced meanwhile
+                    if error is None:
+                        error = self.place_addon(cur, kind, tmp, name, name)
+                    self.remove_quietly(tmp)
+                    if error is None:
+                        self.store_addon(cur, s, kind, name, it["file_id"], keys)
+                    else:
+                        missing.append(name)
+            async with self.lock(uid):
+                cur = self.staging_job(uid)
+                if cur is None or cur.id != job.id:
+                    return
+                note = ui.notice("again")
+                if missing:
+                    note = ui.Html(f"{note}\n{ui.notice('again_missing', names=missing)}")
+                s.view = "home"
+                await self.show(cur, ui.View("home", notice=note), bump=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("Patch again failed: %s", type(e).__name__)
+            async with self.lock(uid):
+                cur = self.staging_job(uid)
+                if cur is not None and cur.id == job.id:
+                    for it in recipe["items"]:
+                        s.pending.pop((job.id, it["name"]), None)
+                    await self.show(cur, self.current_view(cur), bump=True)
+        finally:
+            self.restoring.discard(job.id)
+            for it in recipe["items"]:  # only the recipe's own: a file the user sent meanwhile stays
+                s.pending.pop((job.id, it["name"]), None)
+            if missing:
+                log.info("Patch again: %d file(s) could not be fetched again", len(missing))
 
     # ---------- job tracking ----------
 
@@ -1144,6 +1443,8 @@ class App:
         log.info("job %s: upload mb=%d up=%.1f ok=%s", job.id, mb, time.monotonic() - t0, sent)
         # Show the result on the panel. A failed edit is retried a few times; every wait happens
         # with the user lock released. As a last resort the result goes out as a plain message.
+        # Either way it keeps the Patch again button: this job's recipe is the user's latest.
+        again = ui.again_kb(ui.tag_of(job.id))
         for _ in range(self.final_tries):
             wait = self.held(chat)
             if wait > 0:
@@ -1152,7 +1453,7 @@ class App:
                 if sent:
                     shown = await self.show(job, ui.View("done"))
                 else:
-                    shown = await self.put(job, ui.UPLOAD_FAILED, None)
+                    shown = await self.put(job, ui.UPLOAD_FAILED, again)
                 if shown:
                     job.delete()
                     self.forget_panel(job.id)
@@ -1160,7 +1461,7 @@ class App:
             await asyncio.sleep(self.poll)
         async with self.lock(uid):
             text = ui.DONE_ABOVE if sent else ui.UPLOAD_FAILED  # posted after the document
-            await self.quietly(self.bot.send_message(chat, text))
+            await self.quietly(self.bot.send_message(chat, text, reply_markup=again))
             job.delete()
             self.forget_panel(job.id)
 
@@ -1174,8 +1475,10 @@ class App:
                                              keep=frozenset(self.tracked))
                 n2 = await asyncio.to_thread(janitor.sweep_bot_api_cache, self.cfg.bot_api_dir,
                                              self.cfg.job_ttl)
-                if n1 or n2:
-                    log.info("janitor removed %d job folder(s), %d cached file(s)", n1, n2)
+                n3 = await asyncio.to_thread(janitor.sweep_recipes, self.cfg.jobs_dir)
+                if n1 or n2 or n3:
+                    log.info("janitor removed %d job folder(s), %d cached file(s), %d recipe(s)",
+                             n1, n2, n3)
             except Exception:
                 log.exception("janitor failed")
             await asyncio.sleep(300)

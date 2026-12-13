@@ -55,7 +55,7 @@ def max_ctx(hostile: str = "", long_amp: bool = False) -> "ui.Ctx":
                   queue_pos=2, queue_total=3, now=1300.0, pending=False, plist_keys=512, ent_keys=40)
 
 
-VIEW_NAMES = ("home", "opts", "adv", "details", "files", "discard", "receiving", "queued", "running",
+VIEW_NAMES = ("home", "opts", "adv", "details", "files", "discard", "again", "receiving", "queued", "running",
               "cancelling", "kill", "uploading", "done", "failed", "cancelled")
 PROMPT_KEYS = ("n", "v", "b", "m", "k", "l", "x", "name", "min_os", "entitlements")
 
@@ -167,7 +167,7 @@ class Limits(unittest.TestCase):
         ctx = max_ctx()
         ctx.status["log"] = ["[!] <boom> encrypted"] + ["<" * 300] * 20
         text, kb = ui.render(ui.View("failed"), ctx)
-        self.assertIsNone(kb)
+        self.assertEqual(callbacks(kb), [f"{TAG}:ra"])
         self.assertLessEqual(len(text), ui.MAX_TEXT)
         self.assertIn("&lt;", text)
         self.assertIn("more</i>", text)
@@ -178,7 +178,7 @@ class Limits(unittest.TestCase):
 
     def test_no_keyboard_views(self):
         ctx = max_ctx()
-        for name in ("receiving", "uploading", "done", "failed", "cancelled", "cancelling"):
+        for name in ("receiving", "uploading", "cancelled", "cancelling"):
             self.assertIsNone(ui.render(ui.View(name), ctx)[1], name)
 
 
@@ -218,7 +218,7 @@ class Callbacks(unittest.TestCase):
                         self.assertIn(verb, ui.VERBS)
                         self.assertTrue(ui.valid_args(verb, args, n_items))
                         seen.add(verb)
-        self.assertTrue({"p", "t", "v", "u", "clr", "rm", "c", "go", "x", "x!", "k", "k!"} <= seen, seen)
+        self.assertTrue({"p", "t", "v", "u", "clr", "rm", "c", "go", "x", "x!", "k", "k!", "ra", "ra!"} <= seen, seen)
 
     def test_rm_binds_name(self):
         ctx = max_ctx()
@@ -334,7 +334,10 @@ class Escaping(unittest.TestCase):
                   ui.notice("dup", name=EVIL), ui.notice("limit", max_files=EVIL),
                   ui.notice("recv_failed", name=EVIL), ui.notice("queue_full"),
                   ui.notice("invalid", input=EVIL, reason=EVIL), ui.notice("low_disk", free_gb=EVIL),
-                  ui.notice("icon_hint")]
+                  ui.notice("icon_hint"), ui.notice("again"), ui.notice("again_missing", names=[EVIL] * 9),
+                  ui.notice("again_missing", names=EVIL), ui.notice("again_missing", names=None),
+                  ui.notice("again_fetching", n=EVIL, total=EVIL), ui.AGAIN_STALE_ALERT,
+                  ui.AGAIN_RECEIVING_ALERT]
         for reason in ("ok", "timeout", "too_big", "rejected", "encrypted", "failed", "cancelled",
                        "restarted", "oom", "???", None):
             texts.append(ui.hint(reason))
@@ -479,7 +482,7 @@ class Content(unittest.TestCase):
                 ctx.status["error"] = "UNIQUE-ERROR" + hostile
                 text, kb = ui.render(ui.View("failed"), ctx)
                 with self.subTest(reason=reason, hostile=bool(hostile)):
-                    self.assertIsNone(kb)
+                    self.assertEqual(callbacks(kb), [f"{TAG}:ra"])
                     check_html(self, text, str(reason))
                     self.assertIn("❌ <b>Patching failed</b> — ", text)
                     self.assertLessEqual(text.count("UNIQUE-ERROR"), 1)
@@ -492,7 +495,7 @@ class Content(unittest.TestCase):
         ctx = max_ctx()
         ctx.status.update(reason="restarted", log=[])
         text, _ = ui.render(ui.View("failed"), ctx)
-        self.assertEqual(text.count("Send the .ipa again"), 1)
+        self.assertEqual(text.lower().count("send the .ipa again"), 1)  # the hint is in the footer
         ctx.status["reason"] = "oom"
         text, _ = ui.render(ui.View("failed"), ctx)
         self.assertIn("Thin to arm64", text)
@@ -619,6 +622,8 @@ class Content(unittest.TestCase):
         self.assertIn("private iOS app patcher", t)
         self.assertIn("Upload: 1.5 GB per file", t)
         self.assertIn("Unpacked app: 4 GB", t)
+        self.assertIn("↩️ Reply to an .ipa in this chat with a tweak to patch it again.", t)
+        self.assertIn("🔁 Tap Patch again on a finished job to reuse its app, tweaks and options.", t)
         t = ui.welcome({"max_upload_mb": 512, "max_unpacked_mb": 1024})
         self.assertIn("Upload: 512 MB per file", t)
         self.assertIn("Unpacked app: 1 GB", t)
@@ -629,6 +634,114 @@ class Content(unittest.TestCase):
         t = ui.welcome({"max_upload_mb": 2048, "max_unpacked_mb": 1023})
         self.assertIn("Upload: 2 GB per file", t)
         self.assertIn("Unpacked app: 1023 MB", t)
+
+
+@unittest.skipUnless(HAVE_AIOGRAM, "aiogram is not installed")
+class PatchAgain(unittest.TestCase):
+    def test_done_has_the_button(self):
+        for hostile in ("", EVIL):
+            ctx = max_ctx(hostile)
+            ctx.status.update(state="done", reason="ok")
+            text, kb = ui.render(ui.View("done"), ctx)
+            self.assertEqual([[b.text for b in row] for row in kb.inline_keyboard], [["🔁 Patch again"]])
+            self.assertEqual(callbacks(kb), [f"{TAG}:ra"])
+            self.assertIn("<b>Done</b>", text)
+
+    def test_failed_has_the_button_except_rejected(self):
+        for reason in ("encrypted", "timeout", "too_big", "oom", "restarted", "nothing_injected", "failed",
+                       "weird", None, 5):
+            ctx = max_ctx()
+            ctx.status["reason"] = reason
+            with self.subTest(reason=reason):
+                self.assertEqual(callbacks(ui.render(ui.View("failed"), ctx)[1]), [f"{TAG}:ra"])
+        ctx = max_ctx()
+        ctx.status["reason"] = "rejected"
+        self.assertIsNone(ui.render(ui.View("failed"), ctx)[1])
+
+    def test_callbacks_fit_and_parse(self):
+        for verb in ("ra", "ra!"):
+            data = f"{TAG}:{verb}"
+            self.assertLessEqual(len(data.encode("utf-8")), 64)
+            self.assertEqual(ui.parse_cb(data), (TAG, verb, []))
+            self.assertTrue(ui.valid_args(verb, [], 0))
+            self.assertFalse(ui.valid_args(verb, ["1"], 5))
+        for bad in (f"{TAG}:ra:1", f"{TAG}:ra:h", f"{TAG}:ra!!", f"{TAG}:raa", "ra", f"{TAG.upper()}:ra"):
+            with self.subTest(data=bad):
+                self.assertIsNone(ui.parse_cb(bad))
+
+    def test_confirm_view(self):
+        ctx = max_ctx()
+        text, kb = ui.render(ui.View("again"), ctx)
+        self.assertIn("20 add-ons", text)
+        self.assertEqual(callbacks(kb), [f"{TAG}:ra!", f"{TAG}:p:h"])
+        check_html(self, text, "again")
+        ctx = ui.Ctx(job_id=JOB_ID, spec={"ipa": "app.ipa", "ipa_name": "Foo.ipa"})
+        text, _ = ui.render(ui.View("again"), ctx)
+        self.assertIn("<code>Foo.ipa</code>)", text)
+
+    def test_notices(self):
+        self.assertEqual(ui.notice("again"),
+                         "🔁 <i>Same setup as last time — add, remove or swap tweaks, then tap Start.</i>")
+        t = ui.notice("again_missing", names=["a.deb"])
+        self.assertIn("<code>a.deb</code>", t)
+        self.assertIn("send it again", t)
+        t = ui.notice("again_missing", names=[f"t{i}.dylib" for i in range(8)])
+        self.assertIn("<code>t4.dylib</code> and 3 more", t)
+        self.assertNotIn("t5.dylib", t)
+        self.assertIn("send them again", t)
+        t = ui.notice("again_missing", names=[EVIL])
+        check_html(self, t, "again_missing")
+        ctx = max_ctx()
+        home, _ = ui.render(ui.View("home", notice=ui.notice("again")), ctx)
+        self.assertTrue(home.startswith("🔁 <i>Same setup"))
+
+    def test_failed_footer_points_at_the_button(self):
+        for reason in ("encrypted", "timeout", "oom", "restarted", "nothing_injected", "failed", None):
+            for log in ([], ["[!] something broke"]):
+                ctx = max_ctx()
+                ctx.status.update(reason=reason, log=log)
+                text, kb = ui.render(ui.View("failed"), ctx)
+                with self.subTest(reason=reason, log=bool(log)):
+                    self.assertTrue(text.endswith(
+                        "<i>Files deleted. Tap 🔁 Patch again to retry, or send the .ipa again.</i>"))
+                    self.assertEqual(callbacks(kb), [f"{TAG}:ra"])
+        ctx = max_ctx()
+        ctx.status.update(reason="rejected", log=["[!] bad file"])
+        text, kb = ui.render(ui.View("failed"), ctx)
+        self.assertTrue(text.endswith("<i>Files deleted. Send the .ipa again to retry.</i>"))
+        self.assertNotIn("Patch again", text)
+        self.assertIsNone(kb)
+
+    def test_cancelled_after_start_keeps_the_button(self):
+        for state in ("queued", "running", "cancelled"):
+            ctx = max_ctx()
+            ctx.status = {"state": state}
+            with self.subTest(state=state):
+                self.assertEqual(callbacks(ui.render(ui.View("cancelled"), ctx)[1]), [f"{TAG}:ra"])
+        for state in ("staging", "failed", None):  # a discarded staging job has no recipe of its own
+            ctx = max_ctx()
+            ctx.status = {"state": state}
+            with self.subTest(state=state):
+                self.assertIsNone(ui.render(ui.View("cancelled"), ctx)[1])
+
+    def test_again_kb(self):
+        kb = ui.again_kb(TAG)
+        self.assertEqual([[b.text for b in row] for row in kb.inline_keyboard], [["🔁 Patch again"]])
+        self.assertEqual(callbacks(kb), [f"{TAG}:ra"])
+        self.assertLessEqual(len(kb.inline_keyboard[0][0].callback_data.encode("utf-8")), 64)
+
+    def test_fetching_notice(self):
+        t = ui.notice("again_fetching", n=2, total=5)
+        self.assertEqual(t, "🔁 <i>Fetching your add-ons again (2 of 5)…</i>")
+        self.assertNotIn("Same setup", t)
+
+    def test_stale_alert_is_plain_and_short(self):
+        a = ui.AGAIN_STALE_ALERT
+        self.assertLessEqual(len(a), 200)
+        self.assertNotIn("<", a)
+        self.assertIn("Only the latest job can be patched again", a)
+        self.assertLessEqual(len(ui.AGAIN_RECEIVING_ALERT), 200)
+        self.assertNotIn("<", ui.AGAIN_RECEIVING_ALERT)
 
 
 def progress_ctx(hostile: str = "", stage: str = "patch", progress=None) -> "ui.Ctx":
