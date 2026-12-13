@@ -3,8 +3,10 @@ FROM python:3.13.18-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f72
 
 # cyan needs `ar` (binutils) and `tar`; `zip`/`unzip` are optional but handle odd file names better.
 # libllvm14: cyan's bundled aarch64 `lipo` links against libLLVM-14.so.1 (without it -q/thin fails).
+# xz-utils, zstd, bzip2: tar needs them for .deb data members compressed as .xz/.lzma, .zst or .bz2.
+# Without them cyan silently injected nothing from such .debs (found 2026-12-13 with a real .lzma tweak).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends binutils unzip zip libllvm14 \
+ && apt-get install -y --no-install-recommends binutils unzip zip libllvm14 xz-utils zstd bzip2 \
  && rm -rf /var/lib/apt/lists/*
 
 # LIEF 0.15.1 is required on aarch64: newer LIEF produces broken IPAs (pyzule-rw issue #13).
@@ -30,6 +32,7 @@ RUN T=/opt/cyan/cyan/tools/Linux/aarch64 \
  && python -c "import lief, PIL; assert lief.parse('/opt/cyan/cyan/extras/Cephei.framework/Cephei') is not None" \
  && $T/lipo -info /opt/cyan/cyan/extras/Cephei.framework/Cephei \
  && $T/otool -l /opt/cyan/cyan/extras/Cephei.framework/Cephei > /dev/null \
+ && xz --version > /dev/null && zstd --version > /dev/null && command -v bzip2 > /dev/null \
  && cyan --version
 
 COPY common /app/common

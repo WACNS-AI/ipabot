@@ -55,8 +55,9 @@ def make_ipa(path: str) -> None:
         z.writestr("Payload/Test.app/Watch/W.app/Info.plist", plistlib.dumps({"CFBundleExecutable": "W"}))
 
 
-def make_deb(path: str) -> None:
-    """A minimal rootless-style .deb holding one tweak dylib."""
+def make_deb(path: str, comp: str = "gz", dylib_name: str = "DebTweak.dylib") -> None:
+    """A minimal rootless-style .deb holding one tweak dylib; data.tar compressed as `comp`
+    (gz, xz, bz2, lzma or zst). dylib_name=None makes a .deb with nothing injectable."""
     work = path + ".d"
     os.makedirs(work, exist_ok=True)
 
@@ -74,7 +75,34 @@ def make_deb(path: str) -> None:
     ctrl = tgz("control.tar.gz", {"./control": b"Package: com.example.tweak\nVersion: 1.0\nArchitecture: iphoneos-arm64\n"})
     with open(DYLIB, "rb") as f:
         dylib = f.read()
-    data = tgz("data.tar.gz", {"./var/jb/Library/MobileSubstrate/DynamicLibraries/DebTweak.dylib": dylib})
+    members = ({f"./var/jb/Library/MobileSubstrate/DynamicLibraries/{dylib_name}": dylib} if dylib_name
+               else {"./var/jb/usr/share/doc/readme.txt": b"nothing to inject"})
+    raw_tar = io.BytesIO()
+    with tarfile.open(fileobj=raw_tar, mode="w") as t:
+        for arc, blob in members.items():
+            ti = tarfile.TarInfo(arc)
+            ti.size = len(blob)
+            t.addfile(ti, io.BytesIO(blob))
+    raw = raw_tar.getvalue()
+    data = os.path.join(work, f"data.tar.{comp}")
+    if comp == "gz":
+        import gzip
+        blob = gzip.compress(raw)
+    elif comp == "xz":
+        import lzma
+        blob = lzma.compress(raw, format=lzma.FORMAT_XZ)
+    elif comp == "lzma":
+        import lzma
+        blob = lzma.compress(raw, format=lzma.FORMAT_ALONE)
+    elif comp == "bz2":
+        import bz2
+        blob = bz2.compress(raw)
+    elif comp == "zst":
+        blob = subprocess.run(["zstd", "-q", "-c"], input=raw, capture_output=True, check=True).stdout
+    else:
+        raise ValueError(comp)
+    with open(data, "wb") as f:
+        f.write(blob)
     subprocess.run(["ar", "rc", path, os.path.join(work, "debian-binary"), ctrl, data], check=True)
     shutil.rmtree(work)
 
@@ -172,6 +200,29 @@ def main() -> None:
     if z:
         check(any(n.endswith("/DebTweak.dylib") for n in z.namelist()), "dylib from the .deb copied")
         check(any(lib.endswith("DebTweak.dylib") for lib in load_commands(z)), "load command from the .deb inserted")
+
+    for comp in ("xz", "lzma", "zst", "bz2"):
+        print(f"== job 2-{comp}: .deb with data.tar.{comp}", flush=True)
+        job = new_job(options={})
+        make_deb(job.p("in", f"tweak-{comp}.deb"), comp=comp, dylib_name=f"Tweak{comp.upper()}.dylib")
+        job.spec["files"] = [f"tweak-{comp}.deb"]
+        job.save_spec()
+        run.process(job)
+        state, z = result(job, f"job 2-{comp}")
+        check(state == jq.DONE and z is not None, f"job 2-{comp} done with an .ipa")
+        if z:
+            check(any(lib.endswith(f"Tweak{comp.upper()}.dylib") for lib in load_commands(z)),
+                  f"load command from the data.tar.{comp} .deb inserted")
+
+    print("== job 2-empty: .deb with nothing to inject fails clearly", flush=True)
+    job = new_job(options={})
+    make_deb(job.p("in", "empty.deb"), comp="gz", dylib_name=None)
+    job.spec["files"] = ["empty.deb"]
+    job.save_spec()
+    run.process(job)
+    job.reload()
+    check(job.state == jq.FAILED and job.status.get("reason") == "nothing_injected",
+          "a .deb with nothing injectable fails with reason nothing_injected")
 
     print("== job 3: icon", flush=True)
     job = new_job(options={})
