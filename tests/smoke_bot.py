@@ -17,10 +17,10 @@ sys.path.insert(0, sys.argv[1] if len(sys.argv) > 1 else ".")
 
 from aiogram.client.session.base import BaseSession  # noqa: E402
 from aiogram.methods import (AnswerCallbackQuery, DeleteMessage, EditMessageReplyMarkup,  # noqa: E402
-                             EditMessageText, GetFile, SendChatAction, SendDocument, SendMessage,
+                             EditMessageText, GetFile, GetMe, SendChatAction, SendDocument, SendMessage,
                              SetMessageReaction, SetMyCommands)
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter  # noqa: E402
-from aiogram.types import File, Message, Update  # noqa: E402
+from aiogram.types import BotFullInfo, File, Message, Update  # noqa: E402
 
 from common import jobqueue as jq  # noqa: E402
 
@@ -51,6 +51,7 @@ edit_log = []      # (time.monotonic(), EditMessageText) for every edit attempt,
 sent_ids = {}      # id(SendMessage) -> the message id the fake API gave it (calls keeps them alive)
 bad_files = set()  # file ids the fake GetFile refuses with a Telegram error (a file gone from Telegram)
 fail_send = [0]    # make the next n SendDocument calls fail (a file too big for Telegram)
+BOT_USERNAME = "ipa_test_bot"
 
 
 class FakeSession(BaseSession):
@@ -87,6 +88,11 @@ class FakeSession(BaseSession):
             return Message.model_validate({"message_id": m_id, "date": int(time.time()),
                                            "chat": {"id": 111, "type": "private"},
                                            "text": getattr(method, "text", "") or ""}).as_(bot)
+        if isinstance(method, GetMe):
+            flags = {k: False for k, f in BotFullInfo.model_fields.items() if f.is_required()
+                     and f.annotation is bool}
+            return BotFullInfo(**{**flags, "id": 1, "is_bot": True, "first_name": "b",
+                                  "username": BOT_USERNAME})
         if isinstance(method, GetFile):
             if method.file_id in gates:
                 await gates[method.file_id].wait()
@@ -236,6 +242,7 @@ async def main():
     await app.set_commands()
     sc = of_type(SetMyCommands)
     check(len(sc) == 1 and sc[0].scope.chat_id == 111, "command menu set only for the allowed user")
+    check(sc and "library" in [c.command for c in sc[0].commands], "the command menu has /library")
 
     calls.clear()
     await feed(msg(111, document=doc("big.ipa", 5 * 1024**3)))
@@ -710,6 +717,7 @@ async def main():
     await progress_checks(app, feed, check, wait_gone, staging)
     await shortcut_checks(app, feed, check, wait_gone, staging)
     await small_batch_checks(app, feed, check, wait_gone, staging)
+    await command_checks(app, feed, check, wait_gone, staging)
 
     print("ALL PASS" if ok else "SOME FAILED")
     shutil.rmtree(TMP, ignore_errors=True)
@@ -1575,6 +1583,414 @@ async def small_batch_checks(app, feed, check, wait_gone, staging):
     out = logs.getvalue()
     check("FILEID-SECRET" not in out and "file_id" not in out,
           f"small batch: no file id in the logs ({len(out.splitlines())} log lines captured)")
+
+
+async def command_checks(app, feed, check, wait_gone, staging):
+    """Reply commands: library tweaks and options named in a message, the rename prompt, /library."""
+    app.wait_poll = 0.02
+    import logging
+    import re as _re
+    logs = io.StringIO()
+    handler = logging.StreamHandler(logs)
+    handler.setLevel(logging.DEBUG)
+    root = logging.getLogger()
+    old_level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    logging.getLogger("aiogram").setLevel(logging.WARNING)
+    app.poll = 0.05
+    ldir = os.path.join(JOBS, ".library")
+    lpath = os.path.join(ldir, "111.json")
+    macho = b"\xcf\xfa\xed\xfe" + b"\0" * 60
+    seen = []
+
+    def secret(name):
+        v = f"FILEID-SECRET-{name}-{os.urandom(4).hex()}"
+        seen.append(v)
+        return v
+
+    shown = []
+
+    def clear():
+        shown.append(" ".join(texts()) + " ".join(str(b.callback_data) + b.text for b in all_buttons()))
+        calls.clear()
+
+    def answers():
+        return [(a.text or "", a.show_alert) for a in of_type(AnswerCallbackQuery)]
+
+    def library():
+        try:
+            return json.load(open(lpath, encoding="utf-8"))["items"]
+        except (OSError, ValueError, KeyError):
+            return []
+
+    def mine(state):
+        return [j for j in jq.all_jobs(JOBS) if j.spec.get("user_id") == 111 and j.state == state]
+
+    async def cancel_all():
+        for j in mine(jq.QUEUED):
+            await feed(msg(111, "/cancel"))
+            check(await wait_gone(j.path, tries=200), "queued command job cancelled and cleaned up")
+        if staging():
+            await feed(msg(111, "/cancel"))
+
+    def reply_ipa(name="Cmd"):
+        recache()
+        fid = secret("ipa")
+        cached(fid, make_ipa(name))
+        return doc(f"{name}.ipa", file_id=fid)
+
+    lib_ids = {}
+
+    def recache():
+        """The fake GetFile moves the cached file into the job: put the library files back."""
+        for fid_, body_ in ((lib_ids.get("igg"), macho), (lib_ids.get("esp"), b"deb")):
+            if fid_:
+                cached(fid_, body_)
+
+    async def press(j, data):
+        await feed(cb(111, data, j.spec["panel"]))
+        j.reload()
+
+    try:
+        await cancel_all()
+        # ----- storage: an item saved before commands existed gets one on load, written back -----
+        igg_id, esp_id = secret("igg"), secret("esp")
+        lib_ids.update(igg=igg_id, esp=esp_id)
+        recache()
+        os.makedirs(ldir, exist_ok=True)
+        with open(lpath, "w", encoding="utf-8") as f:
+            json.dump({"user_id": 111, "items": [
+                {"id": "a1a1a1", "name": "iGameGod.dylib", "stored_name": "iGameGod.dylib", "kind": "files",
+                 "size": len(macho), "file_id": igg_id, "saved_at": time.time()},
+                {"id": "b2b2b2", "name": "esp_1.0_iphoneos-arm.deb", "stored_name": "esp_1.0_iphoneos-arm.deb",
+                 "kind": "files", "size": 3, "file_id": esp_id, "saved_at": time.time(), "cmd": "esp"},
+                {"id": "c3c3c3", "name": "thin.deb", "stored_name": "thin.deb", "kind": "files", "size": 3,
+                 "file_id": esp_id, "saved_at": time.time(), "cmd": "thin"}]}, f)
+        items = app.load_library(111)
+        check([it["cmd"] for it in items] == ["igg", "esp", "thin2"],
+              f"library commands: derived, kept, reserved one re-derived ({[it['cmd'] for it in items]})")
+        check([it.get("cmd") for it in library()] == ["igg", "esp", "thin2"], "the migration is written back")
+
+        # ----- /library: the listing -----
+        clear()
+        await feed(msg(111, "/library"))
+        t = texts()
+        check(t and "/igg" in t[-1] and "/esp" in t[-1] and "/thin" in t[-1] and "/randomid" in t[-1]
+              and "iGameGod.dylib" in t[-1] and ui.ulen(t[-1]) <= 4096, "/library lists library and option commands")
+        check(not staging(), "/library opens no job")
+
+        # ----- no job and no reply: the listing, nothing else -----
+        clear()
+        await feed(msg(111, "/igg /thin"))
+        t = texts()
+        check(t and "/igg" in t[-1] and "/nolimits" in t[-1] and not staging() and not mine(jq.QUEUED),
+              "commands with no job and no reply: the /library listing")
+
+        # ----- reply to an .ipa: a job with the library item and the option, started at once -----
+        clear()
+        await feed(msg(111, "/igg /thin", reply_doc=reply_ipa()))
+        q = mine(jq.QUEUED)
+        j = q[0] if q else None
+        check(len(q) == 1 and j.spec.get("files") == ["iGameGod.dylib"] and (j.spec.get("options") or {}).get("thin")
+              and "thin" in (j.spec.get("touched") or [])
+              and os.path.isfile(j.p("in", "iGameGod.dylib")) and not staging(),
+              "reply /igg /thin to an .ipa: the library item and Thin (set by the command), queued at once")
+        check(j is not None and j.spec.get("sources", {}).get("iGameGod.dylib") == igg_id,
+              "the library item's file id is the job's source")
+        check(any("Starting with" in x and "/igg" in x and "/thin" in x for x in texts()),
+              "the Queued panel names the commands it started with")
+        check(not app.session(111).pending, "nothing left pending after a command start")
+
+        # ----- with a queued job: the usual busy notice -----
+        clear()
+        await feed(msg(111, "/esp"))
+        check(any("already have a job" in x for x in texts()) and len(mine(jq.QUEUED)) == 1,
+              "commands with a queued job: 'already have a job'")
+        await cancel_all()
+
+        # ----- an unknown command: the job is made but not started; the notice names it -----
+        clear()
+        await feed(msg(111, "/igg /nope", reply_doc=reply_ipa()))
+        js = staging()
+        check(len(js) == 1 and js[0].spec.get("files") == ["iGameGod.dylib"] and not mine(jq.QUEUED),
+              "unknown command: job made with the known tweak, not started")
+        check(any("/nope" in x and "Not started" in x for x in texts()), "the notice names the unknown command")
+        await cancel_all()
+
+        # ----- a tweak that can't be fetched: not started -----
+        bad_files.add(igg_id)
+        clear()
+        await feed(msg(111, "/igg /thin", reply_doc=reply_ipa()))
+        bad_files.discard(igg_id)
+        js = staging()
+        check(len(js) == 1 and not js[0].spec.get("files") and not mine(jq.QUEUED)
+              and (js[0].spec.get("options") or {}).get("thin"),
+              "a library item that can't be fetched: options applied, not started")
+        check(any("Couldn't fetch" in x and "/igg" in x for x in texts()) and not app.session(111).pending,
+              "the fetch failure is named, nothing pending")
+        # ----- a staging job: commands go to it and it is not started -----
+        clear()
+        recache()
+        await feed(msg(111, "/igg\n/120hz"))
+        js = staging()
+        check(len(js) == 1 and js[0].spec.get("files") == ["iGameGod.dylib"]
+              and (js[0].spec.get("options") or {}).get("promotion") is True and not mine(jq.QUEUED),
+              "staging job + /igg /120hz: added and applied, not started")
+        check(any("Applied" in x and "/igg" in x for x in texts()), "the Applied notice names the commands")
+        await feed(msg(111, "/igg"))
+        check(staging() and staging()[0].spec.get("files") == ["iGameGod.dylib"],
+              "naming a tweak already in the job adds nothing")
+        await feed(msg(111, "/randomid"))
+        b = (staging()[0].spec.get("options") or {}).get("bundle_id") or ""
+        check(_re.fullmatch(r"com\.example\.demo\.[a-z0-9]{6}", b) is not None, f"/randomid sets a suffix ({b})")
+
+        # ----- the bot's own commands inside a command message: the same in any position -----
+        before = staging()[0].id
+        for text in ("/cancel /igg", "/igg /cancel", "/CANCEL /igg"):
+            clear()
+            await feed(msg(111, text))
+            check(staging() and staging()[0].id == before and not mine(jq.QUEUED)
+                  and any("/cancel" in x and "on its own" in x for x in texts()),
+                  f"{text!r}: the job is kept, the notice says /cancel goes alone")
+        for text in ("/library /igg", "/igg /library", "/status /go", "/help /go"):
+            clear()
+            await feed(msg(111, text))
+            check(staging() and staging()[0].id == before and not mine(jq.QUEUED)
+                  and any("on its own" in x for x in texts())
+                  and any("Not started" in x for x in texts()) == ("/go" in text),
+                  f"{text!r}: handled as commands, the bot's own command named as one to send alone")
+        clear()
+        await feed(msg(111, "/STATUS"))
+        check(staging() and staging()[0].id == before
+              and not any("on its own" in x or "don't know" in x for x in texts())
+              and any(isinstance(c, SendMessage) for c in calls), "/STATUS alone works like /status")
+        clear()
+        await feed(msg(111, "/START"))
+        check(any(x == ui.welcome(app.limits()) for x in texts()), "/START alone works like /start")
+
+        # ----- a reply to another .ipa while a job is set up: the commands go to that job -----
+        before = staging()[0].id
+        other = reply_ipa("Other")
+        clear()
+        await feed(msg(111, "/esp", reply_doc=other))
+        js = staging()
+        check(len(js) == 1 and js[0].id == before and "esp_1.0_iphoneos-arm.deb" in (js[0].spec.get("files") or [])
+              and not mine(jq.QUEUED) and not any(isinstance(c, GetFile) and c.file_id == other["file_id"]
+                                                  for c in calls),
+              "reply with a staging job: commands go to it, the replied .ipa is not fetched, not started")
+        j = js[0]
+        await press(j, f"{ui.tag_of(j.id)}:rm:{(j.spec.get('files') or []).index('esp_1.0_iphoneos-arm.deb')}:"
+                       f"{ui.h4('esp_1.0_iphoneos-arm.deb')}")
+
+        # ----- a value prompt is open: a command message still counts as commands -----
+        j = staging()[0]
+        await press(j, f"{ui.tag_of(j.id)}:v:n")
+        recache()
+        await feed(msg(111, "/esp"))
+        j.reload()
+        check("esp_1.0_iphoneos-arm.deb" in (j.spec.get("files") or []) and "name" not in (j.spec.get("options") or {}),
+              "with the name prompt open, /esp adds the tweak (not a new app name)")
+
+        # ----- the rename prompt -----
+        clear()
+        await press(j, f"{ui.tag_of(j.id)}:p:b")
+        check(any(b_.callback_data == f"{ui.tag_of(j.id)}:lc:a1a1a1" for b_ in all_buttons())
+              and any("/igg" in x for x in texts()), "library view shows each command and a rename button")
+        await press(j, f"{ui.tag_of(j.id)}:lc:a1a1a1")
+        check(any("Send the new command name" in x for x in texts()), "the rename prompt asks for the name")
+        for typed, want in (("/thin", "own commands"), ("esp", "already used"), ("x", "won't work")):
+            clear()
+            await feed(msg(111, typed))
+            check(any(want in x for x in texts()) and library()[0]["cmd"] == "igg",
+                  f"rename to {typed!r} refused ({want})")
+        clear()
+        await feed(msg(111, "/GG_2"))
+        check(library()[0]["cmd"] == "gg_2" and any("Renamed" in x for x in texts())
+              and app.session(111).awaiting is None, "a valid rename is saved and the prompt closes")
+        # ----- the rename prompt open: a message naming several commands runs them -----
+        await press(j, f"{ui.tag_of(j.id)}:lc:b2b2b2")
+        clear()
+        await feed(msg(111, "/gg_2 /noext"))
+        j.reload()
+        check((j.spec.get("options") or {}).get("remove_extensions") is True and library()[1]["cmd"] == "esp"
+              and app.session(111).awaiting is None and not any("won't work" in x for x in texts()),
+              "rename prompt open + '/gg_2 /noext': the commands run, no rename")
+        clear()
+        await press(j, f"{ui.tag_of(j.id)}:lc:dddddd")
+        check(answers() and answers()[-1] == (ui.LIB_STALE_ALERT, True), "renaming an unknown item: stale alert")
+
+        # ----- /go starts a staging job; the old name is unknown now -----
+        clear()
+        recache()
+        await feed(msg(111, "/gg_2 /go"))
+        check(len(mine(jq.QUEUED)) == 1 and not staging(), "/gg_2 /go starts the staging job")
+        await cancel_all()
+        clear()
+        await feed(msg(111, "/igg", reply_doc=reply_ipa()))
+        check(staging() and not mine(jq.QUEUED) and any("/igg" in x and "Not started" in x for x in texts()),
+              "the old command name is unknown after a rename")
+        clear()
+        await feed(msg(111, "/go"))
+        check(len(mine(jq.QUEUED)) == 1 and not staging() and not any("/?" in x for x in texts()),
+              "a bare /go starts the staging job (no empty command list on the panel)")
+        await cancel_all()
+
+        # ----- /go while the .ipa is still arriving: it starts once the .ipa is in -----
+        slow_ipa = secret("slowipa")
+        cached(slow_ipa, make_ipa("Slow"))
+        gate = gates[slow_ipa] = asyncio.Event()
+        recache()
+        up = asyncio.create_task(feed(msg(111, document=doc("Slow.ipa", file_id=slow_ipa))))
+        check(await wait_for(lambda: bool(staging())), "a slow .ipa opens a staging job")
+        clear()
+        go = asyncio.create_task(feed(msg(111, "/gg_2 /go")))
+        check(await wait_for(lambda: any("as soon as everything has arrived" in x for x in texts())),
+              "/gg_2 /go during the download: the panel says it starts once everything is in")
+        check(not mine(jq.QUEUED) and not go.done(), "not started before the .ipa is in")
+        gate.set()
+        await up
+        await go
+        gates.pop(slow_ipa, None)
+        q = mine(jq.QUEUED)
+        check(len(q) == 1 and q[0].spec.get("files") == ["iGameGod.dylib"] and not staging()
+              and not any("Not started" in x for x in texts()),
+              "/gg_2 /go during the download: started with the tweak once the .ipa arrived")
+        await cancel_all()
+
+        # ----- the same reply sent twice: one job, started once its tweak is in -----
+        recache()
+        dbl = reply_ipa("Twice")
+        g_ipa = gates[dbl["file_id"]] = asyncio.Event()
+        g_igg = gates[igg_id] = asyncio.Event()
+        clear()
+        first = asyncio.create_task(feed(msg(111, "/gg_2 /thin", reply_doc=dbl)))
+        check(await wait_for(lambda: bool(staging())), "first reply opened the job")
+        second = asyncio.create_task(feed(msg(111, "/gg_2 /thin", reply_doc=dbl)))
+        check(await wait_for(lambda: any(k[1] == "iGameGod.dylib" for k in app.session(111).pending)),
+              "second reply reserved the tweak for the same job")
+        g_ipa.set()
+        await asyncio.sleep(0.2)
+        check(not mine(jq.QUEUED), "not started while the tweak is still on its way")
+        g_igg.set()
+        await first
+        await second
+        gates.pop(dbl["file_id"], None)
+        gates.pop(igg_id, None)
+        q = mine(jq.QUEUED)
+        check(len(q) == 1 and q[0].spec.get("files") == ["iGameGod.dylib"] and not staging()
+              and not any("Already added" in x or "Not started" in x for x in texts())
+              and not app.session(111).pending,
+              "the same reply twice: one job with the tweak, started, no duplicate notice")
+        await cancel_all()
+
+        # ----- the same reply twice, and the other message's fetch fails: not started -----
+        recache()
+        dbl = reply_ipa("Lost")
+        g_ipa = gates[dbl["file_id"]] = asyncio.Event()
+        g_igg = gates[igg_id] = asyncio.Event()
+        clear()
+        first = asyncio.create_task(feed(msg(111, "/gg_2", reply_doc=dbl)))
+        check(await wait_for(lambda: bool(staging())), "first reply opened the job (lost tweak)")
+        second = asyncio.create_task(feed(msg(111, "/gg_2", reply_doc=dbl)))
+        check(await wait_for(lambda: any(k[1] == "iGameGod.dylib" for k in app.session(111).pending)),
+              "second reply reserved the tweak (lost tweak)")
+        g_ipa.set()
+        check(await wait_for(lambda: any("as soon as everything has arrived" in x for x in texts())),
+              "the first reply waits for the tweak on its way")
+        paths.pop(igg_id, None)  # the gated fetch now fails
+        g_igg.set()
+        await first
+        await second
+        gates.pop(dbl["file_id"], None)
+        gates.pop(igg_id, None)
+        last = texts()[-1] if texts() else ""
+        check(staging() and not mine(jq.QUEUED) and not staging()[0].spec.get("files")
+              and not app.session(111).pending
+              and any("Couldn't fetch" in x and "/gg_2" in x and "Not started" in x for x in texts()),
+              "the tweak the other message fetched failed: named, not started, nothing pending")
+        await cancel_all()
+        recache()
+
+        # ----- /go while the .ipa never arrives in time: 'still receiving', not 'fix the above' -----
+        from bot import main as bot_main
+        old_wait = bot_main.COMMANDS_WAIT_SEC
+        slow_ipa = secret("slowipa2")
+        cached(slow_ipa, make_ipa("Slow2"))
+        gate = gates[slow_ipa] = asyncio.Event()
+        up = asyncio.create_task(feed(msg(111, document=doc("Slow2.ipa", file_id=slow_ipa))))
+        check(await wait_for(lambda: bool(staging())), "a slow .ipa opens a staging job (timeout)")
+        bot_main.COMMANDS_WAIT_SEC = 0.1
+        try:
+            clear()
+            await feed(msg(111, "/noext /go"))
+        finally:
+            bot_main.COMMANDS_WAIT_SEC = old_wait
+        check(staging() and not mine(jq.QUEUED)
+              and any("Still receiving" in x for x in texts())
+              and not any("fix the above" in x or "Not started" in x for x in texts()),
+              "/go that waited too long: 'still receiving', not started, nothing to fix")
+        gate.set()
+        await up
+        gates.pop(slow_ipa, None)
+        await cancel_all()
+
+        # ----- the same reason for every tweak is said once -----
+        recache()
+        await feed(msg(111, document=doc("Disk.ipa", file_id=reply_ipa("Disk")["file_id"])))
+        check(staging() and staging()[0].spec.get("ipa"), "a staging job for the low-disk check")
+        app.disk_ok = lambda: False
+        try:
+            clear()
+            await feed(msg(111, "/gg_2 /esp"))
+        finally:
+            del app.disk_ok
+        last = texts()[-1] if texts() else ""
+        check(last.count("low on disk") == 1 and not staging()[0].spec.get("files"),
+              f"low disk for two tweaks: said once ({last.count('low on disk')})")
+        await cancel_all()
+        recache()
+
+        # ----- /name@botusername is accepted; another bot's name and mixed text are not commands -----
+        clear()
+        await feed(msg(111, f"/gg_2@{BOT_USERNAME} /thin", reply_doc=reply_ipa()))
+        check(len(mine(jq.QUEUED)) == 1, "/gg_2@botusername is accepted")
+        await cancel_all()
+        for text in ("/gg_2@other_bot", "/gg_2 please"):
+            clear()
+            await feed(msg(111, text, reply_doc=reply_ipa()))
+            check(not staging() and not mine(jq.QUEUED) and any("Nothing in progress" in x for x in texts()),
+                  f"{text!r} is not a command message")
+
+        # ----- /randomid without a readable bundle id: reported, not started -----
+        nz = secret("nozip")
+        cached(nz, b"not a zip")
+        clear()
+        await feed(msg(111, "/randomid", reply_doc=doc("Bad.ipa", file_id=nz)))
+        check(staging() and not mine(jq.QUEUED) and any("/randomid" in x and "bundle ID" in x for x in texts()),
+              "/randomid with no bundle id: reported, not started")
+        # ----- saving to the library derives a command -----
+        thin_id = secret("thin")
+        cached(thin_id, macho)
+        await feed(msg(111, document=doc("thin.dylib", file_id=thin_id)))
+        j = staging()[0]
+        names = (j.spec.get("files") or [])
+        await press(j, f"{ui.tag_of(j.id)}:sv:{names.index('thin.dylib')}:{ui.h4('thin.dylib')}")
+        got = [it.get("cmd") for it in library() if it["stored_name"] == "thin.dylib"]
+        check(got and got[0] not in ("thin",) and _re.fullmatch(r"thin\d+", got[0]),
+              f"a saved tweak named like an option gets a numbered command ({got})")
+        await cancel_all()
+
+        clear()
+        out = " ".join(shown)
+        check(not any(v in out for v in seen) and "FILEID-SECRET" not in out,
+              "no file id in any command reply, panel text or button")
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(old_level)
+    out = logs.getvalue()
+    check("FILEID-SECRET" not in out and "file_id" not in out,
+          f"commands: no file id in the logs ({len(out.splitlines())} log lines captured)")
 
 
 async def more_patch_again_checks(app, feed, check, wait_gone, staging, ids, answers):
