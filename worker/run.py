@@ -146,11 +146,13 @@ def _timings(marks: dict, end: float) -> dict:
 
 
 def run_tool(job: jq.Job, cmd: list[str], started: Optional[float] = None,
-             timings: Optional[dict] = None) -> tuple[str, list[str]]:
+             timings: Optional[dict] = None, seen: Optional[dict] = None) -> tuple[str, list[str]]:
     """Run cyan with a time limit and a disk-use watchdog. Returns (outcome, log tail).
 
     While it runs, the current stage goes into status.json (RUNNING, best effort);
-    seconds per stage are added to `timings` when a dict is given.
+    seconds per stage are added to `timings` when a dict is given. `seen["injected"]`
+    becomes True when any injection line appears anywhere in the output (the returned
+    tail keeps only the last LOG_TAIL lines, so it cannot answer that on its own).
     """
     env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -181,6 +183,8 @@ def run_tool(job: jq.Job, cmd: list[str], started: Optional[float] = None,
             if not line:
                 continue
             tail.append(line[:300])
+            if seen is not None and _INJECTED.match(line):
+                seen["injected"] = True
             stage = stage_of(line)
             if stage is None:
                 if "pack" in marks and "generated" not in marks \
@@ -279,10 +283,13 @@ def process(job: jq.Job) -> None:
             cmd, report = build_command_report(job)
         finally:
             timings["check"] = round(time.monotonic() - t0, 1)
-        outcome, tail = run_tool(job, cmd, started, timings)
+        seen: dict = {}
+        outcome, tail = run_tool(job, cmd, started, timings, seen)
         # cyan carries on when a .deb can't be unpacked (e.g. tar lacking a decompressor) or holds
         # nothing injectable, and then repacks the app unchanged. Never report that as a success.
-        if outcome == "ok" and expects_injection(job.spec) and not injected_any(tail):
+        # `seen` covers the whole output; the tail check only helps callers that replace run_tool.
+        if outcome == "ok" and expects_injection(job.spec) \
+                and not (seen.get("injected") or injected_any(tail)):
             outcome = "nothing_injected"
     except (safety.UnsafeInput, JobError) as e:
         outcome, tail = "rejected", [str(e)]

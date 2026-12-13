@@ -373,7 +373,7 @@ class WorkerStatusTest(_WorkerBase):
     def run_with(self, outcome, tail, write_out=False, timings=None):
         job = self.job()
 
-        def fake(j, cmd, started=None, tm=None):
+        def fake(j, cmd, started=None, tm=None, seen=None):
             if write_out:
                 with open(j.p("out", "patched.ipa"), "wb") as f:
                     f.write(b"ipa!")
@@ -398,7 +398,7 @@ class WorkerStatusTest(_WorkerBase):
         job.spec["files"] = list(files)
         job.save_spec()
 
-        def fake(j, cmd, started=None, tm=None):
+        def fake(j, cmd, started=None, tm=None, seen=None):
             with open(j.p("out", "patched.ipa"), "wb") as f:
                 f.write(b"ipa!")
             return "ok", list(tail)
@@ -616,6 +616,31 @@ class RealToolStageTest(_WorkerBase):
             f.write(f"#!{sys.executable}\n" + body)
         os.chmod(script, 0o755)
         return script
+
+    def test_injection_seen_beyond_the_log_tail(self):
+        # More than LOG_TAIL lines after the injection line: it falls out of the tail, but the job
+        # must still count as injected (review finding on PR #7).
+        n = self.run.LOG_TAIL + 5
+        script = self.fake_cyan(
+            "import sys\n"
+            "print('[*] extracting ipa..'); print('[*] extracted ipa')\n"
+            "print('[*] injected Tweak.dylib')\n"
+            f"for i in range({n}): print(f'[*] changed something {{i}}')\n"
+            "print('[*] generated ipa at out')\n"
+            "open(sys.argv[1], 'wb').write(b'ipa!')\n")
+        job = self.job()
+        self.put(job, "Tweak.dylib", b"\xcf\xfa\xed\xfe" + b"\0" * 60)
+        job.spec["files"] = ["Tweak.dylib"]
+        job.save_spec()
+        out = job.p("out", "patched.ipa")
+        real = self.run.build_command_report
+        with mock.patch.object(self.run, "build_command_report",
+                               lambda j: ([script, out], real(j)[1])):
+            self.run.process(job)
+        job.reload()
+        self.assertFalse(any("injected" in line for line in job.status.get("log", [])),
+                         "precondition: the injection line is no longer in the tail")
+        self.assertEqual(job.state, jq.DONE, job.status)
 
     def test_stages_and_timings(self):
         script = self.fake_cyan(FAKE_CYAN)
