@@ -43,7 +43,26 @@ ADVANCED_TOGGLES: dict[str, tuple[str, str]] = {
     "ignore_encrypted": ("--ignore-encrypted", "Ignore encryption check"),
 }
 
-# One-letter codes used in button callbacks.
+# Info.plist keys set by one tap (game settings): option key -> (plist key, value, button label).
+# Kept apart from TOGGLES, so the .cyan allow-list in worker.safety does not change. They are
+# not cyan flags: the worker writes them into the one plist it passes to cyan with -l, and the
+# user's own merge.plist wins over them key by key.
+PLIST_TOGGLES: dict[str, tuple[str, bool, str]] = {
+    "promotion": ("CADisableMinimumFrameDurationOnPhone", True, "120 Hz (ProMotion)"),
+    "game_mode": ("GCSupportsGameMode", True, "Game Mode"),
+    "full_screen": ("UIRequiresFullScreen", True, "iPad full screen"),
+    "no_liquid_glass": ("UIDesignRequiresCompatibility", True, "Liquid Glass off"),
+}
+
+# Callback codes for PLIST_TOGGLES, in display order (also in SHORT, so "t" callbacks accept them).
+PLIST_SHORT: dict[str, str] = {
+    "p": "promotion",
+    "gm": "game_mode",
+    "fs": "full_screen",
+    "lg": "no_liquid_glass",
+}
+
+# One-letter codes used in button callbacks (plus the PLIST_SHORT codes).
 SHORT: dict[str, str] = {
     "e": "remove_extensions",
     "g": "remove_encrypted",
@@ -53,6 +72,7 @@ SHORT: dict[str, str] = {
     "u": "remove_supported_devices",
     "d": "enable_documents",
     "i": "ignore_encrypted",
+    **PLIST_SHORT,
 }
 
 VALUE_CODES: dict[str, str] = {
@@ -101,6 +121,9 @@ def clean_options(raw: dict) -> dict:
         out.pop("remove_encrypted", None)  # -e already removes every extension
     if raw.get("ignore_encrypted") is True:
         out["ignore_encrypted"] = True
+    for key in PLIST_TOGGLES:
+        if raw.get(key) is True:
+            out[key] = True
     c = raw.get("compress")
     if isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= 9 and c != COMPRESS_DEFAULT:
         out["compress"] = c
@@ -135,8 +158,16 @@ def explain(key: str, value) -> Optional[str]:
     return "it isn't a known option"
 
 
+def plist_keys(options: dict) -> dict:
+    """Info.plist keys and values for the game settings that are on ({} when none is)."""
+    opts = clean_options(options)
+    return {pkey: value for key, (pkey, value, _) in PLIST_TOGGLES.items() if opts.get(key)}
+
+
 def option_args(options: dict) -> list[str]:
-    """Flags for already-cleaned options (values are passed as separate argv items)."""
+    """Flags for already-cleaned options (values are passed as separate argv items).
+
+    PLIST_TOGGLES add no flag here: the worker turns them into its -l plist (see plist_keys)."""
     opts = clean_options(options)
     args: list[str] = []
     for key, (flag, _) in TOGGLES.items():
@@ -162,6 +193,9 @@ def change_labels(options: dict) -> list[str]:
     for key, (_, label) in TOGGLES.items():
         if opts.get(key):
             labels.append(label)
+    for key, (_, _, label) in PLIST_TOGGLES.items():
+        if opts.get(key):
+            labels.append(label)
     if "compress" in opts:
         labels.append(f"Compression {opts['compress']}")
     for key, (_, label) in ADVANCED_TOGGLES.items():
@@ -177,6 +211,9 @@ def describe(options: dict) -> str:
         if key in opts:
             lines.append(f"{label}: {opts[key]}")
     for key, (_, label) in TOGGLES.items():
+        if opts.get(key):
+            lines.append(label)
+    for key, (_, _, label) in PLIST_TOGGLES.items():
         if opts.get(key):
             lines.append(label)
     return "\n".join(lines) if lines else "no changes selected"

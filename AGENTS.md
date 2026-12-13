@@ -15,14 +15,15 @@ for the full picture.
 
 | Path | What |
 |---|---|
-| `bot/main.py` | aiogram app: allow-list, uploads, the one-panel UI, queueing, delivery, reply to start, Patch again, janitor loop |
+| `bot/main.py` | aiogram app: allow-list, uploads, the one-panel UI, queueing, delivery (with the icon thumbnail), reply to start, Patch again, the tweak library, janitor loop |
 | `bot/ui.py` | every user-facing string and view (pure functions, no I/O) |
-| `bot/janitor.py` | deletes old job folders, week-old Patch again recipes and the Bot API cache |
+| `bot/janitor.py` | deletes old job folders, week-old Patch again recipes and the Bot API cache (never the tweak library) |
 | `bot/appinfo.py` | reads Info.plist out of the `.ipa` for the app card (display only) |
 | `common/jobqueue.py` | the file-based queue shared by bot and worker (`<job>/job.json`, `status.json`) |
 | `common/options.py`, `common/plistcheck.py` | option validation, plist checks (shared) |
 | `worker/run.py` | picks queued jobs, runs cyan with a watchdog, writes status, stages and timings |
 | `worker/safety.py` | checks every input before cyan runs |
+| `worker/thumb.py` | the app's icon as `out/thumb.jpg` (CgBI PNG decode in stdlib, Pillow for the JPEG); best effort, never fails a job |
 | `deploy/compose.yml`, `deploy/setup.sh` | what runs on the server, and the deploy script |
 | `tests/` | unit tests, `smoke_bot.py` (bot against a fake Bot API), `e2e_worker.py` (real worker image) |
 | `scripts/check.ps1`, `scripts/check.sh` | one-command local check |
@@ -85,8 +86,17 @@ Some worker tests are POSIX-only and skip on Windows; `tests/e2e_worker.py` runs
 - **.deb data members may be .lzma/.xz/.zst/.bz2:** the worker image needs `xz-utils`, `zstd` and
   `bzip2`, and a job that sent tweaks but injected nothing must fail (reason `nothing_injected`); the
   real case was iOSGods' official jailed iGameGod `.deb`.
-- **Telegram file ids are capabilities.** Reply to start and Patch again keep them in `job.json`
-  (`sources`) and `<jobs>/.recipes/<uid>.json` only; never log or show one. `sweep_jobs` must skip
-  `.recipes` (`sweep_recipes` expires it after 7 days), and Patch again's button handler works on
-  the recipe, because its job folder is already deleted when the button is pressed.
+- **Telegram file ids are capabilities.** Reply to start, Patch again and the tweak library keep
+  them in `job.json` (`sources`), `<jobs>/.recipes/<uid>.json` and `<jobs>/.library/<uid>.json`
+  only; never log or show one, and never put one in `ui.Ctx` or a callback (library items are
+  addressed by a random 6-hex id). `sweep_jobs` must skip `.recipes` (`sweep_recipes` expires it
+  after 7 days) and `.library` (never expired), and Patch again's button handler works on the
+  recipe, because its job folder is already deleted when the button is pressed.
+- **Thin by default:** adding a `.deb`/`.dylib`/`.zip` turns `thin` on unless its key is in
+  `spec["touched"]` (options the user set by button in this job); the recipe carries `touched`
+  (an older recipe without it counts Thin as set by hand, so Patch again keeps its Thin choice).
+- **Pillow exists only in the worker image.** Import `PIL` lazily inside the function that needs
+  it; tests that need it skip without it, and the pure-Python parts (CgBI decode, PNG chunks) are
+  tested with the stdlib only. CI's `worker-e2e` runs `tests/test_thumb.py` inside the worker image
+  with `IPABOT_REQUIRE_PIL=1` (so its Pillow tests can't skip there), then `tests/e2e_worker.py`.
 - **Windows consoles** default to cp1252: keep test labels ASCII, or set `PYTHONIOENCODING=utf-8`.

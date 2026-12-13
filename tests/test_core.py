@@ -318,6 +318,21 @@ class JanitorTest(unittest.TestCase):
         self.assertEqual(janitor.sweep_jobs(root, 3600, 600), 0)
         self.assertTrue(os.path.isfile(week_old))
 
+    def test_library_is_never_swept(self):
+        root = tempfile.mkdtemp()
+        ldir = os.path.join(root, janitor.LIBRARY)
+        os.makedirs(ldir)
+        saved = os.path.join(ldir, "1.json")
+        with open(saved, "w") as f:
+            f.write("{}")
+        long_ago = time.time() - 90 * 86400
+        for p in (saved, ldir):
+            os.utime(p, (long_ago, long_ago))
+        self.assertEqual(janitor.LIBRARY, ".library")
+        self.assertEqual(janitor.sweep_jobs(root, 3600, 600), 0)
+        self.assertEqual(janitor.sweep_recipes(root), 0)
+        self.assertTrue(os.path.isfile(saved))
+
     def test_recipes_expire_after_a_week(self):
         root = tempfile.mkdtemp()
         rdir = os.path.join(root, janitor.RECIPES)

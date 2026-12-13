@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import plistlib
 import re
 import signal
 import subprocess
@@ -20,7 +21,8 @@ from typing import Optional
 
 from common import jobqueue as jq
 from common import options as opt
-from worker import safety
+from common import plistcheck
+from worker import safety, thumb
 
 log = logging.getLogger("worker")
 
@@ -234,18 +236,54 @@ def build_command_report(job: jq.Job) -> tuple[list[str], safety.ZipReport]:
         cmd += ["-z", *cyans]
     if spec.get("icon"):
         cmd += ["-k", in_file(spec["icon"])]
+    game = opt.plist_keys(spec.get("options") or {})
     for key, fixed, flag in (("plist", "merge.plist", "-l"),
                              ("entitlements", "app.entitlements", "-x")):
         name = spec.get(key)
         if not name:
+            if flag == "-l" and game:
+                cmd += [flag, game_plist(job, game, None)]
             continue
         if name != fixed:
             raise JobError("bad input file name")
         path = in_file(name)
         safety.check_plist(path)
+        if flag == "-l" and game:
+            path = game_plist(job, game, path)
         cmd += [flag, path]
     cmd += opt.option_args(spec.get("options") or {})
     return cmd, report
+
+
+GAME_PLIST = "game-merge.plist"
+
+
+def game_plist(job: jq.Job, game: dict, user_plist: Optional[str]) -> str:
+    """Write the game settings, merged with the user's (already checked) merge.plist, to the job's
+    tmp folder and return its path: cyan takes one -l, and the user's own keys win.
+
+    Both inputs are already safe (the user's file passed check_plist, the game keys are fixed
+    bools), so the merged file is not checked again: the extra keys must not push a merge.plist
+    that passed on its own over a limit. It is written as a binary plist, which keeps every type
+    the user's file can hold (UIDs too) and stays about as small as the user's own file.
+    """
+    merged = dict(game)
+    if user_plist:
+        with open(user_plist, "rb") as f:
+            data = f.read(plistcheck.MAX_PLIST_BYTES + 1)
+        try:
+            merged.update(plistcheck.load_plist_dict(data))
+        except plistcheck.PlistError as e:
+            raise safety.UnsafeInput(f"{os.path.basename(user_plist)}: {e}")
+    os.makedirs(job.p("tmp"), mode=0o700, exist_ok=True)
+    path = job.p("tmp", GAME_PLIST)
+    try:
+        data = plistlib.dumps(merged, fmt=plistlib.FMT_BINARY, sort_keys=True)
+    except (TypeError, ValueError, OverflowError):
+        raise safety.UnsafeInput("merge.plist: it isn't a valid plist") from None
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
 
 
 def _timings(marks: dict, end: float) -> dict:
@@ -442,6 +480,7 @@ def process(job: jq.Job) -> None:
     if outcome == "ok" and os.path.isfile(out):
         size = os.path.getsize(out)
         sizes["out_mb"] = _mb(size)
+        add_thumbnail(job, out)
         job.set_status(jq.DONE, result="out/patched.ipa", size=size, log=tail,
                        started=started, finished=time.time(), reason="ok",
                        timings=timings, **sizes)
@@ -471,6 +510,23 @@ def process(job: jq.Job) -> None:
         if outcome == "ok":
             outcome = "failed"  # no .ipa: log it as the failure it is
     log.info("%s", _summary(job.id, outcome, sizes, timings, time.time() - started))
+
+
+THUMB = "thumb.jpg"
+THUMB_LIMIT = thumb.TIME_LIMIT
+
+
+def add_thumbnail(job: jq.Job, ipa: str) -> bool:
+    """out/thumb.jpg from the patched .ipa's icon, before DONE is written (the bot sends it with
+    the file when it exists). Best effort, time-boxed: it never fails the job."""
+    try:
+        made, why = thumb.make_thumb(ipa, job.p("out", THUMB), bool(job.spec.get("icon")),
+                                     THUMB_LIMIT)
+    except Exception as e:  # noqa: BLE001 - make_thumb does not raise; belt and braces
+        made, why = False, type(e).__name__
+    if not made:
+        log.info("job %s: no thumbnail (%s)", job.id, why)
+    return made
 
 
 def _summary(job_id: str, outcome: str, sizes: dict, timings: dict, total: float) -> str:

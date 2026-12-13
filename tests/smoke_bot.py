@@ -458,7 +458,7 @@ async def main():
     queued = [j for j in jq.all_jobs(JOBS) if j.state == jq.QUEUED]
     check(len(queued) == 1 and job.state == jq.QUEUED, "(e) one queued job")
     check(len(ans) == 2 and "Already queued" in (ans[1].text or ""), "(e) second press says Already queued")
-    check(job.spec["options"] == {"fakesign": True, "name": "Hello"},
+    check(job.spec["options"] == {"fakesign": True, "thin": True, "name": "Hello"},
           f"job queued with options {job.spec['options']}")
     # the only job in the queue is position 1: 'Next up' (later positions read 'Queued')
     check(any("Next up" in t for t in texts()), "panel shows Next up")
@@ -709,6 +709,7 @@ async def main():
 
     await progress_checks(app, feed, check, wait_gone, staging)
     await shortcut_checks(app, feed, check, wait_gone, staging)
+    await small_batch_checks(app, feed, check, wait_gone, staging)
 
     print("ALL PASS" if ok else "SOME FAILED")
     shutil.rmtree(TMP, ignore_errors=True)
@@ -1068,7 +1069,8 @@ async def shortcut_checks(app, feed, check, wait_gone, staging):
             rec = json.load(f)
         check(rec.get("job_id") == job.id and rec["ipa"]["file_id"] == ids["ipa"]
               and sorted(i["name"] for i in rec["items"]) == ["merge.plist", "one.deb", "two.dylib"]
-              and rec.get("options") == {"fakesign": True}, "the recipe holds the ipa, add-ons and options")
+              and rec.get("options") == {"fakesign": True, "thin": True},
+              "the recipe holds the ipa, add-ons and options (Thin on: it has tweaks)")
         panel = job.spec["panel"]
         calls.clear()
         with open(job.p("out", "patched.ipa"), "wb") as f:
@@ -1096,7 +1098,7 @@ async def shortcut_checks(app, feed, check, wait_gone, staging):
         nj = js[0] if js else None
         check(nj is not None and nj.id != job.id and nj.state == jq.STAGING and nj.spec.get("ipa") == "app.ipa"
               and nj.spec.get("files") == ["one.deb"] and nj.spec.get("plist") == "merge.plist"
-              and nj.spec.get("options") == {"fakesign": True} and nj.spec.get("plist_keys") == 1,
+              and nj.spec.get("options") == {"fakesign": True, "thin": True} and nj.spec.get("plist_keys") == 1,
               "Patch again: a new staging job with the same .ipa, add-ons and options (not queued)")
         check(nj is not None and os.path.isfile(nj.p("in", "one.deb")) and os.path.isfile(nj.p("in", "app.ipa")),
               "Patch again: the files are in the new job")
@@ -1140,6 +1142,32 @@ async def shortcut_checks(app, feed, check, wait_gone, staging):
         await wait_for(lambda: not app2.tasks, tries=200)
         await app2.dp.feed_update(app2.bot, msg(111, "/cancel"))
         check(not staging(), "restored job discarded")
+
+        # ----- a recipe from before "touched" existed: its Thin choice is kept -----
+        rec = json.load(open(rpath, encoding="utf-8"))
+        saved_rec = json.dumps(rec)
+        rec.pop("touched", None)
+        rec["options"] = {"fakesign": True}
+        with open(rpath, "w", encoding="utf-8") as f:
+            json.dump(rec, f)
+        r_old = app2.load_recipe(111)
+        check(r_old is not None and r_old["touched"] == ["thin"],
+              "an old-format recipe counts its options as set by the user")
+        cached(ids["ipa"], make_ipa("Again"))
+        cached(ids["deb"], b"deb")
+        cached(ids["plist"], plistlib.dumps({"K": 1}))
+        await app2.dp.feed_update(app2.bot, cb(111, data, panel))
+        check(await wait_for(lambda: staging() and staging()[0].spec.get("files") == ["one.deb"], tries=200),
+              "Patch again on an old-format recipe restores the tweak")
+        await wait_for(lambda: not app2.tasks, tries=200)
+        oj = staging()[0]
+        oj.reload()
+        check(oj.spec.get("options") == {"fakesign": True},
+              "Patch again on an old-format recipe leaves Thin off as it was")
+        await app2.dp.feed_update(app2.bot, msg(111, "/cancel"))
+        check(not staging(), "old-format restored job discarded")
+        with open(rpath, "w", encoding="utf-8") as f:
+            f.write(saved_rec)
 
         # ----- an older Done panel's button: only the latest job can be patched again -----
         cached(ids["ipa"], make_ipa("Again"))
@@ -1199,6 +1227,354 @@ async def shortcut_checks(app, feed, check, wait_gone, staging):
     check("FILEID-SECRET" not in out and "file_id" not in out,
           f"no file id in the logs ({len(out.splitlines())} log lines captured)")
 
+
+
+def all_buttons():
+    return [b for c in calls if isinstance(c, (SendMessage, EditMessageText)) and c.reply_markup is not None
+            for row in c.reply_markup.inline_keyboard for b in row]
+
+
+async def small_batch_checks(app, feed, check, wait_gone, staging):
+    """Thin by default with tweaks, the tweak library, the random bundle-id suffix, the thumbnail."""
+    import logging
+    from bot import janitor
+    logs = io.StringIO()
+    handler = logging.StreamHandler(logs)
+    handler.setLevel(logging.DEBUG)
+    root = logging.getLogger()
+    old_level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    logging.getLogger("aiogram").setLevel(logging.WARNING)
+    app.poll = 0.05
+    ldir = os.path.join(JOBS, ".library")
+    lpath = os.path.join(ldir, "111.json")
+    macho = b"\xcf\xfa\xed\xfe" + b"\0" * 60
+    secrets_seen = []
+
+    def secret(name):
+        v = f"FILEID-SECRET-{name}-{os.urandom(4).hex()}"
+        secrets_seen.append(v)
+        return v
+
+    shown_before = []
+
+    def clear():
+        shown_before.append(" ".join(texts()) + " ".join(str(b.callback_data) + b.text for b in all_buttons()))
+        calls.clear()
+
+    def answers():
+        return [(a.text or "", a.show_alert) for a in of_type(AnswerCallbackQuery)]
+
+    async def settle():
+        await wait_for(lambda: not app.tasks, tries=200)
+
+    async def new_job(name="Lib"):
+        fid = secret("ipa")
+        cached(fid, make_ipa(name))
+        await feed(msg(111, document=doc(f"{name}.ipa", file_id=fid)))
+        j = staging()[0]
+        return j, ui.tag_of(j.id)
+
+    async def press(j, data):
+        await feed(cb(111, data, j.spec["panel"]))
+        j.reload()
+
+    def library():
+        try:
+            return json.load(open(lpath, encoding="utf-8"))["items"]
+        except (OSError, ValueError, KeyError):
+            return []
+
+    try:
+        # ----- item 2: Thin turns on with a tweak, unless the user set it by hand -----
+        if os.path.exists(lpath):
+            os.remove(lpath)
+        job, tag = await new_job()
+        cyan_id = secret("cyan")
+        cached(cyan_id, b"{}")
+        await feed(msg(111, document=doc("o.cyan", file_id=cyan_id)))
+        job.reload()
+        check(not (job.spec.get("options") or {}).get("thin"), "a .cyan alone leaves Thin off")
+        await press(job, f"{tag}:p:o")
+        thin_btn = [b for b in all_buttons() if "Thin" in b.text]
+        check(thin_btn and "recommended" not in thin_btn[-1].text, "no Thin recommendation without tweaks")
+        deb1 = secret("deb1")
+        cached(deb1, b"deb")
+        await feed(msg(111, document=doc("one.deb", file_id=deb1)))
+        job.reload()
+        check((job.spec.get("options") or {}).get("thin") is True, "adding a .deb turns Thin on")
+        clear()
+        await press(job, f"{tag}:p:o")
+        thin_btn = [b for b in all_buttons() if "Thin" in b.text]
+        check(thin_btn and "recommended with tweaks" in thin_btn[-1].text and thin_btn[-1].text.startswith("\u2705"),
+              "Options: Thin is on and labelled recommended with tweaks")
+        await press(job, f"{tag}:t:q:0")
+        check(not (job.spec.get("options") or {}).get("thin") and "thin" in (job.spec.get("touched") or []),
+              "Thin turned off by hand is recorded in spec['touched']")
+        dy = secret("dy")
+        cached(dy, macho)
+        await feed(msg(111, document=doc("two.dylib", file_id=dy)))
+        job.reload()
+        check(not (job.spec.get("options") or {}).get("thin"), "a later tweak leaves a hand-set Thin off")
+        await press(job, f"{tag}:t:p:1")
+        check((job.spec.get("options") or {}).get("promotion") is True, "a game toggle (120 Hz) turns on")
+
+        # ----- item 3: save to the library -----
+        names = (job.spec.get("files") or []) + (job.spec.get("cyan") or [])
+        i = names.index("one.deb")
+        clear()
+        await press(job, f"{tag}:p:f")
+        check(btn("\U0001f4be") == f"{tag}:sv:{i}:{ui.h4('one.deb')}", "Add-ons view has a save button per add-on")
+        clear()
+        await press(job, f"{tag}:sv:{i}:ffff")
+        check(library() == [] and not any("Saved" in t or "Already in your library" in t for t in texts()),
+              "a save with a wrong name hash is ignored")
+        job.reload()
+        src_ok = dict(job.spec["sources"])
+        job.spec["sources"].pop("one.deb")
+        job.save_spec()
+        clear()
+        await press(job, f"{tag}:sv:{i}:{ui.h4('one.deb')}")
+        check(library() == [] and answers() and answers()[-1] == (ui.LIB_NO_SOURCE_ALERT, True),
+              "an add-on with no source file id: the send-it-again alert")
+        job.reload()
+        job.spec["sources"] = src_ok
+        job.save_spec()
+        real_write = app.write_private
+        app.write_private = lambda *a, **k: False
+        try:
+            clear()
+            await press(job, f"{tag}:sv:{i}:{ui.h4('one.deb')}")
+        finally:
+            app.write_private = real_write
+        check(library() == [] and answers() and answers()[-1] == (ui.LIB_SAVE_FAILED_ALERT, True),
+              "a library that can't be written: the save-failed alert")
+        await press(job, f"{tag}:sv:{i}:{ui.h4('one.deb')}")
+        items = library()
+        check(len(items) == 1 and items[0]["stored_name"] == "one.deb" and items[0]["file_id"] == deb1
+              and items[0]["kind"] == "files" and items[0]["size"] == 3, "save writes .library/111.json")
+        if hasattr(os, "getuid"):
+            check(os.stat(lpath).st_mode & 0o777 == 0o600, "the library file is mode 0600")
+        check(any("Saved" in t and "one.deb" in t for t in texts()), "save shows the Saved notice")
+        await press(job, f"{tag}:sv:{i}:{ui.h4('one.deb')}")
+        check(len(library()) == 1 and any("Already in your library" in t for t in texts()),
+              "saving the same file again changes nothing")
+        n_before = len(texts())
+        await press(job, f"{tag}:p:h")
+        check(btn("Library (1)") == f"{tag}:p:b", "Home shows the Library button with its count")
+        await press(job, f"{tag}:p:b")
+        iid = items[0]["id"]
+        check(btn("one.deb") == f"{tag}:lb:{iid}" and any(b.callback_data == f"{tag}:lr:{iid}" for b in all_buttons()),
+              "library view lists the item with add and remove buttons")
+        check(any("tweak" in t and "one.deb" in t for t in texts()[n_before:]), "library view shows the kind")
+
+        # ----- item 3: add from the library -----
+        await feed(msg(111, "/cancel"))
+        job, tag = await new_job("Lib2")
+        cached(deb1, b"deb")
+        clear()
+        await press(job, f"{tag}:p:b")
+        await press(job, f"{tag}:lb:{iid}")
+        await settle()
+        job.reload()
+        check(job.spec.get("files") == ["one.deb"] and os.path.isfile(job.p("in", "one.deb"))
+              and job.spec.get("sources", {}).get("one.deb") == deb1,
+              "adding from the library re-fetches the file into the job")
+        check((job.spec.get("options") or {}).get("thin") is True and not app.session(111).pending,
+              "a library tweak turns Thin on; nothing pending")
+        check(any("one.deb" in t and "Added" in t for t in texts()), "the added notice is shown")
+        cached(deb1, b"deb")
+        clear()
+        await press(job, f"{tag}:lb:{iid}")
+        await settle()
+        check(any("already" in t.lower() and "one.deb" in t for t in texts()) and job.spec.get("files") == ["one.deb"],
+              "adding a library item already in the job is refused as a duplicate")
+
+        # same name, another size: replaces the item
+        await feed(msg(111, "/cancel"))
+        job, tag = await new_job("Lib3")
+        deb2 = secret("deb2")
+        cached(deb2, b"deb-v2")
+        await feed(msg(111, document=doc("one.deb", file_id=deb2)))
+        job.reload()
+        await press(job, f"{tag}:sv:0:{ui.h4('one.deb')}")
+        items = library()
+        check(len(items) == 1 and items[0]["file_id"] == deb2 and items[0]["size"] == 6
+              and any("replaced the older one" in t for t in texts()), "same name, new size replaces the item")
+
+        # a failed fetch: the notice, nothing pending, Start usable
+        iid = items[0]["id"]
+        await press(job, f"{tag}:rm:0:{ui.h4('one.deb')}")
+        bad_files.add(deb2)
+        clear()
+        await press(job, f"{tag}:lb:{iid}")
+        await settle()
+        bad_files.discard(deb2)
+        job.reload()
+        check(any("from your library" in t and "one.deb" in t for t in texts()) and not job.spec.get("files")
+              and not app.session(111).pending and btn("Start") == f"{tag}:go",
+              "a library item that can't be fetched: notice, nothing pending, Start usable")
+
+        # stale, foreign and forged ids
+        clear()
+        await press(job, f"{tag}:lb:abcdef")
+        check(answers() and answers()[-1] == (ui.LIB_STALE_ALERT, True), "an unknown library id: stale alert")
+        os.makedirs(ldir, exist_ok=True)
+        foreign = secret("foreign")
+        with open(os.path.join(ldir, "222.json"), "w", encoding="utf-8") as f:
+            json.dump({"user_id": 222, "items": [{"id": "0f0f0f", "name": "x.deb", "stored_name": "x.deb",
+                                                  "kind": "files", "size": 1, "file_id": foreign,
+                                                  "saved_at": time.time()}]}, f)
+        clear()
+        await press(job, f"{tag}:lb:0f0f0f")
+        check(answers() and answers()[-1] == (ui.LIB_STALE_ALERT, True)
+              and not [c for c in of_type(GetFile) if c.file_id == foreign], "another user's library id is refused")
+        await press(job, f"{tag}:lr:0f0f0f")
+        check(os.path.isfile(os.path.join(ldir, "222.json")), "another user's library is never changed")
+        good = open(lpath, encoding="utf-8").read()
+        with open(lpath, "w", encoding="utf-8") as f:
+            f.write(good.replace('"user_id": 111', '"user_id": 222'))
+        check(app.load_library(111) == [], "a library file naming another user is ignored")
+        with open(lpath, "w", encoding="utf-8") as f:
+            f.write(good)
+
+        # the 20-item cap
+        full = [{"id": f"{n:06x}", "name": f"t{n}.dylib", "stored_name": f"t{n}.dylib", "kind": "files",
+                 "size": 1, "file_id": secret(f"cap{n}"), "saved_at": time.time()} for n in range(20)]
+        with open(lpath, "w", encoding="utf-8") as f:
+            json.dump({"user_id": 111, "items": full}, f)
+        await feed(msg(111, document=doc("one.deb", file_id=deb2)))
+        cached(deb2, b"deb-v2")
+        await feed(msg(111, document=doc("one.deb", file_id=deb2)))
+        job.reload()
+        clear()
+        await press(job, f"{tag}:sv:0:{ui.h4('one.deb')}")
+        check(len(library()) == 20 and any("library is full" in t for t in texts()), "the 21st item is refused")
+
+        # remove; the button goes away when the library is empty
+        with open(lpath, "w", encoding="utf-8") as f:
+            json.dump({"user_id": 111, "items": full[:2]}, f)
+        clear()
+        await press(job, f"{tag}:p:b")
+        real_write = app.write_private
+        app.write_private = lambda *a, **k: False
+        try:
+            clear()
+            await press(job, f"{tag}:lr:{full[1]['id']}")
+        finally:
+            app.write_private = real_write
+        check(len(library()) == 2 and answers() and answers()[-1] == (ui.LIB_UPDATE_FAILED_ALERT, True),
+              "a remove that can't be written: the update-failed alert, the item is still there")
+        await press(job, f"{tag}:lr:{full[1]['id']}")
+        check([it["id"] for it in library()] == [full[0]["id"]], "removing one of two items keeps the other")
+        real_remove = os.remove
+
+        def no_remove(path, *a, **k):
+            if os.path.abspath(path) == os.path.abspath(lpath):
+                raise PermissionError(13, "denied")
+            return real_remove(path, *a, **k)
+
+        os.remove = no_remove
+        try:
+            clear()
+            await press(job, f"{tag}:lr:{full[0]['id']}")
+        finally:
+            os.remove = real_remove
+        check(len(library()) == 1 and answers() and answers()[-1] == (ui.LIB_UPDATE_FAILED_ALERT, True),
+              "the last item whose file can't be deleted: the update-failed alert, the item is still there")
+        await press(job, f"{tag}:lr:{full[0]['id']}")
+        check(library() == [] and any("Removed" in t for t in texts()) and btn("Library") is None,
+              "removing the last item: the library is empty and its button is gone")
+        clear()
+        await press(job, f"{tag}:lr:{full[0]['id']}")
+        check(answers() and answers()[-1] == (ui.LIB_STALE_ALERT, True), "removing it twice: stale alert")
+
+        # persists across a restart; the janitor never sweeps it
+        await press(job, f"{tag}:sv:0:{ui.h4('one.deb')}")
+        app2 = App(Config.from_env())
+        check([it["file_id"] for it in app2.load_library(111)] == [deb2], "a new App instance reads the library")
+        old = time.time() - 90 * 86400
+        os.utime(lpath, (old, old))
+        os.utime(ldir, (old, old))
+        jan = asyncio.create_task(app.janitor_loop())
+        await asyncio.sleep(0.3)
+        jan.cancel()
+        try:
+            await jan
+        except asyncio.CancelledError:
+            pass
+        check(os.path.isfile(lpath) and janitor.sweep_jobs(JOBS, app.cfg.job_ttl, app.cfg.job_timeout) == 0
+              and os.path.isfile(lpath), "the janitor never removes the library")
+
+        # ----- item 6: random bundle-id suffix -----
+        clear()
+        await press(job, f"{tag}:v:b")
+        check(btn("Random suffix") == f"{tag}:rb" and any("won't carry over" in t for t in texts()),
+              "Bundle ID prompt: Random suffix button and the warning")
+        await press(job, f"{tag}:rb")
+        b1 = (job.spec.get("options") or {}).get("bundle_id") or ""
+        import re as _re
+        check(_re.fullmatch(r"com\.example\.demo\.[a-z0-9]{6}", b1) is not None, f"rb sets a suffix ({b1})")
+        await press(job, f"{tag}:rb")
+        b2 = (job.spec.get("options") or {}).get("bundle_id") or ""
+        check(_re.fullmatch(r"com\.example\.demo\.[a-z0-9]{6}", b2) is not None and b1 != b2,
+              "pressing again makes a new suffix on the original id")
+        check(app.session(111).awaiting == (job.id, "b"), "the Bundle ID prompt stays open")
+        await feed(msg(111, "/cancel"))
+        nz = secret("nozip")
+        cached(nz, b"not a zip")
+        await feed(msg(111, document=doc("Bad.ipa", file_id=nz)))
+        job = staging()[0]
+        tag = ui.tag_of(job.id)
+        await press(job, f"{tag}:v:b")
+        clear()
+        await press(job, f"{tag}:rb")
+        check(answers() and answers()[-1] == (ui.RB_UNKNOWN_ALERT, True)
+              and "bundle_id" not in (job.spec.get("options") or {}), "unknown original bundle id: alert, no change")
+        await feed(msg(111, "/cancel"))
+
+        # ----- item 7: the thumbnail goes with the document when the worker made one -----
+        for with_thumb in (True, False):
+            jt = jq.create(JOBS, 111, 111)
+            jt.spec["panel"] = 9300
+            jt.save_spec()
+            with open(jt.p("out", "patched.ipa"), "wb") as f:
+                f.write(b"patched")
+            if with_thumb:
+                with open(jt.p("out", "thumb.jpg"), "wb") as f:
+                    f.write(b"\xff\xd8\xff\xe0" + b"\0" * 100)
+            clear()
+            jt.set_status(jq.DONE, result="out/patched.ipa", size=7, log=[], started=time.time() - 3,
+                          finished=time.time(), reason="ok")
+            app.track(jt.id)
+            check(await wait_gone(jt.path, tries=200), "thumbnail job delivered")
+            sd = of_type(SendDocument)
+            got = sd[-1].thumbnail if sd else "missing"
+            if with_thumb:
+                check(got is not None and got != "missing", "SendDocument carries the thumbnail when out/thumb.jpg exists")
+            else:
+                check(sd and got is None, "no thumbnail when there is no out/thumb.jpg")
+        jt = jq.create(JOBS, 111, 111)
+        with open(jt.p("out", "thumb.jpg"), "wb") as f:
+            f.write(b"\x89PNG" + b"\0" * 10)
+        check(App.thumbnail(jt) is None, "a thumb.jpg that is not a JPEG is not sent")
+        with open(jt.p("out", "thumb.jpg"), "wb") as f:
+            f.write(b"\xff\xd8\xff" + b"\0" * (200 * 1024))
+        check(App.thumbnail(jt) is None, "a thumb.jpg over 200 KB is not sent")
+        jt.delete()
+
+        # ----- file ids never reach a rendered text or a button -----
+        clear()
+        shown = " ".join(shown_before)
+        check(not any(v in shown for v in secrets_seen) and "FILEID-SECRET" not in shown,
+              "no library file id in any panel text or button")
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(old_level)
+    out = logs.getvalue()
+    check("FILEID-SECRET" not in out and "file_id" not in out,
+          f"small batch: no file id in the logs ({len(out.splitlines())} log lines captured)")
 
 
 async def more_patch_again_checks(app, feed, check, wait_gone, staging, ids, answers):
