@@ -2,13 +2,20 @@
 # Pulls and starts ipabot on the server. Run as root by the deploy job:
 #   printf '%s\n%s\n' <registry-user> <registry-token> | /opt/ipabot/setup.sh <image-tag>
 # The registry login on stdin is optional (public images need none).
+# By hand, to skip the wait for running jobs (sudo drops a FORCE=1 put before it):
+#   sudo /opt/ipabot/setup.sh <image-tag> --force     or     sudo FORCE=1 /opt/ipabot/setup.sh <image-tag>
 #
 # Touches only /opt/ipabot, the `ipabot` compose project and images named
 # ghcr.io/wacns-ai/ipabot-* (and the older, locally built ipabot-*). It never runs
 # server-wide prune commands and never touches the kingshot project.
 set -euo pipefail
 
-TAG="${1:?usage: setup.sh <image-tag>}"
+TAG="${1:?usage: setup.sh <image-tag> [--force]}"
+case "${2:-}" in
+  "") ;;
+  --force) FORCE=1 ;;
+  *) echo "usage: setup.sh <image-tag> [--force]" >&2; exit 1 ;;
+esac
 DIR=/opt/ipabot
 PROJECT=ipabot
 REGISTRY=ghcr.io/wacns-ai
@@ -43,15 +50,56 @@ compose() { docker compose -p "$PROJECT" -f "$DIR/compose.yml" --env-file "$DIR/
 echo "== jobs folder"
 install -d -m 700 -o 101 -g 101 "$DIR/jobs"
 
+# The worker finishes its current job on SIGTERM, so its stop grace and the drain below both
+# follow JOB_TIMEOUT_SEC (the deploy may override it) plus a minute of slack.
+JOB_TIMEOUT=$(sed -n 's/^JOB_TIMEOUT_SEC=\([0-9][0-9]*\)$/\1/p' .env | tail -n 1)
+JOB_TIMEOUT=${JOB_TIMEOUT:-600}
+GRACE=$((10#$JOB_TIMEOUT + 60))
+
 echo "== pull $TAG"
-sed -i '/^IMAGE_TAG=/d' .env
+sed -i '/^IMAGE_TAG=/d; /^WORKER_STOP_GRACE=/d' .env
 echo "IMAGE_TAG=$TAG" >> .env
+echo "WORKER_STOP_GRACE=${GRACE}s" >> .env
 # One image at a time: parallel pulls raced inside containerd on a shared blob.
 for svc in telegram-bot-api bot worker; do
   compose pull --quiet "$svc"
 done
 
-echo "== start"
+# Busy: queued or running jobs, and done jobs whose result the bot is still uploading (it deletes
+# the job folder once delivered). Matches status.json as common/jobqueue.py writes it (json.dump
+# default separators, a space after the colon).
+count_busy() {
+  local n=0 f
+  for f in "$DIR"/jobs/*/status.json; do
+    [[ -f "$f" ]] || continue
+    if grep -qE '"state": "(queued|running)"' "$f"; then
+      n=$((n + 1))
+    elif grep -q '"state": "done"' "$f" && [[ -f "${f%/status.json}/out/patched.ipa" ]]; then
+      n=$((n + 1))
+    fi
+  done
+  echo "$n"
+}
+
+echo "== wait for running jobs (at most ${GRACE} s; --force or FORCE=1 skips the wait)"
+busy=0
+if [[ -n "${FORCE:-}" ]]; then
+  echo "FORCE set: not waiting"
+else
+  for _ in $(seq 1 $(( (GRACE + 4) / 5 ))); do
+    busy=$(count_busy)
+    [[ $busy -eq 0 ]] && break
+    echo "waiting for $busy job(s) to finish"
+    sleep 5
+  done
+  busy=$(count_busy)
+  if [[ $busy -gt 0 ]]; then
+    echo "!! drain gave up with $busy job(s) still busy: the worker finishes its current job before it restarts (up to ${GRACE} s), queued jobs run after the restart, and a result being uploaded is sent again"
+  fi
+fi
+echo "note: jobs still being set up (staging) are reset by the restart; their owners send the .ipa again"
+
+echo "== start (a job still running delays the worker's restart by up to ${GRACE} s while it finishes)"
 compose up -d --remove-orphans
 
 echo "== check containers"

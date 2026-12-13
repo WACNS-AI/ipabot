@@ -430,7 +430,8 @@ async def main():
     check(len(ans) == 2 and "Already queued" in (ans[1].text or ""), "(e) second press says Already queued")
     check(job.spec["options"] == {"fakesign": True, "name": "Hello"},
           f"job queued with options {job.spec['options']}")
-    check(any("Queued" in t for t in texts()), "panel shows Queued")
+    # the only job in the queue is position 1: 'Next up' (later positions read 'Queued')
+    check(any("Next up" in t for t in texts()), "panel shows Next up")
 
     calls.clear()
     await feed(msg(111, document=doc("Other.ipa")))
@@ -529,6 +530,14 @@ async def main():
     jr.set_status(jq.RUNNING, started=time.time())
     app.store_panel(jr, 4242)
     check(jq.load(JOBS, jr.id).spec.get("panel") == 4242, "a RUNNING job's new panel id survives a restart")
+    for data in (f"{ui.tag_of(jr.id)}:go", f"{ui.tag_of(jr.id)}:t:s:1"):
+        calls.clear()
+        await feed(cb(111, data, 4242))
+        ans = of_type(AnswerCallbackQuery)
+        check(len(ans) == 1 and ans[0].text == ui.ALREADY_RUNNING_TOAST,
+              "a staging button on a RUNNING job gets the already-patching toast")
+    jr.reload()
+    check(not jr.spec.get("options"), "the RUNNING job's options are unchanged")
     jr.delete()
     app.panels.pop(jr.id, None)
 
@@ -549,6 +558,46 @@ async def main():
     check(sm and "Receiving" in sm[-1].text and sm[-1].reply_markup is None, "/status during the download")
     await feed(msg(111, "/cancel"))
     check(not os.path.exists(jw.path), "download job discarded")
+
+    # ----- a Unicode (Arabic) .ipa name is shown as is; the file on disk stays app.ipa -----
+    arabic = "\u062a\u0637\u0628\u064a\u0642 \u0631\u0627\u0626\u0639.ipa"
+    calls.clear()
+    cached("ipaAR", make_ipa("AR"))
+    await feed(msg(111, document=doc(arabic, file_id="ipaAR")))
+    jar = staging()
+    check(len(jar) == 1 and jar[0].spec.get("ipa_name") == arabic and jar[0].spec.get("ipa") == "app.ipa"
+          and os.path.isfile(jar[0].p("in", "app.ipa")), "Arabic ipa name kept in the spec, file is in/app.ipa")
+    check(any(arabic in t for t in texts()), "Arabic ipa name shown in the panel")
+    wire = App.wire_name(jar[0].spec) if jar else ""
+    check(wire.startswith("\u062a\u0637\u0628\u064a\u0642") and wire.endswith("-patched.ipa")
+          and "/" not in wire, "result name keeps the Arabic letters")
+    check(App.wire_name({"ipa_name": "a.ipa", "info": {"bundle_id": "com.x.Demo"},
+                         "options": {}}) == "a-patched.ipa", "ASCII result name unchanged")
+    await feed(msg(111, "/cancel"))
+    check(not staging(), "Arabic-named job discarded")
+
+    # ----- an HTML-looking .ipa name is escaped everywhere it is shown -----
+    calls.clear()
+    cached("ipaH", b"not a zip")  # app card unreadable: the home panel shows the file name
+    await feed(msg(111, document=doc("A<b>&B.ipa", file_id="ipaH")))
+    jh = staging()
+    shown = texts()
+    check(len(jh) == 1 and jh[0].spec.get("ipa_name") == "A<b>&B.ipa", "HTML-looking ipa name kept as typed")
+    check(any("A&lt;b&gt;&amp;B" in t for t in shown) and not any("A<b>&B" in t for t in shown),
+          "HTML-looking ipa name escaped in the panel")
+    cap = ui.caption(app.ctx(jh[0])) if jh else ""
+    check("A<b>" not in cap, "HTML-looking ipa name not raw in the caption")
+    await feed(msg(111, "/cancel"))
+
+    # ----- the multipart file name falls back to ASCII if a name could break the header -----
+    real_out_name = ui.out_name
+    for bad in ('x"y-patched.ipa', "x\ny-patched.ipa", "a/b-patched.ipa"):
+        ui.out_name = lambda spec, bad=bad: bad
+        try:
+            got = App.wire_name({"info": {"bundle_id": "com.example.Demo"}})
+        finally:
+            ui.out_name = real_out_name
+        check(got == "Demo-patched.ipa", f"unsafe header name falls back to the bundle id ({ascii(bad)})")
 
     # ----- a flood wait does not lose the final view, and never blocks the user lock -----
     jf = jq.create(JOBS, 111, 111)
@@ -582,6 +631,51 @@ async def main():
     check(await wait_gone(jd.path, tries=200), "delivered job deleted")
     check(of_type(SendDocument) and any("Done" in c.text for c in edits_ok()),
           "Done shown on the panel after a failed edit")
+
+    # ----- fetch's move reports what really happened: rename, or a copy after EXDEV -----
+    import errno
+    mv = os.path.join(TMP, "mv")
+    os.makedirs(mv, exist_ok=True)
+    for n in ("a", "b"):
+        with open(os.path.join(mv, n), "wb") as f:
+            f.write(b"data")
+    how = App.move_file(os.path.join(mv, "a"), os.path.join(mv, "a2"))
+    check(how == "rename" and os.path.isfile(os.path.join(mv, "a2")), "move on one mount is a rename")
+    real_rename = os.rename
+
+    def cross_mount(src, dst):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+    os.rename = cross_mount
+    try:
+        how = App.move_file(os.path.join(mv, "b"), os.path.join(mv, "b2"))
+    finally:
+        os.rename = real_rename
+    check(how == "copy" and os.path.isfile(os.path.join(mv, "b2"))
+          and not os.path.exists(os.path.join(mv, "b")), "EXDEV falls back to a copy, logged as copy")
+
+    # ----- the janitor never removes a job the bot is still tracking (delivering) -----
+    old_end = time.time() - app.cfg.job_ttl - 120  # finished longer ago than the TTL
+    ages = []
+    for _ in range(2):
+        j = jq.create(JOBS, 111, 111)
+        j.set_status(jq.DONE, result="out/patched.ipa", size=1, log=[], started=old_end - 5,
+                     finished=old_end, reason="ok")
+        ages.append(j)
+    kept_job, swept_job = ages
+    app.tracked.add(kept_job.id)  # as track() does; no tracker task, so nothing delivers it
+    try:
+        jan = asyncio.create_task(app.janitor_loop())  # the real loop: sweeps at once, then sleeps
+        await wait_gone(swept_job.path, tries=100)
+        jan.cancel()
+        try:
+            await jan
+        except asyncio.CancelledError:
+            pass
+    finally:
+        app.tracked.discard(kept_job.id)
+    check(not os.path.exists(swept_job.path), "janitor removes an old untracked finished job")
+    check(os.path.isdir(kept_job.path), "janitor keeps an equally old job the bot is tracking")
+    kept_job.delete()
 
     print("ALL PASS" if ok else "SOME FAILED")
     shutil.rmtree(TMP, ignore_errors=True)

@@ -20,11 +20,19 @@ MEDIA_DIRS = {
 }
 
 
-def sweep_jobs(jobs_dir: str, ttl: int, timeout: int, now: float | None = None) -> int:
-    """Delete job folders older than ttl, except a job the worker is still allowed to run."""
+def sweep_jobs(jobs_dir: str, ttl: int, timeout: int, now: float | None = None,
+               keep: frozenset = frozenset()) -> int:
+    """Delete job folders older than ttl, except a job the worker is still allowed to run.
+
+    keep: ids the bot is still delivering (its tracked jobs); never deleted here.
+    A finished job's age counts from when it finished, not from when it was created, so a
+    long job that ends just now is not deleted before the bot can send the result.
+    """
     now = time.time() if now is None else now
     removed = 0
     for job in jq.all_jobs(jobs_dir):
+        if job.id in keep:
+            continue
         age = now - job.created
         if job.state == jq.RUNNING:
             started = float(job.status.get("started", job.created))
@@ -32,6 +40,13 @@ def sweep_jobs(jobs_dir: str, ttl: int, timeout: int, now: float | None = None) 
                 continue
         elif job.state == jq.QUEUED and age < ttl + timeout:
             continue
+        elif job.state in (jq.DONE, jq.FAILED, jq.CANCELLED):
+            try:
+                ended = float(job.status.get("finished") or job.status.get("updated") or job.created)
+            except (TypeError, ValueError):
+                ended = job.created
+            if now - ended < ttl:
+                continue
         elif age < ttl:
             continue
         job.delete()

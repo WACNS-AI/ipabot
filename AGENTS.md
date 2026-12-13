@@ -1,0 +1,82 @@
+# AGENTS.md
+
+Notes for coding agents (and people) working on this repo. **The repo is public:** never write a
+server address, SSH key file name, personal name or e-mail, user id or token into any file, test,
+log line or CI output. Log lines carry sizes, seconds and the random job id only.
+
+## What this is
+
+ipabot: a private Telegram bot that patches iOS apps (`.ipa`) with the cyan tool (inject tweaks, change
+name/version/bundle id/icon, remove extensions, fake-sign). User-facing text never names the tool.
+It runs as its own Docker Compose project next to a website on one small arm64 server. See README.md
+for the full picture.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `bot/main.py` | aiogram app: allow-list, uploads, the one-panel UI, queueing, delivery, janitor loop |
+| `bot/ui.py` | every user-facing string and view (pure functions, no I/O) |
+| `bot/janitor.py` | deletes old job folders and the Bot API cache |
+| `bot/appinfo.py` | reads Info.plist out of the `.ipa` for the app card (display only) |
+| `common/jobqueue.py` | the file-based queue shared by bot and worker (`<job>/job.json`, `status.json`) |
+| `common/options.py`, `common/plistcheck.py` | option validation, plist checks (shared) |
+| `worker/run.py` | picks queued jobs, runs cyan with a watchdog, writes status, stages and timings |
+| `worker/safety.py` | checks every input before cyan runs |
+| `deploy/compose.yml`, `deploy/setup.sh` | what runs on the server, and the deploy script |
+| `tests/` | unit tests, `smoke_bot.py` (bot against a fake Bot API), `e2e_worker.py` (real worker image) |
+| `scripts/check.ps1`, `scripts/check.sh` | one-command local check |
+
+## The three containers
+
+- `telegram-bot-api`: Telegram's local Bot API server (files up to 2 GB). The only one with internet.
+- `bot`: long polling through it, internal network only. Never runs cyan.
+- `worker`: runs cyan on one job at a time, `network_mode: none`, 2 GB memory, 1 CPU.
+
+`bot` and `worker` run as uid 101 with `cap_drop: ALL`. `telegram-bot-api`'s entrypoint starts as
+root with CHOWN/SETUID/SETGID added back, chowns its dir and drops to uid 101; do not add `user:` to
+it or remove its `cap_add`. All three have a read-only root, `no-new-privileges` and
+`cpu_shares: 256` (the website keeps the default 1024 and wins when the CPU is busy). The worker's
+`stop_grace_period` is `JOB_TIMEOUT_SEC` + 60 s (11m by default, set by `setup.sh`) so a deploy lets
+the running job finish.
+
+## Run the checks
+
+Plain Python 3.11+ is enough for most unit tests; the UI tests and the smoke test need
+`aiogram==3.34.0`. The scripts make a git-ignored `.venv`, install aiogram and run everything:
+
+- Windows: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1`
+- Linux / WSL: `bash scripts/check.sh` (needs `python3-venv`; without it, it runs the stdlib tests
+  only, prints `check: PARTIAL` and exits 3)
+
+By hand: `python -m unittest discover -s tests -t .` and `python tests/smoke_bot.py .`.
+Some worker tests are POSIX-only and skip on Windows; `tests/e2e_worker.py` runs only in CI.
+
+## PR flow
+
+1. Branch from `main`; one topic per PR.
+2. CI must be green. Branch protection requires exactly these check names: `test`, `build`, `e2e`.
+   Never rename those jobs.
+3. The owner reviews and merges. Agents do not merge.
+4. A merge to `main` deploys (`deploy` job: build arm64 images, push, run `setup.sh` on the server).
+   The deploy waits up to `JOB_TIMEOUT_SEC` + 60 s (11 minutes by default) for queued and running
+   jobs and in-flight uploads. By hand, skip the wait with `sudo /opt/ipabot/setup.sh <tag> --force`
+   or `sudo FORCE=1 /opt/ipabot/setup.sh <tag>`; `FORCE=1 sudo ...` does not work (sudo drops it).
+
+## Gotchas we already hit
+
+- **LIEF** must be the `manylinux_2_33` aarch64 wheel; the `manylinux2014` build segfaults on arm64.
+- **cyan's launcher sets its own `PYTHONPATH`.** The worker runs cyan with a minimal environment, so
+  do not rely on anything inherited.
+- **`lipo` needs `libllvm14`** in the worker image.
+- **Smoke tests:** keep refused request objects alive. Python reuses `id()` of freed objects, so a
+  new request could be counted as refused (this was a real flake).
+- **`gh run view --log` serves cached logs.** Read job logs from the API
+  (`gh api repos/<owner>/<repo>/actions/jobs/<id>/logs`).
+- **Artifacts:** download with `curl` and an auth header (`gh api` corrupts zips), and never send the
+  token on to the storage redirect.
+- **`parse_mode` HTML is global.** Escape every dynamic value through `ui.e` (or `_short`).
+- **`callback_data` is at most 64 bytes.**
+- **The website shares the server.** Never run `docker ... prune`, never touch the `kingshot`
+  project or `/opt/kingshot`, keep every ipabot image tagged.
+- **Windows consoles** default to cp1252: keep test labels ASCII, or set `PYTHONIOENCODING=utf-8`.

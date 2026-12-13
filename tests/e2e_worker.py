@@ -88,12 +88,30 @@ def new_job(**spec) -> jq.Job:
     return job
 
 
-def result(job: jq.Job):
+def show_timings(case: str, job: jq.Job) -> None:
+    """Print seconds per stage and sizes (no names), so the CI log carries arm64 numbers."""
+    t = job.status.get("timings") or {}
+    parts = [f"{k}={t[k]:.1f}" for k in run.STAGES if isinstance(t.get(k), (int, float))]
+    sizes = [f"{k}={job.status[k]}" for k in ("in_mb", "unpacked_mb", "out_mb") if k in job.status]
+    total = job.status.get("finished", 0) - job.status.get("started", 0)
+    print(f"   TIMINGS {case}: {' '.join(parts + sizes)} total={total:.1f}", flush=True)
+
+
+def result(job: jq.Job, case: str):
     job.reload()
     out = job.p("out", "patched.ipa")
     print(f"   state={job.state} error={job.status.get('error')}", flush=True)
-    for line in job.status.get("log") or []:
+    log = job.status.get("log") or []
+    for line in log:
         print("   |", line, flush=True)
+    show_timings(case, job)
+    check(not any("\x1b" in line or "[96m" in line for line in log), f"{case}: no colour codes in the log")
+    if job.state == jq.DONE:
+        t = job.status.get("timings") or {}
+        check(all(isinstance(t.get(k), (int, float)) and t[k] >= 0 for k in ("unpack", "pack")),
+              f"{case}: timings has unpack and pack")
+        check(type(job.status.get("unpacked_mb")) is int, f"{case}: unpacked_mb is an integer")
+        check("stage" not in job.status, f"{case}: no stage left in the final status")
     return job.state, (zipfile.ZipFile(out) if os.path.isfile(out) else None)
 
 
@@ -127,7 +145,7 @@ def main() -> None:
     job.spec["files"] = ["Tweak.dylib"]
     job.save_spec()
     run.process(job)
-    state, z = result(job)
+    state, z = result(job, "job 1")
     check(state == jq.DONE and z is not None, "job 1 done with an .ipa")
     if z:
         names = z.namelist()
@@ -149,7 +167,7 @@ def main() -> None:
     job.spec["files"] = ["tweak.deb"]
     job.save_spec()
     run.process(job)
-    state, z = result(job)
+    state, z = result(job, "job 2")
     check(state == jq.DONE and z is not None, "job 2 done with an .ipa")
     if z:
         check(any(n.endswith("/DebTweak.dylib") for n in z.namelist()), "dylib from the .deb copied")
@@ -162,7 +180,7 @@ def main() -> None:
     job.spec["icon"] = "icon.png"
     job.save_spec()
     run.process(job)
-    state, z = result(job)
+    state, z = result(job, "job 3")
     check(state == jq.DONE and z is not None, "job 3 done with an .ipa")
     if z:
         check(any(n.endswith("60x60@2x.png") for n in z.namelist()), "icon files added")
@@ -181,7 +199,7 @@ def main() -> None:
     check("-x" in argv and argv[argv.index("-x") + 1].endswith("/app.entitlements"), "argv has -x app.entitlements")
     check("--ignore-encrypted" in argv and argv[argv.index("-c") + 1] == "1", "argv has --ignore-encrypted and -c 1")
     run.process(job)
-    state, z = result(job)
+    state, z = result(job, "job 5")
     check(state == jq.DONE and z is not None, "job 5 done with an .ipa")
     check(job.status.get("reason") == "ok" and isinstance(job.status.get("started"), float), "status has reason and started")
     if z:
@@ -205,7 +223,10 @@ def main() -> None:
     job.save_spec()
     run.process(job)
     job.reload()
+    show_timings("job 4", job)
     check(job.state == jq.FAILED and job.status.get("error") == "rejected before patching", "traversal rejected")
+    check(job.status.get("reason") == "rejected" and "check" in (job.status.get("timings") or {}),
+          "rejected job has reason and check time")
 
     print(f"== {'ALL PASS' if failures == 0 else f'{failures} FAILED'}", flush=True)
     sys.exit(1 if failures else 0)
