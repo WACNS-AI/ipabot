@@ -23,6 +23,7 @@ USER = 9999999999996
 GUEST = 9999999999995
 BIG = 9999999999999999         # 16 digits: the grammar's ceiling
 CHANNEL = -1009999999999999    # channel ids are negative, 16 digits after the sign
+GROUP = -1009999999999998      # supergroup ids look the same
 NOW = 1_800_000_000.0
 FAKE_FILE_ID = "BQACAgFAKEfileIDdoNotShow"
 
@@ -71,6 +72,13 @@ def settings(hostile=""):
     raw["features"]["icon"] = "staff"
     raw["maintenance"] = {"on": True, "text": (hostile or "m") * 300}
     raw["texts"] = {"welcome_extra": (hostile or "w") * 500}
+    raw["groups"] = {"enabled": True, "leave_unknown": False,
+                     "list": [{"id": GROUP - i, "title": (hostile or "G") * 64, "rule": ("members", "roles")[i % 2],
+                               "deliver": ("private", "group")[i % 2], "paused": i % 3 == 0,
+                               "can_read": (True, False, None)[i % 3], "gone": i % 4 == 0}
+                              for i in range(access.MAX_GROUPS)],
+                     "pending": [{"id": GROUP - 100 - i, "title": (hostile or "P") * 64}
+                                 for i in range(access.MAX_PENDING_GROUPS)]}
     return access.normalize(raw, hard)
 
 
@@ -119,6 +127,16 @@ def all_views(ctx):
             out.append((f"prompt:{code}", *A.prompt(code, ctx, err)))
     for tag in ("000001", "abcdef"):
         out.append((f"jc:{tag}", *A.job_cancel_confirm(ctx, tag)))
+    for gid in (GROUP, GROUP - 1, GROUP - 2, GROUP - 100, -5, None, 5):
+        ctx.group = gid
+        out.append((f"gcard:{gid}", *A.render("gcard", ctx)))
+        out.append((f"gx:{gid}", *A.group_remove_confirm(ctx, gid)))
+    for title in ("", EVIL * 30, "&" * 64):
+        out.append(("group_added", *A.group_added(GROUP, title)))
+        for outcome in ("allowed", "ignored", "gone"):
+            out.append(("group_added_done", A.group_added_done(GROUP, title, outcome), None))
+    for d in access.GROUP_DECISIONS + ("junk",):
+        out.append((f"group_denial:{d}", *A.group_denial(d, ctx.settings, uid=USER, name=EVIL * 20)))
     return out
 
 
@@ -129,7 +147,7 @@ def buttons(kb):
 @unittest.skipUnless(HAVE_AIOGRAM, "aiogram is not installed")
 class Grammar(unittest.TestCase):
     def test_every_verb_round_trips_at_max_size(self):
-        big = {A._UID: str(BIG), A._CHAT: str(CHANNEL), A._NUM: "9999999", A._TAG: "abcdef",
+        big = {A._UID: str(BIG), A._CHAT: str(CHANNEL), A._GID: str(CHANNEL), A._NUM: "9999999", A._TAG: "abcdef",
                A._FEATURE: "advanced"}
         for verb, args in A.VERBS.items():
             vals = []
@@ -449,3 +467,141 @@ class Gate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(HAVE_AIOGRAM, "aiogram is not installed")
+class Groups(unittest.TestCase):
+    def test_section_and_verbs_need_settings(self):
+        self.assertEqual(A.SECTIONS["gr"][1], "settings")
+        self.assertNotIn("manager", access.PERMS["settings"])
+        for verb in ("ge", "gl", "gc", "gq", "gd", "gp", "gx", "gk", "ga", "gi"):
+            self.assertEqual(A.perm_for(verb, [str(GROUP), "m"]), "settings", verb)
+        mgr = ctx_for("manager", MANAGER)
+        home = A.render("home", mgr)[0]
+        self.assertEqual(A.render("gr", mgr)[0], home)
+        mgr.group = GROUP
+        self.assertEqual(A.render("gcard", mgr)[0], home)
+        self.assertNotIn(A.cb("v", "gr"), [b.callback_data for b in buttons(A.render("home", mgr)[1])])
+        adm = ctx_for("admin", ADMIN)
+        self.assertIn(A.cb("v", "gr"), [b.callback_data for b in buttons(A.render("home", adm)[1])])
+
+    def test_group_ids_in_callbacks(self):
+        for verb, args in (("gc", [GROUP]), ("gq", [GROUP, "r"]), ("gd", [GROUP, "g"]), ("gp", [GROUP, 1]),
+                           ("gx", [GROUP]), ("gk", [GROUP]), ("ga", [-1001234567890]), ("gi", [-1001234567890])):
+            data = A.cb(verb, *args)
+            self.assertLessEqual(len(data.encode()), 64)
+            self.assertEqual(A.parse(data), (verb, [str(a) for a in args]))
+        for data in ("adm:gc:5", "adm:gc:-0", "adm:gc:-05", f"adm:gc:{GROUP}0", "adm:gq:-5:x", "adm:gd:-5:m",
+                     "adm:gp:-5:2", "adm:ge:2", "adm:gl", "adm:ga:", "adm:gk:-5:1"):
+            self.assertIsNone(A.parse(data), data)
+
+    def test_groups_view(self):
+        for hostile in ("", EVIL):
+            ctx = ctx_for("owner", OWNER, hostile)
+            text, kb = A.render("gr", ctx)
+            self.assertIn("👪 <b>Groups</b> (20 of 20)", text)
+            self.assertIn("/setprivacy", text)
+            self.assertIn("admin of the group", text)
+            self.assertIn("⚠️ sees replies only", text)
+            self.assertIn("✓ sees all messages", text)
+            self.assertIn("🚪 bot was removed", text)
+            self.assertIn("Waiting for you", text)
+            data = [b.callback_data for b in buttons(kb)]
+            self.assertIn(A.cb("ge", 0), data)
+            self.assertIn(A.cb("gl", 1), data)
+            for i in range(access.MAX_GROUPS):
+                self.assertIn(A.cb("gc", GROUP - i), data)
+            for i in range(access.MAX_PENDING_GROUPS):
+                self.assertIn(A.cb("ga", GROUP - 100 - i), data)
+                self.assertIn(A.cb("gi", GROUP - 100 - i), data)
+            self.assertLessEqual(len(buttons(kb)), 100)   # Telegram's keyboard limit
+        off = A.AdminCtx(role="owner", perms=perms_of("owner"), settings=access.defaults(access.Hard(1536, 20, 3)))
+        text, kb = A.render("gr", off)
+        self.assertIn("every group is ignored", text)
+        self.assertIn("No groups allowed yet", text)
+        self.assertIn(A.cb("ge", 1), [b.callback_data for b in buttons(kb)])
+        self.assertNotIn("Groups:", A.render("home", off)[0])   # nothing new on home with defaults
+        self.assertIn("Groups: <b>on</b> · 20 allowed · 10 waiting", A.render("home", ctx_for("owner", OWNER))[0])
+
+    def test_group_card(self):
+        ctx = ctx_for("admin", ADMIN)
+        ctx.group = GROUP            # i=0: members, private, paused, can_read True, gone
+        text, kb = A.render("gcard", ctx)
+        data = [b.callback_data for b in buttons(kb)]
+        for want in (A.cb("gq", GROUP, "m"), A.cb("gq", GROUP, "r"), A.cb("gd", GROUP, "p"),
+                     A.cb("gd", GROUP, "g"), A.cb("gp", GROUP, 0), A.cb("gx", GROUP), A.cb("v", "gr")):
+            self.assertIn(want, data)
+        self.assertIn("everyone in the group", text)
+        self.assertIn("in private", text)
+        self.assertIn("⏸ paused", text)
+        ctx.group = GROUP - 1        # roles, group, not paused, can_read False
+        text, kb = A.render("gcard", ctx)
+        self.assertIn("users and staff only", text)
+        self.assertIn("in the group", text)
+        self.assertIn("/setprivacy", text)
+        self.assertIn(A.cb("gp", GROUP - 1, 1), [b.callback_data for b in buttons(kb)])
+        ctx.group = -5
+        self.assertIn("no longer allowed", A.render("gcard", ctx)[0])
+        # can_read None (not checked yet): one separator only, in the list and on the card
+        adm = ctx_for("admin", ADMIN)
+        adm.settings["groups"]["list"][0]["can_read"] = None
+        adm.group = GROUP
+        text = A.render("gcard", adm)[0]
+        self.assertIn("Reading: ❔ not checked yet", text)
+        self.assertIn("Privacy mode unknown", text)
+        self.assertIn("/setprivacy", text)
+        listing = A.render("gr", adm)[0]
+        self.assertIn("apps in private · ❔ not checked yet", listing)
+        _, lkb = A.render("gr", adm)
+        self.assertTrue(any(b.text.startswith("❔ ") and b.callback_data == A.cb("gc", GROUP)
+                            for b in buttons(lkb)) or adm.settings["groups"]["list"][0].get("paused") is True)
+        for t in (text, listing):
+            self.assertNotIn("· ·", t)
+            self.assertNotIn(": ·", t)
+        text, kb = A.group_remove_confirm(ctx, GROUP)
+        self.assertIn(A.cb("gk", GROUP), [b.callback_data for b in buttons(kb)])
+
+    def test_group_added_and_denials(self):
+        text, kb = A.group_added(GROUP, EVIL)
+        self.assertEqual([b.callback_data for b in buttons(kb)], [A.cb("ga", GROUP), A.cb("gi", GROUP)])
+        check_html(self, text, "group_added")
+        self.assertIn("&lt;b&gt;&amp;", text)
+        text, kb = A.group_denial("terms", uid=USER, name="Ann")
+        self.assertIn("Ann", text)
+        (btn,) = buttons(kb)
+        self.assertEqual(A.parse_gate(btn.callback_data), "ok")
+        self.assertEqual(A.gate_uid(btn.callback_data), USER)
+        self.assertEqual(A.group_denial("banned")[0], A.BANNED_HTML)
+        self.assertIn("users", A.group_denial("roles_only")[0])
+        self.assertIn("Maintenance", A.group_denial("maintenance", settings(""))[0])
+        for d in access.GROUP_DECISIONS + ("junk",):
+            a = A.group_denial_alert(d, settings(""))
+            self.assertLessEqual(len(a), A.MAX_ALERT, d)
+            self.assertNotIn("<", a, d)
+
+    def test_gate_uid(self):
+        self.assertEqual(A.gate_cb("ok", USER), f"acc:ok:{USER}")
+        self.assertEqual(A.gate_uid(A.gate_cb("ok", BIG)), BIG)
+        self.assertLessEqual(len(A.gate_cb("ok", BIG)), 64)
+        self.assertIsNone(A.gate_uid("acc:ok"))
+        for d in ("acc:ok:0", "acc:ok:-5", "acc:ok:05", "acc:ok:", "acc:rq:5", "acc:jn:5", f"acc:ok:{BIG}0",
+                  "acc:ok:5:6", "acc:ok:5 "):
+            self.assertIsNone(A.gate_uid(d), d)
+            self.assertIsNone(A.parse_gate(d), d)
+        with self.assertRaises(ValueError):
+            A.gate_cb("rq", USER)
+        with self.assertRaises(ValueError):
+            A.gate_cb("ok", 0)
+
+    def test_queue_marks_group_jobs_and_audit_names_the_bot(self):
+        ctx = ctx_for("owner", OWNER)
+        ctx.jobs = [{"tag": "abcdef", "state": "queued", "uid": USER, "size": 5, "age": 3, "group": True},
+                    {"tag": "abcde0", "state": "queued", "uid": USER, "size": 5, "age": 3}]
+        text = A.render("st", ctx)[0]
+        self.assertEqual(text.count("👪"), 1)
+        ctx.audit = [{"t": NOW, "by": 0, "act": "group_state", "detail": f"group {GROUP} can_read=True"},
+                     {"t": NOW, "by": OWNER, "act": "group_allow", "detail": f"group={GROUP}"}]
+        text = A.render("au", ctx)[0]
+        self.assertIn("the bot", text)
+        self.assertIn("allowed a group", text)
+        self.assertIn(str(GROUP), text)

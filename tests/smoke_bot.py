@@ -19,7 +19,7 @@ from aiogram.client.session.base import BaseSession  # noqa: E402
 from aiogram.methods import (AnswerCallbackQuery, DeleteMessage, EditMessageReplyMarkup,  # noqa: E402
                              EditMessageText, ExportChatInviteLink, GetChat, GetChatMember, GetFile, GetMe,
                              SendChatAction, SendDocument, SendMessage, SetMessageReaction, SetMyCommands)
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter  # noqa: E402
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter  # noqa: E402
 from aiogram.types import BotFullInfo, ChatFullInfo, File, Message, Update  # noqa: E402
 
 from common import jobqueue as jq  # noqa: E402
@@ -62,6 +62,13 @@ members = {}
 invite_links = {}  # chat id -> the link exportChatInviteLink returns (missing: it fails)
 send_fail = {}     # chat id -> an Exception SendMessage raises for it (a blocked user, a flood wait)
 send_times = []    # (time.monotonic(), SendMessage) for every message sent (keeps the objects alive)
+# Groups: group_clock[0], when set, is the App's limiter clock; every call that writes into a group
+# (negative chat id) is logged with it: (clock, method). doc_forbidden: user ids whose private chat
+# refuses SendDocument (they never started the bot). me_flags: extra getMe fields.
+group_clock = [None]
+group_log = []
+doc_forbidden = set()
+me_flags = {}
 
 
 def chat_member(chat_id, user_id):
@@ -92,6 +99,13 @@ def chat_member(chat_id, user_id):
 class FakeSession(BaseSession):
     async def make_request(self, bot, method, timeout=None):
         calls.append(method)
+        cid_ = getattr(method, "chat_id", None)
+        if group_clock[0] is not None and isinstance(cid_, int) and cid_ < 0:
+            group_log.append((group_clock[0](), method))
+        if isinstance(method, SendDocument) and method.chat_id in doc_forbidden:
+            refused.add(id(method))
+            refused_keep.append(method)
+            raise TelegramForbiddenError(method=method, message="Forbidden: bot can't initiate conversation with a user")
         if isinstance(method, SendMessage):
             send_times.append((time.monotonic(), method))
         if isinstance(method, EditMessageText):
@@ -148,13 +162,13 @@ class FakeSession(BaseSession):
             sent_ids[id(method)] = m_id
             cid = method.chat_id if isinstance(method.chat_id, int) else 111
             return Message.model_validate({"message_id": m_id, "date": int(time.time()),
-                                           "chat": {"id": cid, "type": "private"},
+                                           "chat": {"id": cid, "type": "supergroup" if cid < 0 else "private"},
                                            "text": getattr(method, "text", "") or ""}).as_(bot)
         if isinstance(method, GetMe):
             flags = {k: False for k, f in BotFullInfo.model_fields.items() if f.is_required()
                      and f.annotation is bool}
             return BotFullInfo(**{**flags, "id": BOT_ID, "is_bot": True, "first_name": "b",
-                                  "username": BOT_USERNAME})
+                                  "username": BOT_USERNAME, **me_flags})
         if isinstance(method, GetFile):
             if method.file_id in gates:
                 await gates[method.file_id].wait()
@@ -790,6 +804,7 @@ async def main():
     await command_checks(app, feed, check, wait_gone, staging)
     await preset_checks(app, feed, check, wait_gone, staging)
     await access_checks(check)
+    await group_checks(check)
 
     print("ALL PASS" if ok else "SOME FAILED")
     shutil.rmtree(TMP, ignore_errors=True)
@@ -3548,6 +3563,732 @@ async def access_checks(check):
     check(NAME not in out and "BROADCAST-TEXT-SENTINEL" not in out and "FILEID-SECRET" not in out
           and "user_20" not in out and "acc_chan" not in out and "Chan" not in out,
           f"access: no names, usernames, texts, file ids or channel names in the logs ({len(out.splitlines())} lines)")
+
+
+async def group_checks(check):
+    """The bot inside groups (a separate App with its own jobs and state folders). The group flood
+    limiter runs on a fast virtual clock (SCALE times real time) so its 3.5 s gaps and 10 s
+    progress spacing are measured, not waited for."""
+    import dataclasses
+    import logging
+    from aiogram.methods import LeaveChat
+    from aiogram.types import ChatMemberAdministrator
+    OWNER, ADM, MGR, USR, G1, G2, BAN = 111, 3001, 3002, 3003, 3004, 3005, 3006
+    G3, G4, G5, REG = 3007, 3008, 3009, 3010
+    REGNAME = "REGNAME-SENTINEL"
+    NAME = "Gus-NAME-SENTINEL"
+    TITLE = "TITLE-SENTINEL"
+    TEXT = "TEXT-SENTINEL"
+    SCALE = 50.0
+    GA = {"id": -1001000000001, "type": "supergroup", "title": TITLE + "-A", "is_forum": True}
+    GB = {"id": -1001000000002, "type": "supergroup", "title": TITLE + "-B"}
+    GOLD = {"id": -4000001, "type": "group", "title": TITLE + "-OLD"}
+    GNEW = {"id": -1001000000003, "type": "supergroup", "title": TITLE + "-OLD"}
+    T = 7  # the forum topic everything in GA happens in
+    jobs4, state4 = os.path.join(TMP, "jobs4"), os.path.join(TMP, "state4")
+    os.makedirs(jobs4)
+    a = App(dataclasses.replace(Config.from_env(), jobs_dir=jobs4, state_dir=state4))
+    a.bot.session = FakeSession()
+    a.poll = 0.05
+    a.min_edit = 0.0
+    a.gclock = lambda: time.perf_counter() * SCALE
+    a.gsleep = lambda d: asyncio.sleep(d / SCALE)
+    a.migrate_wait = 0.05  # the wait before leaving an unknown supergroup (a migration may be on its way)
+    group_clock[0] = a.gclock
+    group_log.clear()
+    a.group_calls = []  # the limiter's own record: (start time, method) of each call into a group
+    feed = lambda u: a.dp.feed_update(a.bot, u)  # noqa: E731
+    logs = io.StringIO()
+    handler = logging.StreamHandler(logs)
+    handler.setLevel(logging.DEBUG)
+    root = logging.getLogger()
+    old_level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    logging.getLogger("aiogram").setLevel(logging.WARNING)
+    BOT_USER = {"id": BOT_ID, "is_bot": True, "first_name": "b", "username": BOT_USERNAME}
+    n = [20000]
+
+    def gmsg(uid, chat, text=None, document=None, photo=None, thread=None, reply_to=None, sender_chat=None,
+             auto_fwd=False, is_bot=False, migrate_to=None, migrate_from=None, first=NAME):
+        n[0] += 1
+        m = {"message_id": n[0], "date": int(time.time()), "chat": chat,
+             "from": {"id": uid, "is_bot": is_bot, "first_name": first}}
+        if thread:
+            m["message_thread_id"], m["is_topic_message"] = thread, True
+        if reply_to is not None:
+            m["reply_to_message"] = reply_to
+        if sender_chat is not None:
+            m["sender_chat"] = sender_chat
+        if auto_fwd:
+            m["is_automatic_forward"] = True
+        if text is not None:
+            m["text"] = text
+            if text.startswith("/"):
+                m["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
+        if document:
+            m["document"] = document
+        if photo:
+            m["photo"] = [{"file_id": photo, "file_unique_id": photo, "width": 9, "height": 9, "file_size": 9}]
+        if migrate_to:
+            m["migrate_to_chat_id"] = migrate_to
+        if migrate_from:
+            m["migrate_from_chat_id"] = migrate_from
+        return Update.model_validate({"update_id": n[0], "message": m})
+
+    def to_panel(job, chat):
+        return {"message_id": job.spec["panel"], "date": int(time.time()), "chat": chat, "from": BOT_USER,
+                "text": "x"}
+
+    def to_doc(mid_, chat, uid, d):
+        return {"message_id": mid_, "date": int(time.time()), "chat": chat,
+                "from": {"id": uid, "is_bot": False, "first_name": NAME}, "document": d}
+
+    def gcb(uid, data, chat, message_id):
+        n[0] += 1
+        return Update.model_validate({"update_id": n[0], "callback_query": {
+            "id": str(n[0]), "chat_instance": "c", "data": data,
+            "from": {"id": uid, "is_bot": False, "first_name": NAME},
+            "message": {"message_id": message_id, "date": int(time.time()), "chat": chat, "text": "x"}}})
+
+    def cm(status):
+        if status == "administrator":
+            flags = {k: True for k, f in ChatMemberAdministrator.model_fields.items()
+                     if f.is_required() and f.annotation is bool}
+            return {**flags, "status": "administrator", "user": BOT_USER}
+        if status == "kicked":
+            return {"status": "kicked", "user": BOT_USER, "until_date": 0}
+        return {"status": status, "user": BOT_USER}
+
+    def added(chat, by, old="left", new="member"):
+        n[0] += 1
+        return Update.model_validate({"update_id": n[0], "my_chat_member": {
+            "chat": chat, "from": {"id": by, "is_bot": False, "first_name": NAME}, "date": int(time.time()),
+            "old_chat_member": cm(old), "new_chat_member": cm(new)}})
+
+    def to(chat_id):
+        return [c for c in calls if isinstance(c, (SendMessage, EditMessageText, SendDocument))
+                and c.chat_id == chat_id]
+
+    def said(chat_id, text):
+        return any(text in (getattr(c, "text", None) or getattr(c, "caption", None) or "") for c in to(chat_id))
+
+    def alerts():
+        return [x.text or "" for x in of_type(AnswerCallbackQuery) if x.show_alert]
+
+    def getfiles():
+        return len(of_type(GetFile))
+
+    def mine(uid, state=None):
+        return [j for j in jq.all_jobs(jobs4) if j.spec.get("user_id") == uid and (state is None or j.state == state)]
+
+    def ipa_doc(uid, name="G.ipa"):
+        fid = f"FILEID-SECRET-g-{uid}-{os.urandom(3).hex()}"
+        cached(fid, make_ipa("Grp", "com.example.grp"))
+        return doc(name, file_id=fid)
+
+    async def send_ipa(uid, chat, thread=T):
+        d = ipa_doc(uid)
+        u = gmsg(uid, chat, document=d, thread=thread if chat is GA else None)
+        await feed(u)
+        st = mine(uid, jq.STAGING)
+        return (st[0] if st else None), u.message.message_id, d
+
+    async def finish(job, sent_wait=200):
+        job.reload()
+        with open(job.p("out", "patched.ipa"), "wb") as f:
+            f.write(b"patched")
+        job.set_status(jq.DONE, result="out/patched.ipa", size=7, log=[], started=time.time() - 3,
+                       finished=time.time(), reason="ok")
+        for _ in range(sent_wait):
+            if not os.path.exists(job.path):
+                return True
+            await asyncio.sleep(0.05)
+        return False
+
+    try:
+        # ----- defaults: groups off, every group update is ignored exactly as before -----
+        calls.clear()
+        cached("FILEID-SECRET-g0", make_ipa())
+        await feed(gmsg(OWNER, GA, "/start", thread=T))
+        await feed(gmsg(G1, GA, document=doc("x.ipa", file_id="FILEID-SECRET-g0"), thread=T))
+        await feed(gcb(OWNER, "abcdef:go", GA, 5))
+        await feed(gcb(OWNER, "adm:v:gr", GA, 5))
+        await feed(added(GA, OWNER))
+        await feed(added(GB, G1))
+        await feed(gmsg(OWNER, GOLD, migrate_to=GNEW["id"]))
+        check(calls == [] and getfiles() == 0 and not jq.all_jobs(jobs4) and G1 not in a.store.users
+              and not a.store.pending_groups(),
+              "groups off (default): group updates reach no handler, no call, nothing fetched or stored")
+
+        # ----- the owner turns groups on from the panel -----
+        for uid_, role in ((ADM, "admin"), (MGR, "manager"), (USR, "user")):
+            a.store.set_role(OWNER, uid_, role)
+        a.store.set_banned(OWNER, BAN, True)
+        await feed(msg(OWNER, "/admin"))
+        await feed(cb(OWNER, "adm:v:gr", message_id=a.admin.panels[OWNER]))
+        await feed(cb(OWNER, "adm:ge:1", message_id=a.admin.panels[OWNER]))
+        check(a.store.groups_enabled(), "the owner turns groups on (adm:ge:1)")
+
+        # ----- enabled, group not allowed: ignored; added by a stranger: the bot leaves -----
+        calls.clear()
+        await feed(gmsg(G1, GA, document=ipa_doc(G1), thread=T))
+        await feed(gmsg(G1, GA, "/start", thread=T))
+        check(calls == [] and getfiles() == 0, "a group that isn't allowed: nothing at all")
+        await feed(added(GB, G1))
+        leaves = of_type(LeaveChat)
+        check(len(leaves) == 1 and leaves[0].chat_id == GB["id"] and a.store.group(GB["id"]) is None,
+              "added by someone who can't allow groups: the bot leaves (leave_unknown)")
+
+        # ----- added by the owner: pending, Allow in private, then it works -----
+        calls.clear()
+        members[(GA["id"], BOT_ID)] = "administrator"
+        await feed(added(GA, OWNER))
+        offer = [c for c in to(OWNER) if isinstance(c, SendMessage) and c.reply_markup is not None]
+        allow = next((b_.callback_data for c in offer for row in c.reply_markup.inline_keyboard for b_ in row
+                      if b_.callback_data and b_.callback_data.startswith("adm:ga:")), None)
+        check(a.store.is_pending_group(GA["id"]) and allow == f"adm:ga:{GA['id']}",
+              "added by the owner: pending, and the owner gets Allow / Ignore in private")
+        calls.clear()
+        await feed(cb(OWNER, allow, message_id=sent_ids[id(offer[-1])]))
+        await wait_for(lambda: (a.store.group(GA["id"]) or {}).get("can_read") is True)
+        g = a.store.group(GA["id"])
+        check(g is not None and not a.store.is_pending_group(GA["id"]) and g["rule"] == "members"
+              and g["deliver"] == "private", "Allow: the group is allowed (rule members, apps in private)")
+        check(g is not None and g.get("can_read") is True, "allowed: can_read recorded (the bot is an admin there)")
+        check(any(isinstance(c, EditMessageText) and c.chat_id == OWNER and c.reply_markup is None
+                  and "Allowed" in (c.text or "") for c in calls), "the Allow message says Allowed, no buttons left")
+        # staff /start in a group that isn't allowed: the Allow offer in private, nothing in the group
+        calls.clear()
+        await feed(gmsg(ADM, GB, "/start"))
+        check(a.store.is_pending_group(GB["id"]) and to(GB["id"]) == []
+              and any("adm:ga:" in (b_.callback_data or "") for c in to(ADM) if c.reply_markup
+                      for row in c.reply_markup.inline_keyboard for b_ in row),
+              "an admin's /start in an unknown group: pending, Allow offered in private, silent in the group")
+        a.store.allow_group(OWNER, GB["id"], "x")
+
+        # ----- the rights notice: only its own user can accept it -----
+        calls.clear()
+        await feed(gmsg(G1, GA, "/start", thread=T))
+        terms = [c for c in to(GA["id"]) if c.reply_markup is not None]
+        agree = terms[-1].reply_markup.inline_keyboard[0][0].callback_data if terms else None
+        check(agree == f"acc:ok:{G1}" and terms[-1].message_thread_id == T,
+              "a guest's /start: the rights notice addressed to them, in the topic")
+        calls.clear()
+        await feed(gcb(G2, agree, GA, sent_ids[id(terms[-1])]))
+        check(not (a.store.users.get(G1) or {}).get("terms") and alerts(), "someone else can't accept it for them")
+        calls.clear()
+        await feed(gcb(G1, agree, GA, sent_ids[id(terms[-1])]))
+        check((a.store.users.get(G1) or {}).get("terms") is True and any("Thanks" in x for x in alerts()),
+              "they accept it themselves")
+        for uid_ in (G2, BAN, USR):
+            a.store.accept_terms(uid_)
+
+        # ----- gate buttons naming someone else: never a registry lookup by id -----
+        a.store.seen(REG, REGNAME)  # someone who only ever used the bot in private
+        calls.clear()
+        await feed(gcb(G2, f"acc:ok:{REG}", GA, 5))
+        await feed(gcb(G2, "acc:ok:987654321", GA, 6))
+        al = alerts()
+        check(len(al) == 2 and al[0] == al[1] and REGNAME not in "".join(al) and "belongs to" not in al[0],
+              "a crafted 'acc:ok:<id>' in a group: the same fixed alert for a known and an unknown id, no name")
+        calls.clear()
+        await feed(gmsg(G3, GA, "/start", thread=T, first="Third"))
+        notice3 = [c for c in to(GA["id"]) if c.reply_markup is not None]
+        calls.clear()
+        await feed(gcb(G2, f"acc:ok:{G3}", GA, sent_ids[id(notice3[-1])]))
+        check(any("belongs to" in x and "Third" in x for x in alerts())
+              and not (a.store.users.get(G3) or {}).get("terms"),
+              "someone else pressing a rights notice the bot sent: 'belongs to <first name>', nothing changes")
+        calls.clear()
+        await feed(gcb(BAN, f"acc:ok:{BAN}", GA, 5))
+        await feed(gcb(BAN, f"acc:ok:{G3}", GA, sent_ids[id(notice3[-1])]))
+        answers = of_type(AnswerCallbackQuery)
+        check(len(answers) == 2 and all(not x.text and not x.show_alert for x in answers)
+              and not [c for c in calls if not isinstance(c, AnswerCallbackQuery)],
+              "a banned user's gate buttons in a group: an empty answer, nothing that tells them they are banned")
+
+        # ----- the users registry: only admitted users, only for messages meant for the bot -----
+        calls.clear()
+        await feed(gmsg(G4, GA, photo="FILEID-SECRET-g-chat", thread=T))
+        await feed(gmsg(G4, GA, document=doc("notes.pdf", file_id="FILEID-SECRET-g-pdf"), thread=T))
+        await feed(gmsg(G4, GA, "/start@other_bot", thread=T))
+        check(G4 not in a.store.users and G3 not in a.store.users,
+              "group senders who were refused (terms) are not registered")
+        a.store.set_setting(OWNER, ("access", "terms"), False)
+        await feed(gmsg(G5, GA, photo="FILEID-SECRET-g-chat2", thread=T))
+        await feed(gmsg(G5, GA, document=doc("notes.pdf", file_id="FILEID-SECRET-g-pdf2"), thread=T))
+        await feed(gmsg(G5, GA, "/rules", thread=T))
+        check(G5 not in a.store.users,
+              "an admitted member's photos, files and bare commands that aren't the bot's: not registered")
+        await feed(gmsg(G5, GA, "/status", thread=T))
+        check(G5 in a.store.users, "a command for the bot registers them")
+        a.store.set_setting(OWNER, ("access", "terms"), True)
+        a.store.mark_blocked(USR, True)
+        await feed(gmsg(USR, GA, "/status", thread=T))
+        check((a.store.users.get(USR) or {}).get("blocked") is True,
+              "group activity never clears 'blocked' (only a private update does)")
+        a.store.mark_blocked(USR, False)
+
+        # ----- a guest's job in the group: panel in the topic, answering their .ipa -----
+        calls.clear()
+        j1, ipa_mid, _ = await send_ipa(G1, GA)
+        p1 = [c for c in to(GA["id"]) if isinstance(c, SendMessage)]
+        check(j1 is not None and j1.spec.get("chat_id") == GA["id"] and j1.spec.get("thread_id") == T
+              and getfiles() == 1, "a guest's .ipa in the group opens a job there (rule members)")
+        check(len(p1) == 1 and p1[0].message_thread_id == T and p1[0].reply_parameters is not None
+              and p1[0].reply_parameters.message_id == ipa_mid,
+              "one panel message, in the topic, answering their .ipa (then edited in place)")
+        check(any(NAME in (c.text or "") and "app" in (c.text or "") for c in to(GA["id"])),
+              "the group panel says whose app it is")
+        tag1 = ui.tag_of(j1.id)
+        j1.reload()
+        panel1 = j1.spec["panel"]
+        check(not any("Library" in (b_.text or "") or "Patch again" in (b_.text or "")
+                      for c in to(GA["id"]) if c.reply_markup for row in c.reply_markup.inline_keyboard for b_ in row),
+              "no library / presets / Patch again buttons on a group panel")
+
+        # ----- another member pressing it: an alert, nothing changes -----
+        calls.clear()
+        await feed(gcb(G2, f"{tag1}:p:o", GA, panel1))
+        await feed(gcb(G2, f"{tag1}:x!", GA, panel1))
+        check(sum("belongs to" in x for x in alerts()) == 2 and os.path.isdir(j1.path)
+              and mine(G1, jq.STAGING), "another member's presses (even a crafted discard) get 'belongs to', no change")
+        check(not any(isinstance(c, (EditMessageText, SendMessage)) and c.chat_id == GA["id"] for c in calls),
+              "and the panel is not touched")
+
+        # ----- private-only features refused in the group through every path -----
+        calls.clear()
+        for data in ("p:b", "p:s", "ps", "lb:abcdef", "pa:abcdef", "ra!"):
+            await feed(gcb(G1, f"{tag1}:{data}", GA, panel1))
+        await feed(gcb(G1, f"{tag1}:ra", GA, panel1))
+        check(len(alerts()) == 7 and all(x == ui.PRIVATE_ONLY_ALERT for x in alerts()),
+              f"library, presets, Patch again buttons: 'Open me in private' ({len(alerts())} alerts)")
+        calls.clear()
+        await feed(gmsg(G1, GA, "/igg /thin", thread=T))
+        check(said(GA["id"], "Open me in private"), "a command message in the group: 'Open me in private'")
+        calls.clear()
+        await feed(gmsg(G1, GA, "/library", thread=T))
+        check(said(GA["id"], "Open me in private") and BOT_USERNAME in "".join(t for t in texts(to(GA["id"]))),
+              "/library in the group: 'Open me in private' with the link")
+        calls.clear()
+        await feed(gmsg(G2, GA, "/igg", thread=T, reply_to=to_doc(ipa_mid, GA, G1, doc("G.ipa"))))
+        check(said(GA["id"], "Open me in private") and not mine(G2), "a reply command to an .ipa: refused, no job")
+        check(not os.path.exists(os.path.join(jobs4, ".library")) and not os.path.exists(os.path.join(jobs4, ".presets"))
+              and not os.path.exists(os.path.join(jobs4, ".recipes")), "nothing private was read or written")
+
+        # ----- prompts: only a reply by the same user to the prompt counts -----
+        await feed(gcb(G1, f"{tag1}:v:n", GA, panel1))
+        check(said(GA["id"], "Reply to this message"), "a prompt in a group asks for a reply")
+        j1.reload()
+        await feed(gmsg(G1, GA, "Plain" + TEXT, thread=T))
+        await feed(gmsg(G2, GA, "Other" + TEXT, thread=T, reply_to=to_panel(j1, GA)))
+        j1.reload()
+        check("name" not in (j1.spec.get("options") or {}), "a random message or someone else's reply is ignored")
+        await feed(gmsg(G1, GA, "Hello", thread=T, reply_to=to_panel(j1, GA)))
+        j1.reload()
+        check((j1.spec.get("options") or {}).get("name") == "Hello", "their own reply to the prompt sets the value")
+
+        # ----- add-ons: only from the job's owner in that chat -----
+        calls.clear()
+        cached("FILEID-SECRET-g-deb2", b"deb2")
+        await feed(gmsg(G2, GA, document=doc("other.deb", file_id="FILEID-SECRET-g-deb2"), thread=T))
+        check(getfiles() == 0 and calls == [], "someone else's tweak in the group is ignored (no download, no reply)")
+        cached("FILEID-SECRET-g-deb1", b"deb1")
+        await feed(gmsg(G1, GA, document=doc("tw.deb", file_id="FILEID-SECRET-g-deb1"), thread=T))
+        j1.reload()
+        check(j1.spec.get("files") == ["tw.deb"], "the job's owner adds a tweak in the group")
+        await feed(gmsg(G2, GA, photo="FILEID-SECRET-g-ph", thread=T))
+        check(getfiles() == 1, "a random photo in the group is ignored")
+
+        # ----- one setup per user across chats -----
+        calls.clear()
+        cached("FILEID-SECRET-g-own", make_ipa())
+        await feed(msg(OWNER, document=doc("O.ipa", file_id="FILEID-SECRET-g-own")))
+        own = mine(OWNER, jq.STAGING)
+        n_get = getfiles()
+        await feed(gmsg(OWNER, GA, document=ipa_doc(OWNER), thread=T))
+        check(len(own) == 1 and getfiles() == n_get and mine(OWNER, jq.STAGING)[0].id == own[0].id
+              and mine(OWNER, jq.STAGING)[0].spec["chat_id"] == OWNER and said(GA["id"], "another chat"),
+              "the owner's private setup: an .ipa in a group gets 'set up in another chat', nothing replaced or fetched")
+        await feed(msg(OWNER, "/cancel"))
+        # the owner's private library and default preset never reach a group
+        a.save_library(OWNER, [{"id": "a1b2c3", "name": "LIBMARK.deb", "stored_name": "libsent.deb",
+                                 "kind": "files", "size": 3, "file_id": "FILEID-SECRET-lib", "saved_at": time.time(),
+                                 "cmd": "libsent"}])
+        a.save_presets(OWNER, [{"id": "b1c2d3", "name": "PSETMARK", "cmd": "psent",
+                                "options": {"fakesign": True}, "touched": ["fakesign"], "items": ["a1b2c3"],
+                                "labels": {"a1b2c3": "LIBMARK.deb"}, "bundles": [], "created": time.time()}],
+                       "b1c2d3")
+        cached("FILEID-SECRET-lib", b"lib")
+        calls.clear()
+        jo, _, _ = await send_ipa(OWNER, GA)
+        await wait_for(lambda: not a.tasks, tries=40)
+        jo.reload()
+        check(jo is not None and not (jo.spec.get("options") or {}) and not jo.spec.get("files")
+              and getfiles() == 1, "the owner's default preset is not auto-applied in a group")
+        for data in ("p:b", "p:s", "pa:b1c2d3", "lb:a1b2c3"):
+            await feed(gcb(OWNER, f"{ui.tag_of(jo.id)}:{data}", GA, jo.spec["panel"]))
+        await feed(gmsg(OWNER, GA, "/libsent", thread=T))
+        await feed(gmsg(OWNER, GA, "/psent /go", thread=T))
+        await feed(gmsg(OWNER, GA, "/library", thread=T))
+        jo.reload()
+        gtext = " ".join(texts(to(GA["id"])))
+        check(getfiles() == 1 and not jo.spec.get("files") and not (jo.spec.get("options") or {})
+              and jo.state == jq.STAGING and "LIBMARK" not in gtext and "PSETMARK" not in gtext and "libsent" not in gtext and "psent" not in gtext,
+              "library and preset buttons, commands and /library in a group: refused, nothing shown or fetched")
+        await feed(gcb(OWNER, f"{ui.tag_of(jo.id)}:x!", GA, jo.spec["panel"]))
+        calls.clear()
+        await feed(gmsg(G1, GB, document=ipa_doc(G1)))
+        check(getfiles() == 0 and said(GB["id"], "another chat") and mine(G1, jq.STAGING)[0].spec["chat_id"] == GA["id"],
+              "a setup in one group: an .ipa in another group gets the same notice")
+
+        # an old private Patch again button never replaces the group setup
+        rec = {"user_id": G1, "job_id": jq.create(jobs4, G1, G1).id, "saved": time.time(),
+               "ipa": {"file_id": "FILEID-SECRET-g-rec", "name": "R.ipa", "size": 10}, "options": {},
+               "touched": [], "items": []}
+        jq.load(jobs4, rec["job_id"]).delete()
+        a.save_recipe(G1, rec)
+        a.store.set_role(OWNER, G1, "user")  # so private chats admit them
+        calls.clear()
+        await feed(cb(G1, f"{ui.tag_of(rec['job_id'])}:ra", message_id=5))
+        check(any("another chat" in x for x in alerts()) and getfiles() == 0
+              and mine(G1, jq.STAGING)[0].id == j1.id, "private Patch again with a group setup: refused, nothing replaced")
+        a.store.set_role(OWNER, G1, None)
+        a.save_recipe(G1, None)
+        # '/cancel /x' in a group is a command message (refused), never a cancel
+        await feed(gmsg(G1, GA, "/cancel /igg", thread=T))
+        check(mine(G1, jq.STAGING) and mine(G1, jq.STAGING)[0].id == j1.id, "'/cancel /igg' in a group does not cancel")
+        # an image file is the icon only as a reply to the icon prompt
+        await feed(gcb(G1, f"{tag1}:u:k", GA, panel1))
+        cached("FILEID-SECRET-g-png", b"png")
+        n_get = getfiles()
+        await feed(gmsg(G1, GA, document=doc("i.png", file_id="FILEID-SECRET-g-png"), thread=T))
+        check(getfiles() == n_get, "an image file without replying to the icon prompt is ignored")
+        cached("FILEID-SECRET-g-icon", b"jpg")
+        j1.reload()
+        await feed(gmsg(G1, GA, photo="FILEID-SECRET-g-icon", thread=T, reply_to=to_panel(j1, GA)))
+        j1.reload()
+        check(j1.spec.get("icon") == "icon.png", "a photo replying to the icon prompt is the new icon")
+        await feed(gcb(G1, f"{tag1}:p:h", GA, panel1))
+        # a flood wait in the group: presses fail at once and never push the wait back
+        a.hold(GA["id"], 1.0)
+        until = a.hold_until[GA["id"]]
+        calls.clear()
+        for _ in range(3):
+            await feed(gcb(G1, f"{tag1}:p:o", GA, panel1))
+        check(not to(GA["id"]) and a.hold_until.get(GA["id"]) == until,
+              "a held group: presses send nothing and the flood wait is not extended")
+        await asyncio.sleep(1.1)
+        await feed(gcb(G1, f"{tag1}:p:h", GA, panel1))
+        check(any(isinstance(c, EditMessageText) for c in to(GA["id"])), "after the wait the panel is edited again")
+
+        # ----- start and private delivery -----
+        calls.clear()
+        await feed(gcb(G1, f"{tag1}:go", GA, panel1))
+        j1.reload()
+        check(j1.state == jq.QUEUED, "Start in the group queues the job")
+        check(not os.path.exists(os.path.join(jobs4, ".recipes", f"{G1}.json")),
+              "a group job leaves no Patch again recipe")
+        calls.clear()
+        check(await finish(j1), "the group job is delivered")
+        docs = of_type(SendDocument)
+        check(len(docs) == 1 and docs[0].chat_id == G1 and docs[0].reply_parameters is None,
+              "deliver private: the .ipa goes to the user's private chat")
+        check(said(GA["id"], "Sent to you in private"), "the group panel says 'Sent to you in private'")
+
+        # ----- private delivery refused (never started the bot): in the group with a note -----
+        j2, ipa2, _ = await send_ipa(G2, GA)
+        await feed(gcb(G2, f"{ui.tag_of(j2.id)}:go", GA, j2.spec["panel"]))
+        doc_forbidden.add(G2)
+        calls.clear()
+        check(await finish(j2), "the fallback job is delivered")
+        doc_forbidden.discard(G2)
+        docs = [c for c in of_type(SendDocument) if id(c) not in refused]
+        check(len(docs) == 1 and docs[0].chat_id == GA["id"] and docs[0].message_thread_id == T
+              and docs[0].reply_parameters.message_id == ipa2 and "in private" in (docs[0].caption or ""),
+              "Forbidden in private: sent in the group, in the topic, answering the .ipa, with a note")
+
+        # ----- deliver in the group -----
+        await feed(cb(OWNER, f"adm:gd:{GA['id']}:g", message_id=a.admin.panels[OWNER]))
+        check(a.store.group(GA["id"])["deliver"] == "group", "the owner sets the group to deliver in the group")
+        j3, ipa3, _ = await send_ipa(USR, GA)
+        await feed(gcb(USR, f"{ui.tag_of(j3.id)}:go", GA, j3.spec["panel"]))
+        calls.clear()
+        check(await finish(j3), "the deliver-in-group job is delivered")
+        docs = of_type(SendDocument)
+        check(len(docs) == 1 and docs[0].chat_id == GA["id"] and docs[0].reply_parameters.message_id == ipa3
+              and docs[0].message_thread_id == T, "deliver group: a reply to the user's .ipa, in the topic")
+        a.store.set_group(OWNER, GA["id"], "deliver", "private")
+
+        # ----- refusals: anonymous admin, channel forward, other bots, banned, roles only, paused -----
+        calls.clear()
+        anon = 1087968824
+        await feed(gmsg(anon, GA, document=ipa_doc(anon), thread=T, sender_chat=GA, is_bot=True, first="Group"))
+        await feed(gmsg(anon, GA, "/start", thread=T, sender_chat=GA, is_bot=True, first="Group"))
+        check(sum("Remain anonymous" in t for t in texts(to(GA["id"]))) == 1 and getfiles() == 0,
+              "an anonymous admin gets the 'Remain anonymous' notice once, nothing fetched")
+        calls.clear()
+        await feed(gmsg(777000, GA, "/start", thread=T, auto_fwd=True,
+                        sender_chat={"id": -1007770002, "type": "channel", "title": TITLE}))
+        await feed(gmsg(9999, GA, document=ipa_doc(9999), thread=T, is_bot=True))
+        await feed(gmsg(BAN, GA, "/start", thread=T))
+        await feed(gmsg(BAN, GA, document=ipa_doc(BAN), thread=T))
+        check(calls == [] and getfiles() == 0, "a channel's automatic forward, another bot, a banned user: nothing")
+        await feed(gmsg(OWNER, GA, "/admin", thread=T))
+        await feed(gcb(OWNER, "adm:v:gr", GA, 5))
+        await feed(gcb(OWNER, f"adm:gp:{GA['id']}:1", GA, 5))
+        check(calls == [] and not a.store.group(GA["id"])["paused"],
+              "/admin and panel buttons in a group: ignored, even for the owner")
+        a.store.set_group(OWNER, GA["id"], "rule", "roles")
+        calls.clear()
+        await feed(gmsg(G2, GA, "/start", thread=T))
+        await feed(gmsg(G2, GA, document=ipa_doc(G2), thread=T))
+        check(said(GA["id"], "only for the bot's users") and getfiles() == 0 and not mine(G2, jq.STAGING),
+              "rule roles: a guest's /start gets the reason; their .ipa nothing")
+        jr, _, _ = await send_ipa(USR, GA)
+        check(jr is not None and getfiles() == 1, "rule roles: a user with a role is admitted")
+        await feed(gmsg(USR, GA, "/cancel", thread=T))
+        check(not mine(USR, jq.STAGING), "/cancel in the group discards their setup there")
+        a.store.set_group(OWNER, GA["id"], "rule", "members")
+        a.store.set_group(OWNER, GA["id"], "paused", True)
+        calls.clear()
+        await feed(gmsg(G1, GA, document=ipa_doc(G1), thread=T))
+        await feed(gmsg(USR, GA, "/start", thread=T))
+        check(getfiles() == 0 and said(GA["id"], "not taking"), "a paused group: no jobs; /start says so")
+        a.store.set_group(OWNER, GA["id"], "paused", False)
+
+        # ----- two jobs in one group: the flood limiter -----
+        ja, _, _ = await send_ipa(G1, GA)
+        jb, _, _ = await send_ipa(G2, GA)
+        await feed(gcb(G1, f"{ui.tag_of(ja.id)}:go", GA, ja.spec["panel"]))
+        await feed(gcb(G2, f"{ui.tag_of(jb.id)}:go", GA, jb.spec["panel"]))
+        for j in (ja, jb):
+            j.reload()
+        check(ja.state == jq.QUEUED and jb.state == jq.QUEUED, "two jobs queued in one group")
+        for i in range(60):
+            for j in (ja, jb):
+                j.set_status(jq.RUNNING, started=time.time() - 1, stage="patch", progress={"done": i + 1})
+            await asyncio.sleep(0.025)
+        done = await asyncio.gather(finish(ja), finish(jb))
+        check(all(done), "both delivered")
+        gcalls = [(t, c) for t, c in a.group_calls if App.limited_chat(c) == GA["id"]]
+        gaps = [b_[0] - a_[0] for a_, b_ in zip(gcalls, gcalls[1:])]
+        check(len(gcalls) > 20 and min(gaps) >= 3.5 - 1e-6,
+              f"every call into the group is >= 3.5 s after the previous one ({len(gcalls)} calls, "
+              f"min gap {min(gaps):.2f} s virtual)")
+        prog = {}
+        for t, c in gcalls:
+            if isinstance(c, EditMessageText) and "Injecting" in (c.text or ""):
+                prog.setdefault(c.message_id, []).append(t)
+        pgaps = [y - x for ts in prog.values() for x, y in zip(ts, ts[1:])]
+        check(len(prog) == 2 and pgaps and min(pgaps) >= 10.0 - 1e-6,
+              f"progress edits in a group are >= 10 s apart per job ({sum(map(len, prog.values()))} edits)")
+        logged = [c for _, c in gcalls]
+        check(all(any(c is x for _, x in group_log) for c in logged)
+              and all(any(c is x for _, x in a.group_calls) for _, c in group_log if App.limited_chat(c) is not None),
+              "every write into a group went through the limiter (its record matches the fake API's)")
+        sends = [c for c in logged if isinstance(c, (SendMessage, SendDocument))]
+        check(sends and all(c.message_thread_id == T for c in sends),
+              f"every message into the forum group went to the user's topic ({len(sends)})")
+
+        from bot import main as bot_main
+        check(bot_main.GROUP_GAP == 3.5 and bot_main.GROUP_PROGRESS == 10.0
+              and a.group_gap == 3.5 and a.group_progress == 10.0,
+              "the group limits are 3.5 s between calls and 10 s between progress edits")
+
+        # ----- a flood wait that starts while other calls are already waiting for their slot -----
+        GX = -1001000000099
+        from aiogram.methods import EditMessageText as _Edit, SendDocument as _Doc
+        went = []  # (gclock(), label) of every call the limiter let through to the 'API'
+
+        def fake(label, flood=0):
+            async def call():
+                went.append((a.gclock(), label))
+                if flood:
+                    await asyncio.sleep(0.02)  # the others reserve their slots meanwhile
+                    raise TelegramRetryAfter(method=_Edit(chat_id=GX, message_id=1, text="x"),
+                                             message="Too Many Requests", retry_after=flood)
+                return True
+            return call
+
+        async def via(method, label, flood=0):
+            try:
+                return await a.limit(method, fake(label, flood))
+            except TelegramRetryAfter as e:
+                return e
+        t1 = asyncio.create_task(via(_Edit(chat_id=GX, message_id=1, text="1"), "e1", flood=30))
+        await asyncio.sleep(0)
+        t2 = asyncio.create_task(via(_Edit(chat_id=GX, message_id=2, text="2"), "e2"))
+        t3 = asyncio.create_task(via(_Doc(chat_id=GX, document="FILEID-SECRET-x"), "doc"))
+        await asyncio.sleep(0)
+        r1, r2, r3 = await asyncio.gather(t1, t2, t3)
+        t_flood = next(t for t, x in went if x == "e1")
+        t_doc = next((t for t, x in went if x == "doc"), None)
+        check(isinstance(r1, TelegramRetryAfter) and type(r2).__name__ == "GroupHeld"
+              and [x for _, x in went] == ["e1", "doc"],
+              "a 429 while another edit waits for its slot: that edit never reaches the API during the wait")
+        check(r3 is True and t_doc is not None and t_doc >= t_flood + 30 - 1e-6,
+              "the waiting document goes out only after the flood wait ends")
+        a.hold_until.pop(GX, None)
+
+        # ----- a press in a busy group: answered before the panel edit waits for the slot -----
+        jc, _, _ = await send_ipa(G1, GA)
+        jc.reload()
+        tagc = ui.tag_of(jc.id)
+        a.store.set_setting(OWNER, ("features", "edits"), "staff")
+        for data, want_alert in (("v:n", True), ("p:o", False)):
+            a.next_slot[GA["id"]] = a.gclock() + 30  # the group's queue is ~30 s long
+            calls.clear()
+            await feed(gcb(G1, f"{tagc}:{data}", GA, jc.spec["panel"]))
+            kinds = [type(c).__name__ for c in calls if isinstance(c, AnswerCallbackQuery)
+                     or (isinstance(c, EditMessageText) and c.chat_id == GA["id"])]
+            ans = of_type(AnswerCallbackQuery)
+            check(kinds[:2] == ["AnswerCallbackQuery", "EditMessageText"] and len(ans) == 1
+                  and bool(ans[0].show_alert) == want_alert and (bool(ans[0].text) == want_alert),
+                  f"a press in a busy group ({data}): answered once, before the edit waits "
+                  f"({'with its alert' if want_alert else 'spinner stopped'})")
+        a.store.set_setting(OWNER, ("features", "edits"), "everyone")
+        # Start with the queue full (the finding's case): the queue_full alert arrives before the edit waits
+        other = jq.create(jobs4, G2, G2)
+        other.set_status(jq.QUEUED)
+        a.store.set_setting(OWNER, ("limits", "queue"), 1)
+        a.next_slot[GA["id"]] = a.gclock() + 30
+        calls.clear()
+        await feed(gcb(G1, f"{tagc}:go", GA, jc.spec["panel"]))
+        kinds = [type(c).__name__ for c in calls if isinstance(c, AnswerCallbackQuery)
+                 or (isinstance(c, EditMessageText) and c.chat_id == GA["id"])]
+        ans = of_type(AnswerCallbackQuery)
+        jc.reload()
+        check(jc.state == jq.STAGING and kinds[:2] == ["AnswerCallbackQuery", "EditMessageText"] and len(ans) == 1
+              and ans[0].show_alert and ans[0].text,
+              "Start with the queue full in a busy group: the queue-full alert is answered before the edit waits")
+        a.store.set_setting(OWNER, ("limits", "queue"), 3)
+        other.delete()
+        await feed(gcb(G1, f"{tagc}:x!", GA, jc.spec["panel"]))
+
+        # ----- a group becomes a supergroup: the group id and a running job move -----
+        a.store.allow_group(OWNER, GOLD["id"], "old")
+        jm, _, _ = await send_ipa(USR, GOLD)
+        await feed(gcb(USR, f"{ui.tag_of(jm.id)}:go", GOLD, jm.spec["panel"]))
+        jm.reload()
+        jm.set_status(jq.RUNNING, started=time.time(), stage="check")
+        await feed(gmsg(USR, GOLD, migrate_to=GNEW["id"]))
+        await feed(gmsg(USR, GNEW, migrate_from=GOLD["id"]))
+        jm.reload()
+        check(a.store.group(GNEW["id"]) is not None and a.store.group(GOLD["id"]) is None
+              and jm.spec.get("chat_id") == GNEW["id"], "migration: the stored group id and the running job's chat move")
+        calls.clear()
+        check(await finish(jm), "the migrated job is delivered")
+        check(of_type(SendDocument)[0].chat_id == USR and to(GNEW["id"]),
+              "after migration: the app goes to the user, the panel lives in the new chat")
+        # the bot's my_chat_member for the new supergroup handled before the migrate message
+        a.migrate_wait = 0.5
+        for upgrader, k in ((G1, 0), (ADM, 1)):
+            a.store.set_role(OWNER, ADM, "admin")
+            old_ = {"id": -4000010 - k, "type": "group", "title": TITLE + "-UP"}
+            new_ = {"id": -1001000000010 - k, "type": "supergroup", "title": TITLE + "-UP"}
+            a.store.allow_group(OWNER, old_["id"], "up")
+            calls.clear()
+            t = asyncio.create_task(feed(added(new_, upgrader)))
+            await asyncio.sleep(0.05)
+            await feed(gmsg(USR, old_, migrate_to=new_["id"]))
+            await t
+            check(a.store.group(new_["id"]) is not None and not of_type(LeaveChat)
+                  and not a.store.is_pending_group(new_["id"]) and not to(upgrader),
+                  f"upgraded to a supergroup by {'staff' if k else 'a member'}, bot update first: "
+                  "the bot stays, nothing pending, no Allow message")
+        a.migrate_wait = 0.05
+
+        # ----- the panel's Groups view -----
+        datas = []
+        for data in ("adm:v:gr", f"adm:gc:{GA['id']}", f"adm:gx:{GA['id']}", f"adm:gc:{GNEW['id']}"):
+            calls.clear()
+            await feed(cb(OWNER, data, message_id=a.admin.panels[OWNER]))
+            for c in to(OWNER):
+                check(len(c.text or "") <= 4096, f"panel {data}: text within 4096")
+                if c.reply_markup is not None:
+                    datas += [b_.callback_data for row in c.reply_markup.inline_keyboard for b_ in row
+                              if b_.callback_data]
+        check(datas and all(len(d.encode()) <= 64 for d in datas) and any(f"{GA['id']}" in d for d in datas),
+              f"every Groups button is at most 64 bytes with 14-character group ids ({len(datas)})")
+        calls.clear()
+        await feed(msg(MGR, "/admin"))
+        await feed(cb(MGR, "adm:v:gr", message_id=a.admin.panels[MGR]))
+        await feed(cb(MGR, f"adm:gp:{GA['id']}:1", message_id=a.admin.panels[MGR]))
+        check(not a.store.group(GA["id"])["paused"] and not any("adm:ge:" in (b_.callback_data or "")
+              for c in to(MGR) if c.reply_markup for row in c.reply_markup.inline_keyboard for b_ in row),
+              "a manager can't see or press the Groups view")
+        await feed(msg(ADM, "/admin"))
+        await feed(cb(ADM, "adm:v:gr", message_id=a.admin.panels[ADM]))
+        a.store.set_role(OWNER, ADM, "manager")
+        calls.clear()
+        await feed(cb(ADM, f"adm:gp:{GA['id']}:1", message_id=a.admin.panels[ADM]))
+        check(not a.store.group(GA["id"])["paused"] and any("no longer have access" in x for x in alerts()),
+              "a demoted admin's Groups button is refused")
+        calls.clear()
+        await feed(cb(OWNER, f"adm:gk:{GB['id']}", message_id=a.admin.panels[OWNER]))
+        check(a.store.group(GB["id"]) is None and any(isinstance(c, LeaveChat) and c.chat_id == GB["id"] for c in calls),
+              "Remove: the group goes and the bot leaves it")
+        me_flags["can_read_all_group_messages"] = True
+        await feed(added(GA, OWNER, "administrator", "member"))
+        check(a.store.group(GA["id"])["can_read"] is None,
+              "demoted to member: can_read unknown, even with privacy mode off now (getMe is today's setting)")
+        calls.clear()
+        await feed(gmsg(USR, GA, "/start", thread=T))
+        check(said(GA["id"], "Reply to this message with your") and not said(GA["id"], "here — I'll answer"),
+              "can_read unknown: the group welcome asks for the .ipa as a reply")
+        await feed(added(GA, OWNER, "member", "member"))
+        check(a.store.group(GA["id"])["can_read"] is None, "privacy off now, but the bot didn't join now: unknown")
+        await feed(added(GA, OWNER, "left", "member"))
+        check(a.store.group(GA["id"])["can_read"] is True, "re-added while privacy mode is off: can_read on")
+        me_flags.clear()
+        await feed(added(GA, OWNER, "left", "member"))
+        check(a.store.group(GA["id"])["can_read"] is False, "re-added with privacy mode on: can_read off")
+        await feed(added(GA, OWNER, "member", "administrator"))
+        check(a.store.group(GA["id"])["can_read"] is True, "promoted to admin: can_read on")
+        calls.clear()
+        await feed(gmsg(USR, GA, "/start", thread=T))
+        check(said(GA["id"], "Send an <code>.ipa</code> here") and not said(GA["id"], "Reply to this message with your"),
+              "can_read on: the group welcome says to send the .ipa here")
+        # added (pending) with privacy mode on, privacy turned off, then Allow: still privacy mode there
+        GP = {"id": -1001000000005, "type": "supergroup", "title": TITLE + "-P"}
+        members[(GP["id"], BOT_ID)] = "member"
+        calls.clear()
+        await feed(added(GP, OWNER))
+        me_flags["can_read_all_group_messages"] = True
+        await feed(cb(OWNER, f"adm:ga:{GP['id']}", message_id=a.admin.panels[OWNER]))
+        await wait_for(lambda: not a.tasks, tries=40)
+        me_flags.clear()
+        check(a.store.group(GP["id"]) is not None and a.store.group(GP["id"])["can_read"] is False,
+              "joined with privacy mode on, privacy off before Allow: can_read stays off")
+        # Ignore: the bot leaves the group too
+        GI = {"id": -1001000000006, "type": "supergroup", "title": TITLE + "-I"}
+        calls.clear()
+        await feed(added(GI, OWNER))
+        offer = [c for c in to(OWNER) if isinstance(c, SendMessage) and c.reply_markup is not None]
+        calls.clear()
+        await feed(cb(OWNER, f"adm:gi:{GI['id']}", message_id=sent_ids[id(offer[-1])]))
+        check(not a.store.is_pending_group(GI["id"]) and a.store.group(GI["id"]) is None
+              and any(isinstance(c, LeaveChat) and c.chat_id == GI["id"] for c in calls)
+              and any("left the group" in (c.text or "") for c in to(OWNER)),
+              "Ignore on 'You added me': not pending any more, and the bot leaves the group (and says so)")
+        GI2 = {"id": -1001000000007, "type": "supergroup", "title": TITLE + "-I2"}
+        await feed(added(GI2, OWNER))
+        calls.clear()
+        await feed(cb(OWNER, f"adm:gi:{GI2['id']}", message_id=a.admin.panels[OWNER]))
+        check(any(isinstance(c, LeaveChat) and c.chat_id == GI2["id"] for c in calls),
+              "Ignore in the panel's Groups view: the bot leaves too")
+        await feed(added(GA, OWNER, "administrator", "left"))
+        check(a.store.group(GA["id"])["gone"] is True, "removed from a group: the entry stays, marked gone")
+    finally:
+        group_clock[0] = None
+        root.removeHandler(handler)
+        root.setLevel(old_level)
+    out = logs.getvalue()
+    check(NAME not in out and TITLE not in out and TEXT not in out and "FILEID-SECRET" not in out
+          and "Hello" not in out and "LIBMARK" not in out and "PSETMARK" not in out,
+          f"groups: no names, titles, texts or file ids in the logs ({len(out.splitlines())} lines)")
 
 
 asyncio.run(main())

@@ -388,10 +388,24 @@ class Ctx:
     # the features this user may use (access.FEATURES codes); None = every feature (owners, tests).
     # Hiding is cosmetic: main.py checks the same set when a job is queued.
     features: Optional[frozenset] = None
+    # groups: the panel lives in a group chat (access.PRIVATE_ONLY features are hidden whatever
+    # features says); owner_name is the job owner's first name, RAW (escaped and cut to 32 here);
+    # deliver_private: the patched .ipa goes to the owner's private chat, not this group.
+    in_group: bool = False
+    owner_name: str = ""
+    deliver_private: bool = False
+    bot_username: str = ""                  # for the 'open me in private' link (checked here)
+    # can_read: the bot sees every message in this group (admin or privacy mode off). Anything but
+    # True (False, or None = not checked yet) means it sees only replies to it and commands, so the
+    # group copy asks for files as replies to the panel.
+    can_read: Optional[bool] = None
 
 
 def can(ctx_or_features, code: str) -> bool:
-    """True when feature code is allowed: features None means every feature."""
+    """True when feature code is allowed: features None means every feature. A Ctx in a group
+    never allows the access.PRIVATE_ONLY features (library, presets, Patch again, commands)."""
+    if isinstance(ctx_or_features, Ctx) and ctx_or_features.in_group and code in access.PRIVATE_ONLY:
+        return False
     f = ctx_or_features.features if isinstance(ctx_or_features, Ctx) else ctx_or_features
     if f is None:
         return True
@@ -698,7 +712,10 @@ def _home(ctx: Ctx, tag: str, notice) -> tuple[str, InlineKeyboardMarkup]:
     changes = _change_lines(o) or ["<i>None — the app will be repacked as is.</i>"]
     top = _notice_html(notice)
     tweaks_ok = can(ctx, "tweaks")
-    foot = (["", "<i>Send tweaks any time, or tap 🚀 Start patching.</i>" if tweaks_ok
+    # In a group where the bot sees only replies, a file sent on its own never reaches it.
+    by_reply = bool(ctx.in_group) and ctx.can_read is not True
+    foot = (["", ("<i>Reply to this panel with tweaks any time, or tap 🚀 Start patching.</i>" if by_reply
+                  else "<i>Send tweaks any time, or tap 🚀 Start patching.</i>") if tweaks_ok
              else "<i>Tap 🚀 Start patching when you're ready.</i>"] if items else [])
     if top:
         # The notice gives way to the panel: whole lines past the room left are cut (never the
@@ -717,7 +734,8 @@ def _home(ctx: Ctx, tag: str, notice) -> tuple[str, InlineKeyboardMarkup]:
         lines = [f"• <code>{e(_mid(n, 60))}</code> — {k}" for n, k in items]
         lines = fit_lines(lines, TARGET_TEXT - ulen(assemble([])) - 1, max_lines=8)
     else:
-        lines = ["<i>None yet — send .deb, .dylib, .zip or .cyan files here.</i>" if tweaks_ok
+        lines = [("<i>None yet — reply to this panel with .deb, .dylib, .zip or .cyan files.</i>" if by_reply
+                  else "<i>None yet — send .deb, .dylib, .zip or .cyan files here.</i>") if tweaks_ok
                  else "<i>None.</i>"]
     text = assemble(lines)
     if s.get("ipa") and not ctx.pending:
@@ -931,6 +949,8 @@ def _prompt(ctx: Ctx, tag: str, key, error) -> tuple[str, InlineKeyboardMarkup]:
         lines.append(_notice_html(error))
     now = f"<code>{_short(current, 160)}</code>" if current else "<i>couldn't read</i>"
     lines += [f"Now: {now}", "", e(how), f"<i>{e(rule)}</i>"]
+    if ctx.in_group:
+        lines.append(REPLY_HINT)
     rows = []
     if code == "b":
         lines.append(f"⚠️ <i>{e(BUNDLE_WARNING)}</i>")
@@ -1064,10 +1084,10 @@ def _preset_rename(ctx: Ctx, tag: str, pid, error) -> tuple[str, InlineKeyboardM
     return "\n".join(lines), _kb([[_btn("⬅️ Back", tag, "p:s")]])
 
 
-def again_kb(tag: str, features=None) -> Optional[InlineKeyboardMarkup]:
+def again_kb(tag: str, features=None, in_group: bool = False) -> Optional[InlineKeyboardMarkup]:
     """The 🔁 Patch again button of a finished (or cancelled after Start) job; None when the
-    'again' feature is not in features (None = every feature)."""
-    if not can(features, "again"):
+    'again' feature is not in features (None = every feature) or the panel is in a group."""
+    if in_group or not can(features, "again"):
         return None
     return _kb([[_btn("🔁 Patch again", tag, "ra")]])
 
@@ -1364,8 +1384,12 @@ def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
         ctx.status = {}
     kb: Optional[InlineKeyboardMarkup] = None
     st = ctx.status
+    if ctx.in_group and (name in _PRIVATE_VIEWS or (name == "prompt" and view.prompt_key == PRESET_PROMPT)):
+        # never shows anything from the user's private library or presets inside a group
+        return _with_owner(ctx, f"{PRIVATE_ONLY_HTML}\n{private_hint(ctx.bot_username)}",
+                           _kb([[_btn("⬅️ Back", tag, "p:h")]]) if name != "again" else None)
     if name == "home":
-        return _home(ctx, tag, view.notice)
+        return _with_owner(ctx, *_home(ctx, tag, view.notice))
     if name == "opts":
         text, kb = _opts_view(ctx, tag)
     elif name == "adv":
@@ -1422,10 +1446,11 @@ def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
         started = _started(ctx)
         el = _clock(ctx.now - started) if started is not None and _num(ctx.now) is not None else "0:00"
         steps = _stage_lines(ctx)
+        where = ("<i>You can leave — the app will be sent to you in private.</i>"
+                 if ctx.in_group and ctx.deliver_private else "<i>You can leave — the app will arrive here.</i>")
         text = "\n".join([f"🛠 <b>Patching</b> {_short(_display(ctx), 64)}"]
                          + ([""] + steps if steps else [])
-                         + ["", f"⏱ {el} · max {_lim(ctx.limits, 'timeout_min')} min", "",
-                            "<i>You can leave — the app will arrive here.</i>"])
+                         + ["", f"⏱ {el} · max {_lim(ctx.limits, 'timeout_min')} min", "", where])
         kb = _cancel_kb(tag)
     elif name == "kill":
         text = "🛑 <b>Stop this job?</b>\nPatching stops and all files are deleted."
@@ -1442,27 +1467,49 @@ def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
     elif name == "done":
         el = _elapsed(ctx)
         took = f" in {_dur(el)}" if el is not None else ""
+        where = SENT_PRIVATE if ctx.in_group and ctx.deliver_private else "— it's right below."
         text = (f"✅ <b>Done</b>{took}\n"
-                f"📦 <code>{e(out_name(ctx.spec))}</code> · {_mb(st.get('size'))} MB — it's right below.")
+                f"📦 <code>{e(out_name(ctx.spec))}</code> · {_mb(st.get('size'))} MB {where}")
         checks = _checks_html(warnings_of(st), TARGET_TEXT - ulen(text) - 2)
         if checks and not can(ctx, "again"):  # the arm64e tip points at a button this user lacks
             checks = checks.replace(_AGAIN_TIP, _NO_AGAIN_TIP)
         if checks:
             text += f"\n\n{checks}"
-        kb = again_kb(tag, ctx.features)
+        kb = again_kb(tag, ctx.features, ctx.in_group)
     elif name == "failed":
         text = _failed(ctx)
         if st.get("reason") != "rejected":  # a rejected file would only be rejected again
-            kb = again_kb(tag, ctx.features)
+            kb = again_kb(tag, ctx.features, ctx.in_group)
     elif name == "cancelled":
         text = "🛑 <b>Cancelled</b> — all files for this job were deleted."
         if st.get("state") in ("queued", "running", "cancelled"):  # cancelled after Start: its recipe
-            kb = again_kb(tag, ctx.features)  # is the latest, so Patch again stays one tap away (a discard has none)
+            kb = again_kb(tag, ctx.features, ctx.in_group)  # is the latest, so Patch again stays one tap away (a discard has none)
     else:
         raise ValueError(f"unknown view {name!r}")
     top = _notice_html(view.notice)
-    if top and ulen(top) + 2 + ulen(text) <= MAX_TEXT:  # the notice is dropped rather than overflow
+    room = MAX_TEXT - (ulen(owner_line(ctx)) + 1 if owner_line(ctx) else 0)
+    if top and ulen(top) + 2 + ulen(text) <= room:  # the notice is dropped rather than overflow
         text = f"{top}\n\n{text}"
+    return _with_owner(ctx, text, kb)
+
+
+# views that read the user's private library or presets: never rendered inside a group
+_PRIVATE_VIEWS = ("library", "rename", "presets", "preset_name", "preset_rename", "again")
+
+
+def owner_line(ctx: Ctx) -> str:
+    """'👤 <b>Ann</b>'s app' on top of a group panel (so others see whose it is); '' in private or
+    without a name. The name is raw in Ctx: cleaned, cut to 32 characters and escaped here."""
+    if not ctx.in_group or not isinstance(ctx.owner_name, str):
+        return ""
+    name = " ".join(_clean(ctx.owner_name).split())
+    return f"👤 <b>{_short(name, 32)}</b>'s app" if name else ""
+
+
+def _with_owner(ctx: Ctx, text: str, kb):
+    line = owner_line(ctx)
+    if line and ulen(line) + 1 + ulen(text) <= MAX_TEXT:
+        text = f"{line}\n{text}"
     return text, kb
 
 
@@ -1589,6 +1636,7 @@ def notice(kind: str, /, **kw) -> Html:
     (a preset command's rename errors use cmd_bad / cmd_reserved / cmd_taken)
     refusals (see refusal_html): feature_off: features=   daily_limit: limit=, now=
     staging_limit: n=   maintenance: text=   one_job   queue_limit   addon_limit: max_files=
+    groups: private_only: bot= (the bot's username, for the link)   setup_elsewhere
     """
     name = _short(kw.get("name") or "file", 100)
     if kind in ("added", "replaced"):
@@ -1687,6 +1735,10 @@ def notice(kind: str, /, **kw) -> Html:
         return Html("⏸ <i>Not started — fix the above, then tap</i> <b>🚀 Start patching</b><i>.</i>")
     if kind in _REFUSALS:
         return Html(refusal_html(kind, **kw))
+    if kind == "private_only":
+        return Html(f"{PRIVATE_ONLY_HTML}\n{private_hint(kw.get('bot'))}")
+    if kind == "setup_elsewhere":
+        return Html(SETUP_ELSEWHERE_HTML)
     if kind == "cmd_waiting":
         return Html("⏬ <i>Starting as soon as everything has arrived…</i>")
     if kind == "cmd_still_receiving":
@@ -2081,3 +2133,108 @@ def out_name(spec: dict) -> str:
         stem = _safe_stem(str(info.get("bundle_id") or "").rsplit(".", 1)[-1])
     stem = stem[:100 - len(suffix)] or "app"
     return stem + suffix
+
+
+# ---------- groups ----------
+# Copy for the bot inside group chats. Private-only features (access.PRIVATE_ONLY) are hidden on
+# group panels (can() with Ctx.in_group) and every path refuses them with PRIVATE_ONLY_HTML.
+
+GROUP_START = "g"                                   # deep-link start parameter: t.me/<bot>?start=g
+_BOT_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,31}")
+SENT_PRIVATE = "— 📩 <b>Sent to you in private.</b>"
+SENT_PRIVATE_HTML = "📩 <b>Sent to you in private.</b>"
+REPLY_HINT = "↩️ <b>Reply to this message</b> <i>with it — only your own reply counts.</i>"
+PRIVATE_ONLY_HTML = ("🔒 <b>Open me in private for that.</b>\n<i>Your library, presets, Patch again and "
+                     "reply commands work only in a private chat with me.</i>")
+PRIVATE_ONLY_ALERT = "🔒 Open me in private for that: library, presets, Patch again and reply commands work only there."
+SETUP_ELSEWHERE_HTML = ("⏳ <b>You already have an app set up in another chat.</b>\n"
+                        "<i>Finish it or /cancel it there first.</i>")
+SETUP_ELSEWHERE_ALERT = "⏳ You already have an app set up in another chat. Finish it or /cancel it there first."
+ANON_ADMIN_HTML = ("🕶 <b>I can't tell who you are.</b>\n<i>Turn off “Remain anonymous” in your admin "
+                   "rights to use me here.</i>")
+PRIVATE_FAILED_HTML = ("📩 <i>I couldn't send it to you in private — start a chat with me first. "
+                       "Here it is instead.</i>")
+
+
+def private_link(bot_username) -> Optional[str]:
+    """'https://t.me/<bot>?start=g' for a well-formed bot username (with or without '@'), else None."""
+    u = bot_username.strip().lstrip("@") if isinstance(bot_username, str) else ""
+    return f"https://t.me/{u}?start={GROUP_START}" if _BOT_RE.fullmatch(u) else None
+
+
+def private_hint(bot_username=None) -> str:
+    """One HTML line pointing to the private chat (the bare link, which Telegram makes clickable)."""
+    link = private_link(bot_username)
+    return f"💬 Open me in private: {e(link)}" if link else "💬 <i>Open a private chat with me and send /start.</i>"
+
+
+def private_kb(bot_username) -> Optional[InlineKeyboardMarkup]:
+    """A '💬 Open in private' URL button, or None without a well-formed username."""
+    link = private_link(bot_username)
+    return _kb([[InlineKeyboardButton(text="💬 Open in private", url=link)]]) if link else None
+
+
+def first_name(name, n: int = 32) -> str:
+    """Plain, one-line display form of a raw first name (cut to n), 'someone' when empty."""
+    v = " ".join(_clean(name).split()) if isinstance(name, str) else ""
+    return (v if len(v) <= n else v[:n - 1] + "…") or "someone"
+
+
+def owner_only_alert(name) -> str:
+    """Plain alert (<= 200 characters) for someone pressing another member's panel."""
+    return _plain(f"🔒 This panel belongs to {first_name(name)}. Send your own .ipa to get one.", 200)
+
+
+GROUP_TERMS_VERB = "ok"   # admin_ui.GATE_PREFIX:ok:<uid> (admin_ui.parse_gate / gate_uid read it)
+
+
+def group_terms(uid: int, name) -> tuple[Html, InlineKeyboardMarkup]:
+    """The rights notice in a group, addressed to one user: text and a ✅ I agree button whose
+    callback carries their id ('acc:ok:<uid>'), so nobody else can accept it for them."""
+    text = Html(f"📜 <b>{_short(first_name(name), 32)}, before you start</b>\n"
+                "Only patch apps and tweaks you have the right to modify. Your files are deleted after "
+                "delivery.\n<i>Tap ✅ I agree to continue.</i>")
+    uid = uid if isinstance(uid, int) and not isinstance(uid, bool) and 0 < uid < 10 ** 16 else 0
+    data = f"acc:{GROUP_TERMS_VERB}:{uid}" if uid else f"acc:{GROUP_TERMS_VERB}"
+    return text, _kb([[InlineKeyboardButton(text="✅ I agree", callback_data=data)]])
+
+
+def cant_read_html(bot_username=None) -> str:
+    """For staff in a group where the bot can't see every message (privacy mode on, not an admin)."""
+    return ("👀 <b>I only see replies to me and commands here.</b>\n"
+            "<i>To pick up files people send without replying, make me an admin of this group, or "
+            "turn off my privacy mode in BotFather (/setprivacy → Disable), then remove and re-add me.</i>")
+
+
+def group_welcome(limits: dict, *, tier=None, jobs_today=None, features=None, deliver_private: bool = True,
+                  bot_username=None, maintenance=None, can_read=None) -> str:
+    """The short /start text in a group: send an .ipa here, only you can press your panel, where
+    the app is delivered, your limits, and that the library etc. are private-only. can_read is the
+    group's flag: unless it is True the bot sees only replies to it, so files are asked for as
+    replies (to this message, then to the panel)."""
+    by_reply = can_read is not True
+    L = {k: _lim(limits, k) for k in _LIMIT_DEFAULTS}
+    lines = ["👋 <b>ipabot</b> — iOS app patcher", ""]
+    if isinstance(maintenance, str):
+        lines += [f"🛠 <b>Maintenance</b> — <i>{esc_ml(maintenance, 600) or 'The bot is under maintenance.'}</i>", ""]
+    lines.append("1️⃣ Reply to this message with your <code>.ipa</code> — I'll answer with your own panel."
+                 if by_reply else "1️⃣ Send an <code>.ipa</code> here — I'll answer with your own panel.")
+    if can(features, "tweaks"):
+        lines.append("2️⃣ Reply to your panel with your tweaks, then tap <b>🚀 Start patching</b>." if by_reply
+                     else "2️⃣ Send your tweaks here too, then tap <b>🚀 Start patching</b>.")
+    else:
+        lines.append("2️⃣ Pick options and tap <b>🚀 Start patching</b>.")
+    lines += ["", "🔒 Only you can press your panel's buttons.",
+              "↩️ When I ask for a value, reply to my message.",
+              "📩 The patched app is sent to you in private." if deliver_private
+              else "📦 The patched app is posted here as a reply to your .ipa."]
+    if tier is None:
+        lim = [f"Upload: {_mb_or_gb(L['max_upload_mb'])} per file", f"Add-ons: {L['max_files']} per job"]
+    else:
+        lim = tier_lines(tier, jobs_today)
+    lim.append(f"Time: {L['timeout_min']} min per job · one job per person")
+    lines += ["", "📏 <b>Limits</b>: " + e(" · ".join(lim)), "",
+              "<i>Library, presets, Patch again and reply commands work in private only.</i>",
+              private_hint(bot_username),
+              "<i>Only patch apps and tweaks you have the right to modify.</i>"]
+    return "\n".join(lines)

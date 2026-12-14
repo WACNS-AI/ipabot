@@ -93,6 +93,10 @@ REQUEST = "request"
 PENDING = "pending"
 CLOSED = "closed"
 DECISIONS = (OK, BANNED, MAINTENANCE, TERMS, NEED_MEMBER, REQUEST, PENDING, CLOSED)
+# Store.group_access only (besides OK, BANNED, TERMS, MAINTENANCE):
+GROUP_OFF = "group_off"        # groups disabled, group not allowed, or paused
+ROLES_ONLY = "roles_only"      # the group's rule is "roles" and the sender has none
+GROUP_DECISIONS = (OK, BANNED, GROUP_OFF, ROLES_ONLY, TERMS, MAINTENANCE)
 
 # ---------------------------------------------------------------- features
 
@@ -114,6 +118,8 @@ FEATURES: dict[str, tuple[str, str]] = {
     "commands": ("Reply commands", "⌨️"),
 }
 FEATURE_CODES = tuple(FEATURES)
+# Never allowed inside a group (they read or write the user's private library, presets, recipes).
+PRIVATE_ONLY = frozenset(("library", "presets", "again", "commands"))
 
 # The add-on kinds of bot/main.py (spec fields) and the feature each needs.
 KIND_FEATURE = {"files": "tweaks", "icon": "icon", "plist": "plists", "entitlements": "plists",
@@ -263,6 +269,24 @@ MAINT_TEXT_MAX = 300
 WELCOME_EXTRA_MAX = 500
 _LINK_RE = re.compile(r"^https://t\.me/[A-Za-z0-9_+/\-]{1,100}$")
 
+MAX_GROUPS = 20
+MAX_PENDING_GROUPS = 10
+GROUP_TITLE_MAX = 64
+GROUP_RULES = ("members", "roles")
+GROUP_DELIVER = ("private", "group")
+GROUP_RULE_DEFAULT = "members"     # what allow_group gives a new group
+GROUP_RULE_FALLBACK = "roles"      # what a stored rule that is not valid becomes (fail closed)
+GROUP_KEYS = ("rule", "deliver", "paused", "title")   # set_group's keys
+
+
+def is_group_chat(chat_id) -> bool:
+    """A group or supergroup id (negative). Private chat ids are the user id (positive)."""
+    return isinstance(chat_id, int) and not isinstance(chat_id, bool) and chat_id < 0
+
+
+def valid_group_id(chat_id) -> bool:
+    return is_group_chat(chat_id) and abs(chat_id) < 10 ** 16
+
 
 def clean_text(value, limit: int, multiline: bool = False) -> str:
     """Strip control and bidi/format characters, trim, clip to limit characters.
@@ -321,6 +345,7 @@ def defaults(hard: Hard) -> dict:
         },
         "maintenance": {"on": False, "text": ""},
         "texts": {"welcome_extra": ""},
+        "groups": {"enabled": False, "leave_unknown": True, "list": [], "pending": []},
     }
 
 
@@ -336,6 +361,46 @@ def clean_channel(raw) -> Optional[dict]:
         link = ""
     return {"id": cid, "title": clean_text(raw.get("title"), CHANNEL_TITLE_MAX) or str(cid),
             "link": link}
+
+
+def clean_group(raw) -> Optional[dict]:
+    """One groups.list entry, or None when its id is not a group id. A wrong rule becomes
+    "roles" (fail closed), a wrong deliver "private"; can_read is True, False or None (unknown);
+    gone (the bot was removed from the group) is informational only."""
+    if not isinstance(raw, dict) or not valid_group_id(raw.get("id")):
+        return None
+    cid = raw["id"]
+    can = raw.get("can_read")
+    return {"id": cid, "title": clean_text(raw.get("title"), GROUP_TITLE_MAX) or str(cid),
+            "rule": _choice(raw.get("rule"), GROUP_RULES, GROUP_RULE_FALLBACK),
+            "deliver": _choice(raw.get("deliver"), GROUP_DELIVER, "private"),
+            "paused": _bool(raw.get("paused"), False),
+            "can_read": can if isinstance(can, bool) else None,
+            "gone": _bool(raw.get("gone"), False)}
+
+
+def clean_pending_group(raw) -> Optional[dict]:
+    if not isinstance(raw, dict) or not valid_group_id(raw.get("id")):
+        return None
+    return {"id": raw["id"], "title": clean_text(raw.get("title"), GROUP_TITLE_MAX) or str(raw["id"])}
+
+
+def _normalize_groups(raw) -> dict:
+    g = raw if isinstance(raw, dict) else {}
+    out = {"enabled": _bool(g.get("enabled"), False), "leave_unknown": _bool(g.get("leave_unknown"), True),
+           "list": [], "pending": []}
+    seen: set = set()
+    for x in g.get("list") if isinstance(g.get("list"), list) else []:
+        x = clean_group(x)
+        if x is not None and x["id"] not in seen and len(out["list"]) < MAX_GROUPS:
+            seen.add(x["id"])
+            out["list"].append(x)
+    for x in g.get("pending") if isinstance(g.get("pending"), list) else []:
+        x = clean_pending_group(x)
+        if x is not None and x["id"] not in seen and len(out["pending"]) < MAX_PENDING_GROUPS:
+            seen.add(x["id"])
+            out["pending"].append(x)
+    return out
 
 
 def normalize(raw, hard: Hard) -> dict:
@@ -373,6 +438,7 @@ def normalize(raw, hard: Hard) -> dict:
                         "text": clean_text(m.get("text"), MAINT_TEXT_MAX, multiline=True)}
     tx = raw.get("texts") if isinstance(raw.get("texts"), dict) else {}
     d["texts"] = {"welcome_extra": clean_text(tx.get("welcome_extra"), WELCOME_EXTRA_MAX, multiline=True)}
+    d["groups"] = _normalize_groups(raw.get("groups"))
     return d
 
 
@@ -385,6 +451,7 @@ SETTING_PATHS = (
     ("limits", "queue"),
     ("maintenance", "on"), ("maintenance", "text"),
     ("texts", "welcome_extra"),
+    ("groups", "enabled"), ("groups", "leave_unknown"),
 )
 
 # ---------------------------------------------------------------- users registry
@@ -870,10 +937,12 @@ class Store:
 
     # ------------------------------------------------------------ registry
 
-    def seen(self, uid: int, name: Optional[str] = None, username: Optional[str] = None) -> dict:
+    def seen(self, uid: int, name: Optional[str] = None, username: Optional[str] = None,
+             keep_blocked: bool = False) -> dict:
         """Record an update from uid (first name, username, last seen). Returns a copy.
 
-        Saves at most once per SEEN_SAVE_SEC unless something important changed."""
+        Saves at most once per SEEN_SAVE_SEC unless something important changed. A private update
+        clears 'blocked' (they can be messaged again); keep_blocked=True (group activity) keeps it."""
         t = self.now()
         new = uid not in self.users
         if new and len(self.users) >= MAX_USERS and not self._evictable():
@@ -885,7 +954,7 @@ class Store:
         else:
             e.pop("username", None)
         e["last"] = t
-        unblocked = bool(e.pop("blocked", None))   # they talk to the bot again: save now
+        unblocked = False if keep_blocked else bool(e.pop("blocked", None))  # talk to the bot again: save now
         self._save_users_soon(unblocked)
         return dict(e)
 
@@ -1033,7 +1102,9 @@ class Store:
             return TERMS
         return OK
 
-    def limits(self, uid: int) -> Limits:
+    def limits(self, uid: int, chat_id: Optional[int] = None) -> Limits:
+        """The user's tier limits. chat_id (a group) changes nothing today: in a group with rule
+        members someone without a role is a guest and gets the guest tier, as in private."""
         role = self.role_of(uid)
         if role in STAFF_ROLES:
             return Limits(upload=self.hard.upload_mb * MB, daily=0, staging=0,
@@ -1042,19 +1113,23 @@ class Store:
         return Limits(upload=t["upload_mb"] * MB, daily=t["daily_jobs"], staging=t["staging"],
                       addons=t["addons"], priority=1, queue=self.settings["limits"]["queue"])
 
-    def feature_ok(self, uid: int, code: str) -> bool:
+    def feature_ok(self, uid: int, code: str, chat_id: Optional[int] = None) -> bool:
+        """uid may use the feature. In a group (chat_id < 0) the PRIVATE_ONLY features are
+        never allowed, not even for owners."""
+        if is_group_chat(chat_id) and code in PRIVATE_ONLY:
+            return False
         if uid in self.owners:
             return True
         if code not in FEATURES:
             return False
         return audience_allows(self.settings["features"].get(code, "everyone"), self.role_of(uid))
 
-    def allowed_features(self, uid: int) -> frozenset:
-        return frozenset(c for c in FEATURE_CODES if self.feature_ok(uid, c))
+    def allowed_features(self, uid: int, chat_id: Optional[int] = None) -> frozenset:
+        return frozenset(c for c in FEATURE_CODES if self.feature_ok(uid, c, chat_id))
 
-    def missing_features(self, uid: int, spec: dict) -> list[str]:
-        """Feature codes a spec uses that uid may not use, in panel order."""
-        allowed = self.allowed_features(uid)
+    def missing_features(self, uid: int, spec: dict, chat_id: Optional[int] = None) -> list[str]:
+        """Feature codes a spec uses that uid may not use (in chat_id), in panel order."""
+        allowed = self.allowed_features(uid, chat_id)
         used = features_used(spec)
         return [c for c in FEATURE_CODES if c in used and c not in allowed]
 
@@ -1215,6 +1290,216 @@ class Store:
         raw = json.loads(json.dumps(self.settings))
         raw["channels"] = chans
         return self._commit_settings(actor, normalize(raw, self.hard), "channel_remove", "channel", chat_id)
+
+    # ------------------------------------------------------------ groups
+
+    def groups_enabled(self) -> bool:
+        """The groups switch as set (group_access also refuses non-owners in degraded mode)."""
+        return bool(self.settings["groups"]["enabled"])
+
+    def group(self, chat_id) -> Optional[dict]:
+        """A copy of the allowed group's entry, or None when it is not in the list."""
+        for g in self.settings["groups"]["list"]:
+            if g["id"] == chat_id:
+                return dict(g)
+        return None
+
+    def groups(self) -> list[dict]:
+        return [dict(g) for g in self.settings["groups"]["list"]]
+
+    def pending_groups(self) -> list[dict]:
+        return [dict(g) for g in self.settings["groups"]["pending"]]
+
+    def is_pending_group(self, chat_id) -> bool:
+        return any(g["id"] == chat_id for g in self.settings["groups"]["pending"])
+
+    def group_access(self, uid: int, chat_id) -> str:
+        """ok, banned, group_off, roles_only, terms or maintenance for uid writing in chat_id.
+
+        group_off (for everybody, owners too): groups disabled, the group not allowed or
+        paused, or degraded mode for anyone but an owner. Channel membership is never needed
+        inside a group. Rule members: anyone not banned (no role = guest tier); rule roles:
+        user and up. Terms apply to non-staff as in private."""
+        if not self.groups_enabled():
+            return GROUP_OFF
+        g = self.group(chat_id)
+        if g is None or g["paused"]:
+            return GROUP_OFF
+        if uid in self.owners:
+            return OK
+        if self.bad:
+            return GROUP_OFF
+        if self.is_banned(uid):
+            return BANNED
+        role = self.role_of(uid)
+        if g["rule"] != "members" and role == GUEST:
+            return ROLES_ONLY
+        if self.settings["maintenance"]["on"] and role not in STAFF_ROLES:
+            return MAINTENANCE
+        if role in STAFF_ROLES:
+            return OK
+        e = self.users.get(uid) or {}
+        if self.settings["access"]["terms"] and not e.get("terms"):
+            return TERMS
+        return OK
+
+    def _groups_raw(self) -> dict:
+        return json.loads(json.dumps(self.settings))
+
+    def _group_guard(self, actor: int) -> str:
+        if not self.perm(actor, "settings"):
+            return "perm"
+        if self.bad:
+            return "degraded"
+        return ""
+
+    def allow_group(self, actor: int, chat_id: int, title: str = "", rule: str = GROUP_RULE_DEFAULT,
+                    deliver: str = "private") -> tuple[bool, str]:
+        """Allow a group (or update the title of an allowed one); drops it from pending.
+        Reasons: perm, degraded, bad, full, io."""
+        why = self._group_guard(actor)
+        if why:
+            return False, why
+        if not valid_group_id(chat_id) or rule not in GROUP_RULES or deliver not in GROUP_DELIVER:
+            return False, "bad"
+        raw = self._groups_raw()
+        lst = raw["groups"]["list"]
+        for x in lst:
+            if x["id"] == chat_id:
+                if title:
+                    x["title"] = title
+                x["gone"] = False
+                break
+        else:
+            if len(lst) >= MAX_GROUPS:
+                return False, "full"
+            lst.append({"id": chat_id, "title": title, "rule": rule, "deliver": deliver,
+                        "paused": False, "can_read": None, "gone": False})
+        raw["groups"]["pending"] = [x for x in raw["groups"]["pending"] if x["id"] != chat_id]
+        return self._commit_settings(actor, normalize(raw, self.hard), "group_allow", "group", chat_id)
+
+    def remove_group(self, actor: int, chat_id: int) -> tuple[bool, str]:
+        """Take a group off the list (the bot should leave it). Reasons: perm, degraded, none, io."""
+        why = self._group_guard(actor)
+        if why:
+            return False, why
+        raw = self._groups_raw()
+        lst = raw["groups"]["list"]
+        keep = [x for x in lst if x["id"] != chat_id]
+        if len(keep) == len(lst):
+            return False, "none"
+        raw["groups"]["list"] = keep
+        return self._commit_settings(actor, normalize(raw, self.hard), "group_remove", "group", chat_id)
+
+    def set_group(self, actor: int, chat_id: int, key: str, value) -> tuple[bool, str]:
+        """Change one key of an allowed group: rule ("members"/"roles"), deliver
+        ("private"/"group"), paused (bool) or title (str). Reasons: perm, degraded, none,
+        bad_key, bad_value, io."""
+        why = self._group_guard(actor)
+        if why:
+            return False, why
+        if key not in GROUP_KEYS:
+            return False, "bad_key"
+        ok = {"rule": lambda v: v in GROUP_RULES, "deliver": lambda v: v in GROUP_DELIVER,
+              "paused": lambda v: isinstance(v, bool), "title": lambda v: isinstance(v, str)}[key]
+        if not ok(value):
+            return False, "bad_value"
+        raw = self._groups_raw()
+        for x in raw["groups"]["list"]:
+            if x["id"] == chat_id:
+                x[key] = value
+                break
+        else:
+            return False, "none"
+        shown = f"{len(value)} chars" if key == "title" else value
+        return self._commit_settings(actor, normalize(raw, self.hard), "group_set",
+                                     f"group {chat_id} {key}", shown)
+
+    def add_pending_group(self, actor: int, chat_id: int, title: str = "") -> tuple[bool, str]:
+        """Staff (perm settings) added the bot to a group that is not allowed: remember it so
+        the panel can offer Allow. The oldest pending one is dropped when MAX_PENDING_GROUPS are
+        waiting. Reasons: perm, degraded, bad, allowed (already in the list), io."""
+        why = self._group_guard(actor)
+        if why:
+            return False, why
+        if not valid_group_id(chat_id):
+            return False, "bad"
+        if self.group(chat_id) is not None:
+            return False, "allowed"
+        raw = self._groups_raw()
+        pend = [x for x in raw["groups"]["pending"] if x["id"] != chat_id]
+        pend.append({"id": chat_id, "title": title})
+        raw["groups"]["pending"] = pend[-MAX_PENDING_GROUPS:]
+        return self._commit_settings(actor, normalize(raw, self.hard), "group_pending", "group", chat_id)
+
+    def remove_pending_group(self, actor: int, chat_id: int) -> tuple[bool, str]:
+        """Ignore a pending group. Reasons: perm, degraded, none, io."""
+        why = self._group_guard(actor)
+        if why:
+            return False, why
+        raw = self._groups_raw()
+        pend = raw["groups"]["pending"]
+        keep = [x for x in pend if x["id"] != chat_id]
+        if len(keep) == len(pend):
+            return False, "none"
+        raw["groups"]["pending"] = keep
+        return self._commit_settings(actor, normalize(raw, self.hard), "group_ignore", "group", chat_id)
+
+    def _system_group_change(self, raw: dict, act: str, what: str, value) -> bool:
+        """A change the bot makes by itself (migration, can_read, gone): saved and audited with
+        by=0 (the bot). False in degraded mode or on a write error (memory unchanged)."""
+        if self.bad:
+            return False
+        ok, _ = self._commit_settings(0, normalize(raw, self.hard), act, what, value)
+        return ok
+
+    def migrate_group(self, old_id: int, new_id: int) -> bool:
+        """A group became a supergroup: move its entry (allowed or pending) to the new id. When
+        the new id is already listed, the old entry's settings win and the duplicate goes.
+        False when nothing changed."""
+        if not valid_group_id(old_id) or not valid_group_id(new_id) or old_id == new_id:
+            return False
+        raw = self._groups_raw()
+        g = raw["groups"]
+        hit = False
+        for name in ("list", "pending"):
+            if any(x["id"] == old_id for x in g[name]):
+                hit = True
+                g[name] = [x for x in g[name] if x["id"] != new_id]
+                for x in g[name]:
+                    if x["id"] == old_id:
+                        x["id"] = new_id
+        if not hit:
+            return False
+        if any(x["id"] == new_id for x in g["list"]):
+            g["pending"] = [x for x in g["pending"] if x["id"] != new_id]
+        return self._system_group_change(raw, "group_migrate", f"group {old_id}", new_id)
+
+    def _set_group_field(self, chat_id: int, key: str, value) -> bool:
+        raw = self._groups_raw()
+        for x in raw["groups"]["list"]:
+            if x["id"] == chat_id:
+                if x.get(key) == value and type(x.get(key)) is type(value):
+                    return False
+                x[key] = value
+                break
+        else:
+            return False
+        return self._system_group_change(raw, "group_state", f"group {chat_id} {key}", value)
+
+    def set_group_can_read(self, chat_id: int, can_read: Optional[bool]) -> bool:
+        """Can the bot read every message there (admin, or privacy mode off)? None = unknown.
+        False when nothing changed or the group is not allowed."""
+        if can_read is not None and not isinstance(can_read, bool):
+            return False
+        return self._set_group_field(chat_id, "can_read", can_read)
+
+    def set_group_gone(self, chat_id: int, gone: bool) -> bool:
+        """The bot was removed from (or re-added to) an allowed group. Informational: the entry
+        stays, access does not depend on it. False when nothing changed."""
+        if not isinstance(gone, bool):
+            return False
+        return self._set_group_field(chat_id, "gone", gone)
 
     # ------------------------------------------------------------ broadcast
 

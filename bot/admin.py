@@ -85,6 +85,11 @@ def _status(cm) -> str:
     return str(getattr(st, "value", st) or "")
 
 
+def member_status(cm) -> str:
+    """A ChatMember's status as a plain string ('' when unknown)."""
+    return _status(cm)
+
+
 def is_member_status(cm) -> bool:
     """A getChatMember result that counts as a member: creator, administrator, member, or
     restricted while still in the chat."""
@@ -112,6 +117,7 @@ class Admin:
         self.progress_every = BROADCAST_PROGRESS
         self.alerted: set[int] = set()               # ex-staff already told "no longer have access"
         self.roles_seen: Optional[tuple[set, set]] = None  # see _role_history
+        self.group_msgs: dict[int, list[tuple[int, int]]] = {}  # group id -> 'You added me' messages
 
     # ------------------------------------------------------------ routing helpers
 
@@ -351,7 +357,8 @@ class Admin:
                         "uid": owner if isinstance(owner, int) else None,
                         "size": size if isinstance(size, int) and not isinstance(size, bool) else 0,
                         "age": max(0.0, now - job.created),
-                        "staff": isinstance(owner, int) and self.store.is_staff(owner)})
+                        "staff": isinstance(owner, int) and self.store.is_staff(owner),
+                        "group": access.is_group_chat(job.spec.get("chat_id"))})
         return out
 
     def find_job(self, tag: str) -> Optional[jq.Job]:
@@ -385,7 +392,8 @@ class Admin:
             actor=uid, role=self.store.role_of(uid), perms=self.perms(uid), settings=self.store.settings,
             hard=self.store.hard, owners=self.store.owners, users=self.store.users, now=self.store.now(),
             disk_free_gb=free, warnings=sorted(self.store.bad), channel_status=dict(self.channel_status),
-            tab=st["tab"], page=st["page"], target=st["target"], came_from=st.get("from", "us"),
+            tab=st["tab"], page=st["page"], target=st["target"], group=st.get("group"),
+            came_from=st.get("from", "us"),
             salvaged=self.store.salvaged, jobs=jobs, queue_now=len(jobs),
             stats=self.store.stats,
             audit=list(reversed(self.store.read_audit(20))) if view == "au" else [],  # oldest first
@@ -406,6 +414,8 @@ class Admin:
             return admin_ui.broadcast_confirm(ctx)
         if view == "jobc":
             return admin_ui.job_cancel_confirm(ctx, st.get("job") or "")
+        if view == "gconf":
+            return admin_ui.group_remove_confirm(ctx, st.get("group"))
         return admin_ui.render(view, ctx)
 
     async def show(self, uid: int, notice=None, new: bool = False, mid: Optional[int] = None) -> None:
@@ -678,6 +688,19 @@ class Admin:
             # a request notice: answer it there, the panel is not involved
             alert = await self.answer_request(uid, verb, int(args[0]))
             return alert, alert is not None and alert != admin_ui.DONE_ALERT
+        if not on_panel and verb in ("ga", "gi"):
+            # the 'You added me to a group' message: answered there, the panel is not involved
+            async with self.store.lock:
+                notice, alert = self.answer_group(uid, verb, int(args[0]))
+            here = (uid, msg.message_id)
+            if here not in self.group_msgs.get(int(args[0]), []):  # sent before a restart
+                self.group_msgs.setdefault(int(args[0]), []).append(here)
+            await self.mark_group_msgs(int(args[0]), notice)
+            if verb == "ga" and notice == "allowed":
+                self.check_group_soon(int(args[0]))
+            if verb == "gi" and notice == "ignored":
+                await self.leave_ignored(int(args[0]))
+            return (alert, True) if alert else (admin_ui.DONE_ALERT, False)
         if not on_panel and verb == "uc":
             # 👤 Card on a request notice: the card opens as a new panel. The notice stays a
             # notice (answering the request later edits it, and must never edit a panel).
@@ -820,6 +843,47 @@ class Admin:
         elif verb == "bd":
             self.drafts.pop(uid, None)
             st["view"] = "bc"
+        elif verb in ("ge", "gl"):
+            ok, why = s.set_setting(uid, ("groups", "enabled" if verb == "ge" else "leave_unknown"), args[0] == "1")
+            if not ok:
+                return None, WHY.get(why, WHY["bad"])
+            st["view"] = "gr"
+        elif verb == "gc":
+            st.update(view="gcard", group=int(args[0]))
+        elif verb in ("gq", "gd", "gp"):
+            gid = int(args[0])
+            st.update(view="gcard", group=gid)
+            key, value = {"gq": ("rule", admin_ui.GROUP_RULE_CODES.get(args[1])),
+                          "gd": ("deliver", admin_ui.GROUP_DELIVER_CODES.get(args[1])),
+                          "gp": ("paused", args[1] == "1")}[verb]
+            ok, why = s.set_group(uid, gid, key, value)
+            if not ok:
+                return None, WHY.get(why, WHY["bad"])
+        elif verb == "gx":
+            st.update(view="gconf", group=int(args[0]))
+        elif verb == "gk":
+            gid = int(args[0])
+            st.update(view="gr", group=None)
+            ok, why = s.remove_group(uid, gid)
+            if not ok:
+                return None, WHY.get(why, WHY["bad"])
+            log.info("group %s removed from the control panel; leaving it", gid)
+            await self.app.quietly(self.app.bot.leave_chat(gid))
+            return "Removed. The bot left the group.", None
+        elif verb in ("ga", "gi"):
+            gid = int(args[0])
+            st["view"] = "gr"
+            outcome, alert = self.answer_group(uid, verb, gid)
+            if alert:
+                return None, alert
+            await self.mark_group_msgs(gid, outcome)
+            if verb == "ga":
+                self.check_group_soon(gid)
+                return "Allowed.", None
+            if outcome == "ignored":
+                await self.leave_ignored(gid)
+                return "Ignored. The bot left the group.", None
+            return "Ignored.", None
         elif verb == "wc":
             users_bad = access.USERS_FILE in s.bad
             if not s.clear_bad(uid):
@@ -829,6 +893,64 @@ class Admin:
                 done += " " + admin_ui.salvage_text(s.salvaged, done=True)
             return done, None
         return None, None
+
+    # ------------------------------------------------------------ groups
+
+    def answer_group(self, uid: int, verb: str, gid: int) -> tuple[Optional[str], Optional[str]]:
+        """Allow (ga) or ignore (gi) a pending group. Caller holds the store lock. Returns
+        (outcome 'allowed' / 'ignored' / 'gone', alert or None)."""
+        s = self.store
+        pend = next((p for p in s.pending_groups() if p["id"] == gid), None)
+        if verb == "ga":
+            if pend is None and s.group(gid) is None:
+                return "gone", "That group is no longer waiting."
+            ok, why = s.allow_group(uid, gid, (pend or {}).get("title") or "")
+            if not ok:
+                return None, WHY.get(why, WHY["bad"])
+            log.info("group %s allowed from the control panel", gid)
+            return "allowed", None
+        ok, why = s.remove_pending_group(uid, gid)
+        if not ok:
+            return ("gone", "That group is no longer waiting.") if why == "none" else (None, WHY.get(why, WHY["bad"]))
+        return "ignored", None
+
+    async def leave_ignored(self, gid: int) -> None:
+        """🚫 Ignore on a pending group: the bot leaves it too (no other screen could make it leave
+        later). Never an allowed group (allowed from another message meanwhile)."""
+        if self.store.group(gid) is not None:
+            return
+        log.info("pending group %s ignored from the control panel; leaving it", gid)
+        await self.app.quietly(self.app.bot.leave_chat(gid))
+
+    def check_group_soon(self, gid: int) -> None:
+        """Record in the background whether the bot sees every message there (it takes the store
+        lock, so never awaited under it)."""
+        task = asyncio.create_task(self.app.check_group_read(gid))
+        self.app.tasks.add(task)
+        task.add_done_callback(self.app.tasks.discard)
+
+    async def send_group_added(self, uid: int, gid: int, title: str) -> None:
+        """'You added me to a group' with Allow / Ignore, in the staff member's private chat."""
+        text, kb = admin_ui.group_added(gid, title)
+        m = await self.app.quietly(self.app.bot.send_message(uid, text, reply_markup=kb))
+        if isinstance(m, Message):
+            if len(self.group_msgs) > 50:
+                self.group_msgs.pop(next(iter(self.group_msgs)))
+            self.group_msgs.setdefault(gid, []).append((uid, m.message_id))
+            self.group_msgs[gid] = self.group_msgs[gid][-5:]
+
+    async def mark_group_msgs(self, gid: int, outcome: Optional[str]) -> None:
+        """The 'You added me' messages for gid say how it was answered, without buttons."""
+        if outcome is None:
+            return
+        title = next((g.get("title") for g in self.store.groups() + self.store.pending_groups()
+                      if g["id"] == gid), "")
+        text = admin_ui.group_added_done(gid, title, outcome)
+        if outcome == "ignored" and "left" not in admin_ui.group_added_done(0, "", outcome):
+            text += "\n<i>I left the group.</i>"
+        for chat, mid in self.group_msgs.pop(gid, []):
+            await self.app.quietly(self.app.bot.edit_message_text(text=text, chat_id=chat, message_id=mid,
+                                                                  reply_markup=None))
 
     async def answer_request(self, uid: int, verb: str, target: int, locked: bool = False) -> Optional[str]:
         """Approve (ra), deny (rd) or deny and ban (rb) target's request. Tells the requester

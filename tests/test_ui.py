@@ -1993,3 +1993,195 @@ class WelcomeAndRefusals(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def group_ctx(hostile: str = "", deliver_private: bool = True) -> "ui.Ctx":
+    ctx = max_ctx(hostile)
+    ctx.in_group = True
+    ctx.owner_name = (hostile or "Ann") * 30
+    ctx.deliver_private = deliver_private
+    ctx.bot_username = "ipa_test_bot"
+    return ctx
+
+
+PRIVATE_VERBS = ("p:b", "p:s", "ps", "ra", "lb", "lr", "lc", "pa", "pd", "px", "pr", "sv")
+
+
+@unittest.skipUnless(HAVE_AIOGRAM, "aiogram is not installed")
+class Groups(unittest.TestCase):
+    def test_every_view_fits_in_a_group(self):
+        for hostile in ("", EVIL, "&", "\U0001F600"):
+            for dp in (True, False):
+                ctx = group_ctx(hostile, dp)
+                for name, text, kb in every_view(ctx):
+                    with self.subTest(h=hostile, view=name):
+                        self.assertLessEqual(ui.ulen(text), ui.MAX_TEXT)
+                        check_html(self, text, name)
+                        self.assertNotIn(FAKE_FILE_ID, text)
+                        for d in callbacks(kb):
+                            self.assertIsNotNone(ui.parse_cb(d), d)
+                            self.assertFalse(any(d.endswith(":" + v) or (":" + v + ":") in d
+                                                 for v in PRIVATE_VERBS), (name, d))
+
+    def test_private_items_never_shown_in_a_group(self):
+        ctx = group_ctx()
+        marks = ["L" * 12, "P" * 12, "/t" + "x" * 17, "/p" + "y" * 17]
+        priv = "\n".join(t for _n, t, _k in every_view(max_ctx()))
+        for m in marks:
+            self.assertIn(m, priv)   # the marks do show in private
+        for name, text, kb in every_view(ctx):
+            for m in marks:
+                self.assertNotIn(m, text, name)
+            for b in [b for row in (kb.inline_keyboard if kb else []) for b in row]:
+                self.assertNotIn("LLLL", b.text, name)
+                self.assertNotIn("PPPP", b.text, name)
+
+    def test_owner_line(self):
+        ctx = group_ctx(EVIL)
+        text, _ = ui.render(ui.View("home"), ctx)
+        self.assertTrue(text.startswith("👤 <b>"), text[:80])
+        first = text.split("\n", 1)[0]
+        self.assertIn("'s app", first)
+        self.assertLessEqual(len(re.sub(r"&\w+;", "x", first)), 60)
+        check_html(self, first)
+        for name in ("queued", "running", "done", "failed", "cancelled", "files"):
+            self.assertTrue(ui.render(ui.View(name), ctx)[0].startswith("👤 <b>"), name)
+        # private chats, or no name: unchanged
+        plain = max_ctx()
+        self.assertEqual(ui.owner_line(plain), "")
+        ctx = group_ctx()
+        ctx.owner_name = " \u202e "
+        self.assertEqual(ui.owner_line(ctx), "")
+        priv = max_ctx()
+        priv.owner_name = "Ann"
+        self.assertEqual(ui.render(ui.View("home"), priv), ui.render(ui.View("home"), max_ctx()))
+
+    def test_home_hides_private_only_buttons(self):
+        ctx = group_ctx()
+        ctx.features = None  # owners: every feature, still hidden in a group
+        for view in ("home", "opts", "files", "done", "failed", "cancelled"):
+            data = callbacks(ui.render(ui.View(view), ctx)[1])
+            for v in PRIVATE_VERBS:
+                self.assertNotIn(f"{TAG}:{v}", data, view)
+            self.assertFalse(any(d.startswith(f"{TAG}:sv:") for d in data), view)
+        for st in ({"state": "done", "size": 5, "warnings": [{"code": "arm64e"}]},
+                   {"state": "failed", "reason": "timeout"}, {"state": "cancelled"}):
+            ctx.status = st
+            for view in ("home", "opts", "files", "done", "failed", "cancelled"):
+                text = ui.render(ui.View(view), ctx)[0]
+                for word in ("Patch again", "📚", "⭐", "💾", "/library"):
+                    self.assertNotIn(word, text, (view, st["state"]))
+        priv = max_ctx()
+        self.assertIn(f"{TAG}:p:b", callbacks(ui.render(ui.View("home"), priv)[1]))
+        self.assertIn(f"{TAG}:ra", callbacks(ui.render(ui.View("done"), priv)[1]))
+        self.assertIsNone(ui.again_kb(TAG, None, in_group=True))
+        self.assertIsNotNone(ui.again_kb(TAG, None))
+        self.assertFalse(ui.can(group_ctx(), "library"))
+        self.assertTrue(ui.can(group_ctx(), "tweaks"))
+        self.assertTrue(ui.can(None, "library"))
+
+    def test_private_views_refuse(self):
+        ctx = group_ctx()
+        for view in ("library", "presets", "preset_name", "again"):
+            text, kb = ui.render(ui.View(view), ctx)
+            self.assertIn("Open me in private", text, view)
+            self.assertIn("https://t.me/ipa_test_bot?start=g", text, view)
+
+    def test_delivery_copy(self):
+        ctx = group_ctx(deliver_private=True)
+        ctx.status = {"state": "done", "size": 5 * ui.MB, "started": 1.0, "finished": 5.0}
+        done = ui.render(ui.View("done"), ctx)[0]
+        self.assertIn("Sent to you in private", done)
+        self.assertNotIn("right below", done)
+        self.assertIn("in private", ui.render(ui.View("running"), ctx)[0])
+        ctx.deliver_private = False
+        self.assertIn("right below", ui.render(ui.View("done"), ctx)[0])
+        self.assertIn("arrive here", ui.render(ui.View("running"), ctx)[0])
+        check_html(self, ui.PRIVATE_FAILED_HTML)
+        check_html(self, ui.SENT_PRIVATE_HTML)
+
+    def test_prompt_asks_for_a_reply(self):
+        for key in PROMPT_KEYS:
+            self.assertIn("Reply to this message", ui.render(ui.View("prompt", prompt_key=key), group_ctx())[0])
+            self.assertNotIn("Reply to this message", ui.render(ui.View("prompt", prompt_key=key), max_ctx())[0])
+
+    def test_links_and_alerts(self):
+        self.assertEqual(ui.private_link("@ipa_test_bot"), "https://t.me/ipa_test_bot?start=g")
+        for bad in (None, "", "a", "x/y", "ipa bot", "ipa_test_bot?x=1", EVIL, "1abc", "a" * 33):
+            self.assertIsNone(ui.private_link(bad), bad)
+            self.assertIsNone(ui.private_kb(bad))
+            check_html(self, ui.private_hint(bad))
+        (btn,) = [b for row in ui.private_kb("ipa_test_bot").inline_keyboard for b in row]
+        self.assertEqual(btn.url, "https://t.me/ipa_test_bot?start=g")
+        for name in ("Ann", EVIL * 50, "", None, "\U0001F600" * 100):
+            a = ui.owner_only_alert(name)
+            self.assertLessEqual(len(a), 200)
+            self.assertIn("belongs to", a)
+            for ch in BIDI:
+                self.assertNotIn(ch, a)
+        self.assertIn("someone", ui.owner_only_alert(""))
+        for a in (ui.PRIVATE_ONLY_ALERT, ui.SETUP_ELSEWHERE_ALERT):
+            self.assertLessEqual(len(a), 200)
+        for t in (ui.ANON_ADMIN_HTML, ui.SETUP_ELSEWHERE_HTML, ui.PRIVATE_ONLY_HTML, ui.cant_read_html(),
+                  ui.notice("private_only", bot="ipa_test_bot"), ui.notice("private_only"),
+                  ui.notice("setup_elsewhere")):
+            check_html(self, t)
+        self.assertIn("Remain anonymous", ui.ANON_ADMIN_HTML)
+        self.assertIn("/setprivacy", ui.cant_read_html())
+
+    def test_group_terms(self):
+        text, kb = ui.group_terms(9999999999999999, EVIL * 40)
+        check_html(self, text)
+        (btn,) = [b for row in kb.inline_keyboard for b in row]
+        self.assertEqual(btn.callback_data, "acc:ok:9999999999999999")
+        self.assertIsNone(ui.parse_cb(btn.callback_data))
+        self.assertEqual(ui.group_terms(0, "x")[1].inline_keyboard[0][0].callback_data, "acc:ok")
+
+    def test_group_welcome(self):
+        tier = {"upload": 1024 * ui.MB, "daily": 5, "staging": 1, "addons": 10}
+        for kw in ({}, {"tier": tier, "jobs_today": 2}, {"features": frozenset()},
+                   {"deliver_private": False, "bot_username": "ipa_test_bot", "maintenance": EVIL * 500}):
+            text = ui.group_welcome({}, **kw)
+            check_html(self, text)
+            self.assertLessEqual(ui.ulen(text), 4096)
+            self.assertIn("Only you can press", text)
+        self.assertIn("sent to you in private", ui.group_welcome({}))
+        self.assertIn("posted here", ui.group_welcome({}, deliver_private=False))
+        self.assertIn("3 left today", ui.group_welcome({}, tier=tier, jobs_today=2))
+
+    def test_group_welcome_reply_only(self):
+        """Unless the bot sees every message (can_read True), files must be sent as replies:
+        Telegram never delivers a plain file to a bot in privacy mode."""
+        for can_read in (None, False):
+            text = ui.group_welcome({}, can_read=can_read)
+            check_html(self, text)
+            self.assertIn("Reply to this message with your <code>.ipa</code>", text)
+            self.assertIn("Reply to your panel with your tweaks", text)
+            self.assertNotIn("Send an <code>.ipa</code> here", text)
+            self.assertNotIn("tweaks here too", text)
+            self.assertNotIn("Reply to your panel", ui.group_welcome({}, can_read=can_read, features=frozenset()))
+        text = ui.group_welcome({}, can_read=True)
+        self.assertIn("Send an <code>.ipa</code> here", text)
+        self.assertIn("Send your tweaks here too", text)
+        self.assertNotIn("Reply to this message", text)
+
+    def test_group_panel_reply_only(self):
+        def home(in_group, can_read, files):
+            ctx = group_ctx() if in_group else max_ctx()
+            ctx.features = None
+            ctx.can_read = can_read
+            ctx.status = {"state": "staging"}
+            if not files:
+                ctx.spec.update(files=[], cyan=[], icon=None, plist=None, entitlements=None)
+            text = ui.render(ui.View("home"), ctx)[0]
+            check_html(self, text)
+            return text
+        for can_read in (None, False):
+            self.assertIn("reply to this panel with .deb", home(True, can_read, False))
+            self.assertIn("Reply to this panel with tweaks any time", home(True, can_read, True))
+        self.assertIn("send .deb, .dylib, .zip or .cyan files here", home(True, True, False))
+        self.assertIn("Send tweaks any time", home(True, True, True))
+        # private chats: never the reply wording, whatever can_read says
+        for can_read in (None, False, True):
+            self.assertIn("send .deb, .dylib, .zip or .cyan files here", home(False, can_read, False))
+            self.assertNotIn("Reply to this panel", home(False, can_read, True))

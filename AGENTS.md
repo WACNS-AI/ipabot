@@ -15,10 +15,10 @@ for the full picture.
 
 | Path | What |
 |---|---|
-| `bot/main.py` | aiogram app: the access middleware (`gate`), per-user limits and feature checks on every path, uploads, the one-panel UI, queueing, delivery (with the icon thumbnail), reply to start, Patch again, the tweak library, presets, reply commands, janitor loop |
+| `bot/main.py` | aiogram app: the access middleware (`gate`, `group_gate`), per-user limits and feature checks on every path, uploads, the one-panel UI, queueing, delivery (with the icon thumbnail; private or group for group jobs), the group flood limiter (`GroupBot`/`App.limit`), reply to start, Patch again, the tweak library, presets, reply commands, janitor loop |
 | `bot/ui.py` | every user-facing string and view (pure functions, no I/O) |
 | `bot/access.py` | roles, access modes, features, per-tier limits, the users registry, audit and stats (`Store`, files under `STATE_DIR`; no aiogram) |
-| `bot/admin.py` | the control panel (`/admin`): its buttons and prompts, the gate's buttons (I agree, Ask for access, I joined), channel membership with a cache, requests, broadcast, cancelling jobs |
+| `bot/admin.py` | the control panel (`/admin`): its buttons and prompts, the gate's buttons (I agree, Ask for access, I joined), channel membership with a cache, requests, broadcast, cancelling jobs, 👪 Groups (allow, ignore, rule, delivery, pause, remove) |
 | `bot/admin_ui.py` | the panel's texts, keyboards and `adm:`/`acc:` callback grammar (pure) |
 | `bot/janitor.py` | deletes old job folders, week-old Patch again recipes and the Bot API cache (never the tweak library or the presets) |
 | `bot/appinfo.py` | reads Info.plist out of the `.ipa` for the app card (display only), and finds known injected items by member name |
@@ -38,9 +38,10 @@ for the full picture.
 `ALLOWED_USER_IDS` are the **owners** (env only, never stored): nothing can demote, ban, limit or lock
 them out, and the bot refuses to start without one. Everyone else is admin / manager / user (stored in
 `<STATE_DIR>/users.json`) or a guest; the owners open the bot to others from `/admin` (README, *Control
-panel*). With default settings only the owners can use it, exactly as before the panel existed.
+panel*). With default settings only the owners can use it, exactly as before the panel existed, and only in private
+chats: groups are off until staff turn them on and allow a group (README, *Groups*).
 `STATE_DIR` (`/opt/ipabot/state`) is mounted into the bot only, never into the worker. Steps outside
-the bot (making the bot a channel admin, BotFather texts) are the owner's.
+the bot (making the bot a channel or group admin, BotFather texts and privacy mode) are the owner's.
 
 ## The three containers
 
@@ -188,4 +189,39 @@ Some worker tests are POSIX-only and skip on Windows; `tests/e2e_worker.py` runs
   `start_broadcast` under the store lock), so demoting or banning the sender stops it.
 - **Stats count a finished job once** (`App.record`, just before the job folder is deleted).
 - **Never log** a user's name, username, a broadcast text or a channel title; user ids are fine.
+- **Groups are off by default** and `group_gate` returns before anything (no `seen`, no call) while they are:
+  the old smoke check "group chat gets no reply" must stay `calls == []`. Only a real user passes (not an
+  anonymous admin `sender_chat`, an automatic forward or a bot), in an allowed unpaused group, admitted by
+  `Store.group_access` (never `access()`/membership). Chatter (not a file, photo, command or reply to the bot) is
+  dropped in the gate. Banned people get an empty callback answer, before any gate (`acc:`) button is looked at. Only
+  an admitted (OK) user is registered (`group_seen`), and only when already known, pressing a button, or writing to
+  the bot (an `.ipa`, a command for it, a reply to it): never chatter, and group activity never clears `blocked`. A
+  gate button naming another id never reads the registry: the name only for a rights notice the bot sent to that
+  user in that chat (`App.terms_msgs`), else `NOT_YOURS_ALERT`. `my_chat_member` (in `allowed_updates`) adds pending
+  groups / leaves / marks gone / sets `can_read`; the bot appearing in an unknown supergroup waits `migrate_wait`
+  (5 s) and looks again under the store lock (an upgrade's migrate message may come second). `can_read` is True
+  for admin/creator; for a plain member it is getMe's privacy setting only at a join (left -> member; for a pending
+  group remembered in `joined_read` for Allow), otherwise None (unknown): a group keeps the privacy mode it had when
+  the bot joined. 🚫 Ignore on a pending group also leaves it. `migrate_to/from_chat_id` moves the group and its
+  jobs (panel ids dropped).
+- **Group jobs** carry `spec["chat_id"]` (the group), `thread_id` (forum topic, only when `is_topic_message`) and
+  `reply_to` (the user's `.ipa`). Every send for the job passes `message_thread_id`; a new group panel answers
+  `reply_to`. A press on someone else's panel gets `ui.owner_only_alert`. One setup per user across chats: every
+  path that would add to or replace a setup checks `chat_of(job) == chat` first (`open_job` raises otherwise).
+  Private-only features (`access.PRIVATE_ONLY`) are refused on every path in a group with `ui.notice("private_only")`
+  / `ui.PRIVATE_ONLY_ALERT`; auto-apply never runs and a group job saves no recipe. In a group, text counts only as
+  a reply to the user's own prompt (their panel), an icon only as a reply to the icon prompt, and other people's
+  files are ignored silently.
+- **The group flood limiter** is `GroupBot.__call__` -> `App.limit` (not a session middleware: tests swap the
+  session). Every Send/Edit/Delete/reaction into a group starts `group_gap` (3.5 s) after the previous one there;
+  progress edits (tracker, download %, upload clock) go through `progress_due` (slot free and `group_progress`, 10 s,
+  per job) and are dropped otherwise (coalesced). While a group is held by a flood wait, calls fail at once with
+  `GroupHeld` (a RetryAfter that callers never re-hold on, or every tap would push the wait back) except the
+  document, which waits for the end of it (`ghold`, on the limiter's clock). The hold is checked again every time a
+  waiting call wakes up, so calls already queued never go out during a flood wait. A button press in a group is
+  answered before its panel edit waits (`CB_ANSWER` set by `on_button`, `answer_early`: refusal paths answer with
+  their alert before `show`, and `limit` answers an unanswered press empty before it sleeps); keep that order on any
+  new path that returns an alert after showing something in a group. No reactions or chat actions into groups; bumps edit in place there except for
+  `/start`/`/status`. The clock (`gclock`) and sleep (`gsleep`) are injectable; the smoke test runs them 50x fast
+  and reads the limiter's own record (`App.group_calls`).
 - **Windows consoles** default to cp1252: keep test labels ASCII, or set `PYTHONIOENCODING=utf-8`.
