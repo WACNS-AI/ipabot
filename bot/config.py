@@ -37,6 +37,14 @@ class Config:
     min_free_disk: int
     job_ttl: int
     max_zip_entries: int = 200_000
+    # Roles, settings, users, audit and stats (bot/access.py). Mounted into the bot only, never
+    # into the worker. Created (0700) on the first write when missing.
+    state_dir: str = "/state"
+
+    @property
+    def owners(self) -> frozenset[int]:
+        """ALLOWED_USER_IDS: the owners. Never stored, never demoted, banned or limited."""
+        return self.allowed_user_ids
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -60,4 +68,5 @@ class Config:
             min_free_disk=_int("MIN_FREE_DISK_GB", 10) * 1024 * MB,
             job_ttl=_int("JOB_TTL_MIN", 60) * 60,
             max_zip_entries=_int("MAX_ZIP_ENTRIES", 200_000),
+            state_dir=os.environ.get("STATE_DIR", "").strip() or "/state",
         )

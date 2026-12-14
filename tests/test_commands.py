@@ -70,11 +70,14 @@ class DerivePresetTest(unittest.TestCase):
 
 class ReservedTest(unittest.TestCase):
     def test_reserved(self):
-        for name in ("start", "help", "status", "cancel", "library", "go", "thin", "noext", "noenc",
-                     "nowatch", "fakesign", "nolimits", "docs", "120hz", "gamemode", "fullscreen",
+        for name in ("start", "help", "status", "cancel", "library", "go", "admin", "thin", "noext",
+                     "noenc", "nowatch", "fakesign", "nolimits", "docs", "120hz", "gamemode", "fullscreen",
                      "noglass", "randomid"):
             self.assertIn(name, cmd.RESERVED)
         self.assertEqual(len(cmd.OPTION_COMMANDS), 12)
+        self.assertNotIn("admin", cmd.BASE_COMMANDS)  # staff only: never named in a refusal
+        self.assertEqual(cmd.derive("admin.deb"), "admin2")
+        self.assertEqual(cmd.derive_preset("Admin"), "admin2")
 
     def test_option_keys_are_real_options(self):
         known = set(opt.SHORT.values())

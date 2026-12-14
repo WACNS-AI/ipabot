@@ -172,6 +172,33 @@ class QueueTest(unittest.TestCase):
         self.assertIsNone(jq.load(root, "../etc"))
         self.assertTrue(jq.is_job_id(a.id))
 
+    def test_priority(self):
+        """Staff jobs (priority 0) run first; same priority keeps creation order; garbage is 1."""
+        root = tempfile.mkdtemp()
+        jobs = []
+        for i, prio in enumerate((1, None, 0, "0", True, 0.0, -1, 0, 2)):
+            j = jq.create(root, i, i)
+            j.spec["created"] = 1000.0 + i
+            if prio is not None:
+                j.spec["priority"] = prio
+            j.save_spec()
+            j.set_status(jq.QUEUED)
+            jobs.append(j)
+        self.assertEqual([jq.priority(j) for j in jobs], [1, 1, 0, 1, 1, 1, 1, 0, 1])
+        self.assertEqual(jq.next_queued(root).id, jobs[2].id)
+        self.assertEqual(jq.queue_position(root, jobs[2].id), 1)
+        self.assertEqual(jq.queue_position(root, jobs[7].id), 2)
+        self.assertEqual(jq.queue_position(root, jobs[0].id), 3)
+        self.assertEqual(jq.queue_position(root, jobs[8].id), 9)
+        jobs[2].request_cancel()
+        self.assertEqual(jq.next_queued(root).id, jobs[7].id)
+        jobs[7].set_status(jq.RUNNING)
+        self.assertEqual(jq.queue_position(root, jobs[7].id), 0)
+        self.assertEqual(jq.queue_position(root, jobs[0].id), 2)   # the cancelled one still counts
+        jobs[2].set_status(jq.CANCELLED)
+        self.assertEqual(jq.next_queued(root).id, jobs[0].id)
+        self.assertEqual(jq.queue_position(root, jobs[0].id), 1)
+
 
 class WorkerTest(unittest.TestCase):
     def setUp(self):
@@ -365,6 +392,105 @@ class JanitorTest(unittest.TestCase):
 
     def test_recipes_missing_folder(self):
         self.assertEqual(janitor.sweep_recipes(tempfile.mkdtemp()), 0)
+
+    def test_user_files_follow_the_keep_decision(self):
+        root = tempfile.mkdtemp()
+        now = time.time()
+        old = now - 40 * 86400
+        paths = {}
+        for sub in (janitor.LIBRARY, janitor.PRESETS, janitor.RECIPES):
+            os.makedirs(os.path.join(root, sub))
+            for name in ("1.json", "2.json", "3.json", "x.json", "4.json.ab12.tmp", "2.json.bak"):
+                p = os.path.join(root, sub, name)
+                with open(p, "w") as f:
+                    f.write("{}")
+                os.utime(p, (old, old))
+                paths[(sub, name)] = p
+        fresh = paths[(janitor.LIBRARY, "3.json")]
+        os.utime(fresh, (now, now))                     # changed lately: kept whatever keep says
+        asked = []
+
+        def keep(uid):
+            asked.append(uid)
+            if uid == 2:
+                raise RuntimeError("store trouble")     # an error keeps the files
+            return uid == 1
+
+        removed = janitor.sweep_user_files(root, keep, now=now)
+        self.assertEqual(removed, 2)                    # 3.json in .presets and .recipes
+        self.assertEqual(sorted(set(asked)), [1, 2, 3])
+        self.assertEqual(len(asked), len(set(asked)))   # one decision per user
+        for (sub, name), p in paths.items():
+            gone = name == "3.json" and p != fresh
+            self.assertEqual(os.path.exists(p), not gone, (sub, name))
+
+    def test_user_files_never_follow_links(self):
+        if not hasattr(os, "symlink"):
+            self.skipTest("no symlinks")
+        root = tempfile.mkdtemp()
+        outside = tempfile.mkdtemp()
+        target = os.path.join(outside, "9.json")
+        with open(target, "w") as f:
+            f.write("{}")
+        try:
+            os.symlink(outside, os.path.join(root, janitor.LIBRARY))
+            os.makedirs(os.path.join(root, janitor.PRESETS))
+            os.symlink(target, os.path.join(root, janitor.PRESETS, "9.json"))
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks not permitted")
+        old = time.time() - 40 * 86400
+        os.utime(target, (old, old))
+        self.assertEqual(janitor.sweep_user_files(root, lambda uid: False), 0)
+        self.assertTrue(os.path.isfile(target))
+
+    def test_user_files_missing_folders(self):
+        self.assertEqual(janitor.sweep_user_files(tempfile.mkdtemp(), lambda uid: False), 0)
+
+
+class DeployTest(unittest.TestCase):
+    """The state folder (settings, roles, users) is mounted into the bot only."""
+
+    def service_block(self, text, name):
+        lines = text.splitlines()
+        start = lines.index(f"  {name}:")
+        block = []
+        for line in lines[start + 1:]:
+            if line.strip() and not line.startswith("   "):
+                break
+            block.append(line)
+        return "\n".join(block)
+
+    def test_state_folder_bot_only(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "deploy", "compose.yml"), encoding="utf-8") as f:
+            text = f.read()
+        bot = self.service_block(text, "bot")
+        worker = self.service_block(text, "worker")
+        self.assertIn("- /opt/ipabot/state:/state", bot)
+        self.assertNotIn("state", worker)
+        self.assertIn("- /opt/ipabot/jobs:/jobs", worker)
+        self.assertEqual(text.count("/opt/ipabot/state"), 1)
+        with open(os.path.join(root, "deploy", "setup.sh"), encoding="utf-8") as f:
+            self.assertIn('install -d -m 700 -o 101 -g 101 "$DIR/state"', f.read())
+
+    def test_config_state_dir(self):
+        from bot.config import Config
+        env = {"TELEGRAM_BOT_TOKEN": "1:x", "ALLOWED_USER_IDS": "5"}
+        saved = {k: os.environ.get(k) for k in (*env, "STATE_DIR")}
+        try:
+            os.environ.update(env)
+            os.environ.pop("STATE_DIR", None)
+            self.assertEqual(Config.from_env().state_dir, "/state")
+            os.environ["STATE_DIR"] = "/elsewhere"
+            cfg = Config.from_env()
+            self.assertEqual(cfg.state_dir, "/elsewhere")
+            self.assertEqual(cfg.owners, frozenset({5}))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 if __name__ == "__main__":
