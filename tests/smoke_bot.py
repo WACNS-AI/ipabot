@@ -3781,6 +3781,9 @@ async def group_checks(check):
         await feed(gcb(G1, agree, GA, sent_ids[id(terms[-1])]))
         check((a.store.users.get(G1) or {}).get("terms") is True and any("Thanks" in x for x in alerts()),
               "they accept it themselves")
+        order = [type(c) for c in calls if isinstance(c, (AnswerCallbackQuery, EditMessageReplyMarkup))]
+        check(order[:2] == [AnswerCallbackQuery, EditMessageReplyMarkup],
+              "accepting in a group: the press is answered before the notice's keyboard edit waits on the limiter")
         for uid_ in (G2, BAN, USR):
             a.store.accept_terms(uid_)
 

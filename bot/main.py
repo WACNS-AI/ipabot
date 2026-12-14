@@ -1208,11 +1208,13 @@ class App:
             async with self.store.lock:
                 self.store.accept_terms(uid)
             log.info("rights notice accepted in a group by user id %s", uid)
+        # answered before the edit: the edit may wait behind this group's flood limiter, and this
+        # path runs from group_gate, outside on_button (no CB_ANSWER), so nothing answers it early
+        await self.quietly(q.answer(admin_ui.TERMS_OK_ALERT, show_alert=True))
         if isinstance(msg, Message):
             self.terms_msgs.pop((msg.chat.id, msg.message_id), None)
             await self.quietly(self.bot.edit_message_reply_markup(chat_id=msg.chat.id, message_id=msg.message_id,
                                                                   reply_markup=None))
-        await self.quietly(q.answer(admin_ui.TERMS_OK_ALERT, show_alert=True))
 
     async def on_my_chat_member(self, u: ChatMemberUpdated) -> None:
         """The bot was added to, removed from, promoted or demoted in a group. Added by staff who
