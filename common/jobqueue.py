@@ -158,16 +158,28 @@ def active_jobs(root: str) -> list[Job]:
     return [j for j in all_jobs(root) if j.state in ACTIVE_STATES]
 
 
+def priority(job: Job) -> int:
+    """spec["priority"]: 0 runs first (staff jobs), 1 everything else. Anything but int 0 is 1."""
+    p = job.spec.get("priority", 1)
+    return 0 if type(p) is int and p == 0 else 1
+
+
+def _queue_order(jobs: list[Job]) -> list[Job]:
+    """Queued jobs in run order: by (priority, creation order). Python's sort is stable, so
+    jobs with the same priority keep all_jobs' creation order."""
+    return sorted((j for j in jobs if j.state == QUEUED), key=priority)
+
+
 def next_queued(root: str) -> Optional[Job]:
-    for job in all_jobs(root):
-        if job.state == QUEUED and not job.cancel_requested():
+    for job in _queue_order(all_jobs(root)):
+        if not job.cancel_requested():
             return job
     return None
 
 
 def queue_position(root: str, job_id: str) -> int:
-    """1-based position among queued jobs; 0 if not queued."""
-    queued = [j.id for j in all_jobs(root) if j.state == QUEUED]
+    """1-based position among queued jobs (in run order); 0 if not queued."""
+    queued = [j.id for j in _queue_order(all_jobs(root))]
     return queued.index(job_id) + 1 if job_id in queued else 0
 
 

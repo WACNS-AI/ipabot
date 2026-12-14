@@ -60,6 +60,8 @@ services:
       JOB_TTL_MIN: ${JOB_TTL_MIN:-60}
     volumes:
       - /opt/ipabot/jobs:/jobs
+      # Settings, roles, users, audit and stats: the bot only, never the worker.
+      - /opt/ipabot/state:/state
       # Same path as inside the Bot API server, so the file paths it returns work here.
       - botapi-data:/var/lib/telegram-bot-api
     tmpfs:

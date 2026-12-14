@@ -6,7 +6,7 @@ log line or CI output. Log lines carry sizes, seconds and the random job id only
 
 ## What this is
 
-ipabot: a private Telegram bot that patches iOS apps (`.ipa`) with the cyan tool (inject tweaks, change
+ipabot: a Telegram bot (private by default) that patches iOS apps (`.ipa`) with the cyan tool (inject tweaks, change
 name/version/bundle id/icon, remove extensions, fake-sign). User-facing text never names the tool.
 It runs as its own Docker Compose project next to a website on one small arm64 server. See README.md
 for the full picture.
@@ -15,8 +15,11 @@ for the full picture.
 
 | Path | What |
 |---|---|
-| `bot/main.py` | aiogram app: allow-list, uploads, the one-panel UI, queueing, delivery (with the icon thumbnail), reply to start, Patch again, the tweak library, presets, reply commands, janitor loop |
+| `bot/main.py` | aiogram app: the access middleware (`gate`), per-user limits and feature checks on every path, uploads, the one-panel UI, queueing, delivery (with the icon thumbnail), reply to start, Patch again, the tweak library, presets, reply commands, janitor loop |
 | `bot/ui.py` | every user-facing string and view (pure functions, no I/O) |
+| `bot/access.py` | roles, access modes, features, per-tier limits, the users registry, audit and stats (`Store`, files under `STATE_DIR`; no aiogram) |
+| `bot/admin.py` | the control panel (`/admin`): its buttons and prompts, the gate's buttons (I agree, Ask for access, I joined), channel membership with a cache, requests, broadcast, cancelling jobs |
+| `bot/admin_ui.py` | the panel's texts, keyboards and `adm:`/`acc:` callback grammar (pure) |
 | `bot/janitor.py` | deletes old job folders, week-old Patch again recipes and the Bot API cache (never the tweak library or the presets) |
 | `bot/appinfo.py` | reads Info.plist out of the `.ipa` for the app card (display only), and finds known injected items by member name |
 | `common/jobqueue.py` | the file-based queue shared by bot and worker (`<job>/job.json`, `status.json`) |
@@ -29,6 +32,15 @@ for the full picture.
 | `deploy/compose.yml`, `deploy/setup.sh` | what runs on the server, and the deploy script |
 | `tests/` | unit tests, `smoke_bot.py` (bot against a fake Bot API), `e2e_worker.py` (real worker image) |
 | `scripts/check.ps1`, `scripts/check.sh` | one-command local check |
+
+## Who may use the bot
+
+`ALLOWED_USER_IDS` are the **owners** (env only, never stored): nothing can demote, ban, limit or lock
+them out, and the bot refuses to start without one. Everyone else is admin / manager / user (stored in
+`<STATE_DIR>/users.json`) or a guest; the owners open the bot to others from `/admin` (README, *Control
+panel*). With default settings only the owners can use it, exactly as before the panel existed.
+`STATE_DIR` (`/opt/ipabot/state`) is mounted into the bot only, never into the worker. Steps outside
+the bot (making the bot a channel admin, BotFather texts) are the owner's.
 
 ## The three containers
 
@@ -134,4 +146,46 @@ Some worker tests are POSIX-only and skip on Windows; `tests/e2e_worker.py` runs
   it; tests that need it skip without it, and the pure-Python parts (CgBI decode, PNG chunks) are
   tested with the stdlib only. CI's `worker-e2e` runs `tests/test_thumb.py` inside the worker image
   with `IPABOT_REQUIRE_PIL=1` (so its Pillow tests can't skip there), then `tests/e2e_worker.py`.
+- **Access is decided in the outer middleware** (`App.gate`) before any handler, so before any
+  `getFile`. Owners pass first; banned users and non-staff pressing `adm:` buttons get nothing (an
+  ex-staff member gets one alert, then empty answers: known from this run's panels or, after a restart,
+  from a staff role in the audit log; `Admin.was_staff`). Refused people get nothing unless the settings
+  say "message", except the flows they can act on (terms, request, membership; maintenance only
+  for people who could use the bot otherwise), which always answer `/start`. A strict "closed +
+  silent" must stay byte-for-byte silent for strangers: the old stranger checks assert `calls == []`.
+  Only someone who used the bot before (`App.was_admitted`: let through this run, a counted job, terms
+  accepted, a recipe, or a role in the audit log) gets an empty `answerCallbackQuery` so the spinner stops.
+- **Hiding is cosmetic.** Every path checks again: `do_verb` (`verb_features`), uploads and the
+  reply-to-start `.ipa` (`features_of_kind`, before the fetch), `library_reserve`, presets
+  (`preset_features`), Patch again (`recipe_features`), command messages (`command_features`,
+  before anything is fetched), and `start_job` (`queue_refusal`: maintenance, `features_used`, the
+  daily limit; then the per-tier queue cap) under the enqueue lock. A `.cyan` needs every feature it
+  could carry (`access.CYAN_FEATURES`).
+- **One job per user stays the rule.** The 'apps at a time' (staging) limit counts the job being
+  set up plus queued and running ones; for non-staff a new `.ipa` no longer replaces the job being
+  set up (they discard it first). The session model allows one job, so values above 1 act as 1.
+  `start_job` checks the tier's upload and add-on limits again on the files really in the job
+  (a 0-byte `file_size` skips the upload-time check). Recipes keep every file's on-disk size:
+  `recipe_over_limits` refuses Patch again before any fetch when the `.ipa` or an add-on is over the
+  user's limit (an unknown size, 0, counts as over for non-staff), and `restore` re-checks each add-on
+  (`item_over`) before fetching it and names a skipped one in the notice.
+- **Panel presses re-read the role** (`Admin.press`): permission per verb from `admin_ui.perm_for`,
+  the hierarchy again in the `Store`. An open panel prompt takes the staff member's next message
+  ahead of every other handler, except a command message other than `/cancel`/`/admin` (`/start`,
+  `/status`, reply commands...) and a file or photo that is not a forward to the channel or add-user
+  prompt: those close the prompt and are handled as usual (`Admin.passes_prompt`; a forwarded `.ipa`
+  to those two prompts must not start a job). It is dropped when its permission goes or after 10
+  minutes. 👤 Card on a request notice opens a new panel; the notice is never turned into a panel
+  (answering the request edits every notice). The card's Back returns to the list it was opened
+  from (`st["from"]` -> `AdminCtx.came_from`: Users tab/page, or Requests).
+- **A bad state file fails closed** (`Store`): an unreadable `settings.json`/`users.json` is renamed
+  to `<name>.bad` (an earlier copy moves to `<name>.bad.1`; at most two) and the bot runs for the
+  owners only until an owner taps ✅ Accept current state (`Store.clear_bad`). A bad `users.json` is
+  salvaged entry by entry at load (`Store.salvaged` counts; only counts are logged) and the panel
+  warning says how many roles and bans accepting keeps.
+- **Broadcasts are plain text:** pass `parse_mode=None` explicitly (the bot's default is HTML). A
+  running broadcast re-checks its sender's `broadcast` permission before every message (and
+  `start_broadcast` under the store lock), so demoting or banning the sender stops it.
+- **Stats count a finished job once** (`App.record`, just before the job folder is deleted).
+- **Never log** a user's name, username, a broadcast text or a channel title; user ids are fine.
 - **Windows consoles** default to cp1252: keep test labels ASCII, or set `PYTHONIOENCODING=utf-8`.

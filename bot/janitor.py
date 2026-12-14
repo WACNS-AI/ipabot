@@ -1,15 +1,18 @@
 """Disk clean-up: old job folders, Patch again recipes and the local Bot API server's file cache.
 
-The tweak library (<jobs>/.library) and the presets (<jobs>/.presets) are never swept: they hold
-what each user chose to keep.
+The tweak library (<jobs>/.library) and the presets (<jobs>/.presets) are never swept by age:
+they hold what each user chose to keep. sweep_user_files removes them (and the recipe) only for
+users the access store no longer keeps (bot/access.Store.keep_user_files).
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import time
+from typing import Callable
 
 from common import jobqueue as jq
 
@@ -114,6 +117,56 @@ def sweep_recipes(jobs_dir: str, ttl: int = RECIPE_TTL, now: float | None = None
             removed += 1
         except OSError:
             pass
+    return removed
+
+
+USER_FILE_DIRS = (LIBRARY, PRESETS, RECIPES)
+USER_FILE_MIN_AGE = 30 * 86400
+_USER_FILE_RE = re.compile(r"^([0-9]{1,20})\.json$")
+
+
+def sweep_user_files(jobs_dir: str, keep: Callable[[int], bool], now: float | None = None,
+                     min_age: int = USER_FILE_MIN_AGE) -> int:
+    """Delete <jobs>/.library|.presets|.recipes/<uid>.json of users keep(uid) says no to.
+
+    Only plain <digits>.json files, never links; a file changed in the last min_age seconds is
+    kept whatever keep says. keep raising counts as keep.
+    """
+    now = time.time() if now is None else now
+    removed = 0
+    decided: dict[int, bool] = {}
+    for sub in USER_FILE_DIRS:
+        root = os.path.join(jobs_dir, sub)
+        if os.path.islink(root) or not os.path.isdir(root):
+            continue
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for name in names:
+            m = _USER_FILE_RE.match(name)
+            if not m:
+                continue
+            path = os.path.join(root, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if not os.path.isfile(path) or os.path.islink(path) or now - st.st_mtime <= min_age:
+                continue
+            uid = int(m.group(1))
+            if uid not in decided:
+                try:
+                    decided[uid] = bool(keep(uid))
+                except Exception:
+                    decided[uid] = True
+            if decided[uid]:
+                continue
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                pass
     return removed
 
 

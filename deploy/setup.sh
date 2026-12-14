@@ -47,8 +47,9 @@ unset REG_TOKEN
 
 compose() { docker compose -p "$PROJECT" -f "$DIR/compose.yml" --env-file "$DIR/.env" "$@"; }
 
-echo "== jobs folder"
+echo "== jobs and state folders"
 install -d -m 700 -o 101 -g 101 "$DIR/jobs"
+install -d -m 700 -o 101 -g 101 "$DIR/state"
 
 # The worker finishes its current job on SIGTERM, so its stop grace and the drain below both
 # follow JOB_TIMEOUT_SEC (the deploy may override it) plus a minute of slack.

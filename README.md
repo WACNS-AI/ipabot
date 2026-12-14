@@ -17,7 +17,7 @@ Telegram ⇄ telegram-bot-api (local mode, up to 2 GB files) ⇄ bot ──jobs 
 | Container | What it does | Limits |
 |---|---|---|
 | `telegram-bot-api` | Telegram's own Bot API server, run in `--local` mode. It is the only container with internet access | 512 MB memory, 0.5 CPU |
-| `bot` | Long polling through the server above. Checks the allow-list, takes uploads, asks for options, queues jobs, sends results back. **Never runs cyan** | 512 MB memory, 0.5 CPU, internal network only |
+| `bot` | Long polling through the server above. Decides who may use it (owners, roles, the control panel), takes uploads, asks for options, queues jobs, sends results back. **Never runs cyan** | 512 MB memory, 0.5 CPU, internal network only |
 | `worker` | Runs cyan on one job at a time, with a time limit. Deletes the inputs afterwards | 2 GB memory, 1 CPU, `network_mode: none` |
 
 **Shared by all three:**
@@ -104,10 +104,62 @@ Telegram ⇄ telegram-bot-api (local mode, up to 2 GB files) ⇄ bot ──jobs 
      | `/noglass` | Liquid Glass off |
      | `/randomid` | Random bundle-ID suffix on the app's own bundle ID |
 
-     Reserved (never a library command): `/start`, `/help`, `/status`, `/cancel`, `/library`, `/go` and the option commands. While the rename prompt is open, the next text is the new name (a text naming two or more commands still runs as commands); while another prompt (like the app name) is open, a text made only of commands is still taken as commands.
+     Reserved (never a library command): `/start`, `/help`, `/status`, `/cancel`, `/library`, `/go`, `/admin` and the option commands. While the rename prompt is open, the next text is the new name (a text naming two or more commands still runs as commands); while another prompt (like the app name) is open, a text made only of commands is still taken as commands.
 7. `/status` brings your panel back to the bottom of the chat (or shows the queue and free disk when you have no job). `/cancel` deletes a job you are setting up, or stops a queued or running one. `/library` lists your library, preset and option commands.
 
-**Who can use it:** only Telegram user IDs listed in `ALLOWED_USER_IDS`. Anyone else gets no reply at all, not even to button presses, and their ID is logged. The command menu is set only for the allowed IDs, so strangers see none.
+**Who can use it:** by default, only the Telegram user IDs listed in `ALLOWED_USER_IDS` (the **owners**). Anyone else gets no reply at all, not even to button presses. The command menu is set only for the owners, so strangers see none. The owners can open the bot to more people from the control panel (below); nothing changes until they do.
+
+## Control panel and opening the bot to others
+
+`/admin` (private chat, staff only) opens the control panel: one message, edited in place. Everything it changes is
+saved in the bot's own state folder (`STATE_DIR`, `/opt/ipabot/state` on the server), which the worker never sees.
+The bot still works **in private chats only**; a channel is used only to check who is a member.
+
+**Roles.** Owners are the IDs in `ALLOWED_USER_IDS`: they can never be demoted, banned, limited, blocked by
+maintenance or locked out by a setting or a broken file. Below them, set from the panel: **admin** (everything but
+other admins), **manager** (users, requests, stats and the queue), **user** (may use the bot). Anyone else is a
+**guest**. Nobody can act on someone at their own level or above, nor change their own role.
+
+**Who may use it (🔐 Access):**
+
+| Guests | Meaning |
+|---|---|
+| `none` (default) | only users with a role |
+| `members` | anyone who is a member of the channel(s) in 📢 Channels (any one, or all of them) |
+| `request` | anyone may tap **🙋 Ask for access**; staff approve or deny it in 🙋 Requests |
+| `open` | anyone |
+
+Users with a role can also be required to be channel members. Non-staff accept a short notice once (only patch apps
+and tweaks you have the right to modify). Refused people get no reply (silent) or a short message, as set there.
+
+**The rest of the panel:** 🧩 Features (who may use tweaks, icon, plists, options, edits, the library, presets,
+Patch again, reply commands: everyone / users / staff / owners), 📏 Limits per tier (upload size, jobs per day,
+jobs being set up, add-ons, and the queue for non-staff; never above the `.env` limits), 👥 Users (find, add, roles,
+ban, today's count), 🙋 Requests, 🛠 Maintenance (new jobs from non-staff are refused; running jobs finish),
+📊 Stats & queue (cancel a job), 📣 Broadcast (plain text, admins and owners), 📜 Audit, ✏️ Texts. Staff jobs go to
+the front of the queue. Every limit and feature is checked again when a job is started, not only hidden on the panel;
+🔁 Patch again checks the `.ipa` and every add-on it would fetch again against the user's current upload limit first.
+A broadcast stops by itself when its sender loses the broadcast permission. While a panel prompt waits for your
+answer, `/start`, `/status`, `/library`, reply commands and files are handled as usual and close the prompt
+(the channel and add-user prompts still take a forward).
+
+**Upgrading:** `/admin` is now a reserved command. A library item or preset whose command was `/admin` gets a new
+command, derived from its name again (`admin.deb` becomes `/admin2`), the first time the library or presets are
+loaded, without a notice; `/library` lists the new name, and ✏️ in 📚 Library renames it.
+
+**Steps only the owner can do (outside the bot):**
+1. To use a channel for membership checks, add the bot to that channel as an **administrator** (no rights are
+   needed beyond being an admin; *invite users* lets it make a join link). Telegram only answers membership
+   questions to an admin bot. Then in 📢 Channels tap ➕ and forward a post from the channel, or send its
+   `@username` or ID.
+2. Anyone who knows the bot's username can already message it. In **@BotFather** you may set its description,
+   about text and picture for new people. Keep **inline mode off** and do not add the bot to groups yet.
+3. Open it: 🔐 Access → choose the guests mode. Check 📏 Limits first.
+
+If the settings or users file is ever unreadable, the bot falls back to owners only, keeps the bad file as
+`settings.json.bad` / `users.json.bad` (the copy from an earlier incident is kept as `.bad.1`) and says so on the
+panel's home. From a damaged users file the bot recovers every entry it still can; the warning says how many roles
+and bans that is, and ✅ Accept current state keeps them (with nothing recovered, accepting resets all roles and bans).
 
 **Inline mode stays off.** Do not enable it in @BotFather: the bot only accepts private messages and button presses.
 
@@ -147,11 +199,12 @@ All settings come from `/opt/ipabot/.env`, which the deploy job writes. Changing
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | — | Secret |
 | `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` | — | Secret, from my.telegram.org |
-| `ALLOWED_USER_IDS` | — | Secret. Comma-separated. The bot refuses to start if this is empty |
+| `ALLOWED_USER_IDS` | — | Secret. Comma-separated. The owners. The bot refuses to start if this is empty |
+| `STATE_DIR` | `/state` | Panel settings, roles, users, audit and stats (bot only; the worker never mounts it) |
 | `MAX_UPLOAD_MB` | 1536 | Per file |
 | `MAX_UNPACKED_MB` | 4096 | Unpacked app size |
 | `JOB_TIMEOUT_SEC` | 600 | Per job |
-| `MAX_QUEUE` | 3 | Jobs queued or running, across all users |
+| `MAX_QUEUE` | 3 | Jobs queued or running, across all users (the panel can lower it for non-staff) |
 | `MAX_FILES_PER_JOB` | 20 | Extra files per job |
 | `MIN_FREE_DISK_GB` | 10 | Refuse new jobs below this |
 | `JOB_TTL_MIN` | 60 | Clean-up age for leftover files |
@@ -249,7 +302,7 @@ The manual steps it automates are below.
 - With `aiogram==3.34.0` installed, the same command also runs `tests/test_ui.py` (every panel view, the callback grammar, escaping and length limits); without aiogram those tests are skipped.
 - `tests/test_thumb.py` covers the thumbnail: Apple's CgBI PNGs decoded with the stdlib (a synthetic one is built in the test), normal PNGs, oversized or bomb PNGs refused, missing icons; the Pillow parts (the JPEG, quality lowered until it fits 200 KB, transparency flattened on white) skip where Pillow is not installed, and the `worker-e2e` workflow runs this file inside the worker image, where they must run.
 - `tests/e2e_worker.py` runs real patch jobs through the worker inside the real worker image, locked down as on the server: a `.dylib` with every common option, a `.deb`, an icon, the advanced options (Info.plist merge, entitlements, compression 1, ignore encryption check), the 🎮 Game switches (their keys end up in the output `Info.plist`), the icon thumbnail (`out/thumb.jpg`, at most 320 px and 200 KB), the checks after patching (an injected dylib that needs a missing `@rpath` library gives `missing_dep`, a fat `arm64`+`arm64e` dylib with Thin off gives `arm64e`, an `arm64e`-only dylib with Thin on gives `arm64e` with detail *no arm64 build*, a clean job gives none), and a hostile `.ipa`. CI runs it on GitHub's arm64 runner (`worker-e2e` workflow).
-- `python tests/smoke_bot.py .` (needs `aiogram==3.34.0`) drives the bot's handlers against a fake Bot API: allow-list (messages and buttons), the panel lifecycle, uploads (including two at once, `.plist`, refused and oversized files), removing add-ons, options, stale buttons, the queue limit, queueing, sending the result as a reply to the panel (with the icon thumbnail when the worker made one), the failure view, the shortcuts, Thin on by default with tweaks, the tweak library (save, add, remove, the 20-item cap, other users' ids, a restart, the janitor), the random bundle-id suffix, the reply commands (start from a reply, unknown commands, fetch failures, a staging job, `/go`, `/go` while the `.ipa` is still arriving, the same reply sent twice, the bot's own commands inside a list, `@botusername`, mixed text, renames, `/library`, file ids kept out of the logs) and the presets (save, apply, the default and the per-app preset applied to a new `.ipa`, none for a reply command, delete, rename, a preset command, a library item that is gone, the janitor), the *Already contains* card line and the checks on the Done panel.
+- `python tests/smoke_bot.py .` (needs `aiogram==3.34.0`) drives the bot's handlers against a fake Bot API: allow-list (messages and buttons), the panel lifecycle, uploads (including two at once, `.plist`, refused and oversized files), removing add-ons, options, stale buttons, the queue limit, queueing, sending the result as a reply to the panel (with the icon thumbnail when the worker made one), the failure view, the shortcuts, Thin on by default with tweaks, the tweak library (save, add, remove, the 20-item cap, other users' ids, a restart, the janitor), the random bundle-id suffix, the reply commands (start from a reply, unknown commands, fetch failures, a staging job, `/go`, `/go` while the `.ipa` is still arriving, the same reply sent twice, the bot's own commands inside a list, `@botusername`, mixed text, renames, `/library`, file ids kept out of the logs) and the presets (save, apply, the default and the per-app preset applied to a new `.ipa`, none for a reply command, delete, rename, a preset command, a library item that is gone, the janitor), the *Already contains* card line and the checks on the Done panel, and the control panel (defaults: strangers get nothing and cause no download; roles and the hierarchy with crafted buttons; a demoted admin's old buttons; each guests mode with channel membership, its cache and *I joined*; requests; the rights notice; maintenance; every feature refused on each path; the per-tier upload, add-on, daily and queue limits; staff priority; stats; cancelling from the panel; broadcast with flood waits, blocked users and Stop; button sizes with 13-digit ids; a corrupt settings file; no names or texts in the logs).
 - `tests/test_preflight.py` (stdlib only) covers the checks on the patched `.ipa`: the Mach-O parser on synthetic thin and fat binaries, `@rpath` resolution, each warning code, the limits and the time box, and that it never raises. `tests/test_appinfo.py` covers the app card, including the known injected items and loose dylibs found by name.
 - `tests/test_commands.py` (stdlib only) covers command names derived from file names and preset names, renames, the reserved list and the message tokenizer.
 

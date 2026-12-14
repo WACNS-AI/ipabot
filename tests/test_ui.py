@@ -1822,5 +1822,174 @@ class Presets(unittest.TestCase):
                 self.assertIn("combine as many as you like", t)
 
 
+
+def btn_texts(kb):
+    return [] if kb is None else [b.text for row in kb.inline_keyboard for b in row]
+
+
+@unittest.skipUnless(HAVE_AIOGRAM, "aiogram is not installed")
+class FeatureHiding(unittest.TestCase):
+    """Ctx.features hides what a user can't use (cosmetic; main.py enforces). None = everything."""
+
+    def all_data(self, ctx):
+        out = []
+        for label, t, kb in every_view(ctx):
+            if label.startswith("again"):  # the Patch again confirm: only after ra, which main.py gates
+                continue
+            out += [b.callback_data for row in (kb.inline_keyboard if kb else []) for b in row
+                    if not b.text.startswith("\u2b05")]  # Back buttons only navigate
+        return out
+
+    def test_none_means_every_feature(self):
+        ctx = max_ctx()
+        self.assertIsNone(ctx.features)
+        data = self.all_data(ctx)
+        for verb in (":ps", ":rb", ":ra", ":sv:", ":lc:", ":pr:", ":u:k", ":u:l", ":c:", ":t:p:", ":v:n"):
+            self.assertTrue(any(verb in d or d.endswith(verb) for d in data), verb)
+
+    def test_nothing_allowed_hides_every_feature_button(self):
+        ctx = max_ctx()
+        ctx.features = frozenset()
+        data = self.all_data(ctx)
+        tag = ui.tag_of(JOB_ID)
+        bad = [d for d in data if any(d.startswith(f"{tag}:{v}") for v in (
+            "ps", "rb", "ra", "sv:", "lc:", "pr:", "u:k", "u:l", "u:x", "c:", "t:", "v:", "p:b", "p:s",
+            "p:o", "p:d", "p:a", "lb:", "pa:"))]
+        # the library and presets views stay reachable only by a stale button: their ➕/⭐ apply
+        # buttons are checked by main.py, so only the entry buttons on home must be gone
+        bad = [d for d in bad if not d.startswith((f"{tag}:lb:", f"{tag}:pa:"))]
+        self.assertEqual(bad, [])
+        t, kb = ui.render(ui.View("home"), ctx)
+        self.assertIn(f"{tag}:go", callbacks(kb))
+        self.assertIn(f"{tag}:p:f", callbacks(kb))
+        self.assertIn(f"{tag}:x", callbacks(kb))
+        for name in ("done", "failed", "cancelled"):
+            st = dict(ctx.status, state="cancelled" if name == "cancelled" else ctx.status.get("state"),
+                      reason="timeout")
+            t, kb = ui.render(ui.View(name), ui.Ctx(job_id=JOB_ID, spec=ctx.spec, status=st, features=frozenset()))
+            self.assertIsNone(kb, name)
+            self.assertNotIn("Patch again", t, name)
+        self.assertIsNone(ui.again_kb(tag, frozenset()))
+        self.assertIsNotNone(ui.again_kb(tag, frozenset({"again"})))
+
+    def test_each_feature_alone(self):
+        tag = ui.tag_of(JOB_ID)
+        expect = {"basic": ":t:e:", "game": ":t:p:", "advanced": ":c:", "plists": ":u:l",
+                  "icon": ":u:k", "edits": ":v:n", "presets": ":ps", "library": ":sv:", "again": ":ra"}
+
+        def has(needle, d):
+            return d.endswith(needle) if needle in (":ra", ":ps") else needle in d
+        for code, needle in expect.items():
+            ctx = max_ctx()
+            ctx.features = frozenset({code})
+            data = self.all_data(ctx)
+            self.assertTrue(any(has(needle, d) for d in data), code)
+            for other, n2 in expect.items():
+                if other != code:
+                    self.assertFalse(any(has(n2, d) for d in data), (code, other))
+            for d in data:
+                self.assertTrue(d.startswith(tag + ":"))
+
+    def test_option_mapping_matches_access(self):
+        from bot import access
+        ctx = max_ctx()
+        ctx.features = frozenset({"basic"})
+        t, kb = ui.render(ui.View("opts"), ctx)
+        codes = {d.split(":")[2] for d in callbacks(kb) if ":t:" in d}
+        self.assertEqual({ui.toggle_key(c) for c in codes}, set(opt.TOGGLES) - {"remove_encrypted"})
+        self.assertTrue(all(access.feature_of_option(ui.toggle_key(c)) == "basic" for c in codes))
+        self.assertNotIn("Game", t)
+
+    def test_hidden_views_stay_valid(self):
+        for feats in (frozenset(), frozenset({"tweaks"}), frozenset({"library", "commands"})):
+            for hostile in ("", EVIL):
+                ctx = max_ctx(hostile)
+                ctx.features = feats
+                for label, t, kb in every_view(ctx):
+                    self.assertLessEqual(ui.ulen(t), ui.MAX_TEXT, label)
+                    check_html(self, t, label)
+                    for d in callbacks(kb):
+                        self.assertIsNotNone(ui.parse_cb(d), d)
+
+    def test_library_listing_filters_options(self):
+        full = ui.library_listing(lib_items(), preset_items())
+        none = ui.library_listing(lib_items(), preset_items(), features=frozenset())
+        self.assertIn("/thin", full)
+        self.assertNotIn("/thin", none)  # neither the option command nor the how-to
+        self.assertNotIn("/120hz", none)
+        self.assertNotIn("Presets</b> (", none)
+        only = ui.library_listing(lib_items(), preset_items(), features=frozenset({"game", "presets"}))
+        self.assertIn("/120hz", only)
+        self.assertNotIn("/thin", only)
+        self.assertIn("Presets</b> (", only)
+
+
+@unittest.skipUnless(HAVE_AIOGRAM, "aiogram is not installed")
+class WelcomeAndRefusals(unittest.TestCase):
+    def test_owner_welcome_unchanged_shape(self):
+        t = ui.welcome({})
+        self.assertIn("/library", t)
+        self.assertNotIn("Your limits", t)
+        self.assertIn("Queue: 3 jobs, one per user", t)
+
+    def test_tier_welcome(self):
+        from bot import access
+        lim = access.Limits(upload=512 * ui.MB, daily=5, staging=1, addons=4, priority=1, queue=3)
+        t = ui.welcome({}, tier=lim, jobs_today=2, extra=EVIL * 300, features=frozenset({"tweaks"}),
+                       maintenance=EVIL * 200)
+        check_html(self, t)
+        self.assertLessEqual(ui.ulen(t), ui.MAX_TEXT)
+        for s in ("512 MB per file", "5 per day (3 left today)", "4 per job", "Maintenance", "00:00 UTC"):
+            self.assertIn(s, t)
+        self.assertNotIn("/library", t)
+        self.assertNotIn("Patch again", t)
+        self.assertNotIn(".plist</code>", t)
+        self.assertNotIn(BIDI[0], t)
+        worst = ui.welcome({k: 10 ** 9 for k in ("max_upload_mb", "max_unpacked_mb", "timeout_min", "max_files",
+                                                  "max_queue", "ttl_min")},
+                           tier=access.Limits(upload=1 << 40, daily=1000, staging=5, addons=10 ** 6, priority=1,
+                                              queue=3),
+                           jobs_today=0, extra="&" * 500 + "\n" * 30, maintenance="&\n" * 150)
+        check_html(self, worst)
+        self.assertLessEqual(ui.ulen(worst), ui.MAX_TEXT - 300)
+        t = ui.welcome({}, tier={"upload": 2 * 1024 * ui.MB, "daily": 0, "addons": 0}, jobs_today=9)
+        self.assertIn("no daily limit", t)
+        self.assertIn("2 GB per file", t)
+        self.assertIn("Your limits", t)
+        self.assertEqual(ui.welcome({}, extra="   "), ui.welcome({}))
+
+    def test_refusals(self):
+        for kind, kw in (("feature_off", {"features": ["tweaks", "icon", "zzz<b>"]}),
+                         ("feature_off", {"features": frozenset({"again"})}),
+                         ("daily_limit", {"limit": 5, "now": 86400 * 3 + 3600}),
+                         ("daily_limit", {"limit": "x"}),
+                         ("staging_limit", {"n": 2}), ("maintenance", {"text": EVIL * 200}),
+                         ("maintenance", {}), ("one_job", {}), ("queue_limit", {}),
+                         ("addon_limit", {"max_files": 4})):
+            h = ui.notice(kind, **kw)
+            self.assertIsInstance(h, ui.Html)
+            check_html(self, h, kind)
+            self.assertLessEqual(ui.ulen(h), 1500)
+            a = ui.refusal_alert(kind, **kw)
+            self.assertLessEqual(len(a), 200)
+            self.assertNotIn("\n", a)
+            for ch in BIDI:
+                self.assertNotIn(ch, a)
+        self.assertIn("23h 00m", ui.notice("daily_limit", limit=5, now=86400 * 3 + 3600))
+        # as one-time notices on a full panel (cut by whole lines): still valid HTML
+        multi = ("line " + EVIL + "\n") * 40 + "&" * 300
+        for kind, kw in (("maintenance", {"text": multi}), ("feature_off", {"features": list(ui.access.FEATURES)}),
+                         ("daily_limit", {"limit": 5, "now": 1}), ("staging_limit", {"n": 1}),
+                         ("one_job", {}), ("queue_limit", {}), ("addon_limit", {"max_files": 20})):
+            for name in ("home", "opts", "files", "done", "queued"):
+                t, _ = ui.render(ui.View(name, notice=ui.notice(kind, **kw)), max_ctx(EVIL))
+                check_html(self, t, f"{kind}:{name}")
+                self.assertLessEqual(ui.ulen(t), ui.MAX_TEXT)
+        self.assertIn("Tweaks and add-ons", ui.notice("feature_off", features=["tweaks"]))
+        self.assertIn("&lt;b&gt;", ui.notice("feature_off", features=["zzz<b>"]))
+        with self.assertRaises(ValueError):
+            ui.refusal_alert("nope")
+
+
 if __name__ == "__main__":
     unittest.main()

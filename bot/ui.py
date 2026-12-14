@@ -27,6 +27,7 @@ from typing import Optional
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from bot import access
 from common import commands as cmds
 from common import options as opt
 
@@ -118,6 +119,33 @@ def fit_lines(lines: list[str], budget: int, keep: str = "start",
         return []
     marker = f"<i>…and {len(lines) - len(kept)} more</i>"
     return kept + [marker] if keep == "start" else [marker] + kept[::-1]
+
+
+def esc_ml(raw, n: int, max_lines: int = 20) -> str:
+    """Escaped multi-line text (newlines kept, at most max_lines lines, runs of blank lines cut to
+    one) whose escaped form fits in n characters, with '…' when it was cut."""
+    s = "" if raw is None else str(raw)
+    lines = [" ".join(_clean(x).split()) for x in s.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines).strip())
+    parts = text.split("\n")
+    cut = len(parts) > max_lines
+    text = "\n".join(parts[:max_lines])
+    out, used = [], 0
+    for ch in text:
+        piece = ch if ch == "\n" else e(ch)
+        w = ulen(piece)
+        if used + w > n - 1:
+            cut = True
+            break
+        out.append(piece)
+        used += w
+    return "".join(out) + ("…" if cut and n >= 1 else "")
+
+
+def plain_ml(raw, n: int) -> str:
+    """Plain one-line form of multi-line text (newlines become spaces), cut to n characters."""
+    s = "" if raw is None else str(raw)
+    return _plain(" ".join(_clean(" ".join(s.splitlines())).split()), n)
 
 
 def _short(s, n: int) -> str:
@@ -357,6 +385,23 @@ class Ctx:
     # the user's presets: [{"id": 6 hex, "name", "cmd", "options", "items": [library ids], "bundles"}, ...]
     presets: list = field(default_factory=list)
     default_preset: Optional[str] = None    # the default preset's id, or None
+    # the features this user may use (access.FEATURES codes); None = every feature (owners, tests).
+    # Hiding is cosmetic: main.py checks the same set when a job is queued.
+    features: Optional[frozenset] = None
+
+
+def can(ctx_or_features, code: str) -> bool:
+    """True when feature code is allowed: features None means every feature."""
+    f = ctx_or_features.features if isinstance(ctx_or_features, Ctx) else ctx_or_features
+    if f is None:
+        return True
+    return isinstance(f, (set, frozenset, list, tuple)) and code in f
+
+
+def can_option(ctx_or_features, key: str) -> bool:
+    """True when the feature behind option key (access.feature_of_option) is allowed."""
+    code = access.feature_of_option(key)
+    return True if code is None else can(ctx_or_features, code)
 
 
 _LIMIT_DEFAULTS = {"max_upload_mb": 1536, "max_unpacked_mb": 4096, "timeout_min": 10,
@@ -652,7 +697,9 @@ def _home(ctx: Ctx, tag: str, notice) -> tuple[str, InlineKeyboardMarkup]:
     items = _addons(ctx)
     changes = _change_lines(o) or ["<i>None — the app will be repacked as is.</i>"]
     top = _notice_html(notice)
-    foot = ["", "<i>Send tweaks any time, or tap 🚀 Start patching.</i>"] if items else []
+    tweaks_ok = can(ctx, "tweaks")
+    foot = (["", "<i>Send tweaks any time, or tap 🚀 Start patching.</i>" if tweaks_ok
+             else "<i>Tap 🚀 Start patching when you're ready.</i>"] if items else [])
     if top:
         # The notice gives way to the panel: whole lines past the room left are cut (never the
         # middle of a tag), and it is dropped when not even one line fits.
@@ -670,47 +717,82 @@ def _home(ctx: Ctx, tag: str, notice) -> tuple[str, InlineKeyboardMarkup]:
         lines = [f"• <code>{e(_mid(n, 60))}</code> — {k}" for n, k in items]
         lines = fit_lines(lines, TARGET_TEXT - ulen(assemble([])) - 1, max_lines=8)
     else:
-        lines = ["<i>None yet — send .deb, .dylib, .zip or .cyan files here.</i>"]
+        lines = ["<i>None yet — send .deb, .dylib, .zip or .cyan files here.</i>" if tweaks_ok
+                 else "<i>None.</i>"]
     text = assemble(lines)
     if s.get("ipa") and not ctx.pending:
         start = _btn("🚀 Start patching", tag, "go")
     else:
         start = _btn("⏬ Receiving…", tag, "p:h")
     n_lib = len(_library(ctx))
-    lib = [_btn(f"📚 Library ({n_lib})", tag, "p:b")] if n_lib else []
-    lib.append(_btn(f"⭐ Presets ({len(_presets(ctx))})", tag, "p:s"))
-    kb = _kb([[_btn("⚙️ Options", tag, "p:o"), _btn("✏️ Name & icon", tag, "p:d")],
-              [_btn(f"📎 Add-ons ({_n_addons(ctx)})", tag, "p:f"), _btn("🧪 Advanced", tag, "p:a")],
+    lib = [_btn(f"📚 Library ({n_lib})", tag, "p:b")] if n_lib and can(ctx, "library") else []
+    if can(ctx, "presets"):
+        lib.append(_btn(f"⭐ Presets ({len(_presets(ctx))})", tag, "p:s"))
+    any_toggle = any(_code_ok(ctx, c) for c in [*"egwsqud", *GAME_CODES])
+    row1 = ([_btn("⚙️ Options", tag, "p:o")] if any_toggle or can(ctx, "presets") else []) + (
+        [_btn("✏️ Name & icon", tag, "p:d")]
+        if can(ctx, "icon") or any(can_option(ctx, k) for k in opt.VALUE_CODES.values()) else [])
+    adv_ok = can(ctx, "plists") or can_option(ctx, "compress") or _code_ok(ctx, "i")
+    kb = _kb([row1,
+              [_btn(f"📎 Add-ons ({_n_addons(ctx)})", tag, "p:f")]
+              + ([_btn("🧪 Advanced", tag, "p:a")] if adv_ok else []),
               lib, [start], [_btn("🗑 Discard", tag, "x")]])
     return text, kb
 
 
+def _code_ok(ctx: Ctx, code: str) -> bool:
+    """True when the toggle with callback code is allowed for this user (its option's feature)."""
+    key = _key_of(code)
+    return key is None or can_option(ctx, key)
+
+
 def _opts_view(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
     o = _opts(ctx)
+    ok = {c: _code_ok(ctx, c) for c in [*"egwsqud", *GAME_CODES]}
+
+    def tg(code: str, suffix: str = "") -> Optional[InlineKeyboardButton]:
+        return _toggle(tag, code, o, suffix) if ok.get(code, True) else None
+
+    def row(*bs) -> list:
+        return [b for b in bs if b is not None]
+
+    basic = [c for c in "egwsqud" if ok[c]]
+    game = [c for c in GAME_CODES if ok[c]]
+    help_basic = {
+        "e": "<b>Remove extensions</b> — strips every app extension",
+        "g": "<b>Remove encrypted extensions</b> — only the ones that can't be patched",
+        "w": "<b>Remove Watch app</b> — avoids many install errors",
+        "s": "<b>Fake-sign</b> — needed by some installers",
+        "q": "<b>Thin to arm64</b> — smaller and faster to patch; recommended with tweaks",
+        "u": "<b>No device limits</b> — removes UISupportedDevices",
+        "d": "<b>Documents</b> — shows the app in the Files app",
+    }
     watch = ("⌚ <i>This app has a Watch app — removing it avoids many install errors.</i>\n"
-             if _info(ctx).get("has_watch") is True else "")
-    text = (f"⚙️ <b>Options</b> · {_short(_display(ctx), 64)}\n\n"
-            "Tap to turn on ✅ or off ▫️.\n"
-            f"{watch}<blockquote expandable><b>Remove extensions</b> — strips every app extension\n"
-            "<b>Remove encrypted extensions</b> — only the ones that can't be patched\n"
-            "<b>Remove Watch app</b> — avoids many install errors\n"
-            "<b>Fake-sign</b> — needed by some installers\n"
-            "<b>Thin to arm64</b> — smaller and faster to patch; recommended with tweaks\n"
-            "<b>No device limits</b> — removes UISupportedDevices\n"
-            "<b>Documents</b> — shows the app in the Files app</blockquote>\n"
-            "🎮 <b>Game</b>\n<blockquote expandable>"
-            + "\n".join(f"<b>{e(_label_of(c))}</b> — {_GAME_HELP[c]}" for c in GAME_CODES)
-            + "</blockquote>")
-    rows = [[_toggle(tag, "e", o)]]
-    if not o.get("remove_extensions"):
-        rows.append([_toggle(tag, "g", o)])
-    if has_tweaks(ctx.spec):
-        rows += [[_toggle(tag, "w", o), _toggle(tag, "s", o)], [_toggle(tag, "q", o, THIN_HINT)]]
+             if _info(ctx).get("has_watch") is True and ok["w"] else "")
+    text = f"⚙️ <b>Options</b> · {_short(_display(ctx), 64)}\n\n"
+    if basic or game:
+        text += "Tap to turn on ✅ or off ▫️.\n"
     else:
-        rows += [[_toggle(tag, "w", o)], [_toggle(tag, "s", o), _toggle(tag, "q", o)]]
-    rows += [[_toggle(tag, "u", o), _toggle(tag, "d", o)],
-             [_toggle(tag, "p", o), _toggle(tag, "gm", o)], [_toggle(tag, "fs", o), _toggle(tag, "lg", o)],
-             [_btn("⭐ Save as preset", tag, "ps")], [_btn("⬅️ Back", tag, "p:h")]]
+        text += "<i>No options are available to you.</i>"
+    if basic:
+        text += (f"{watch}<blockquote expandable>" + "\n".join(help_basic[c] for c in basic)
+                 + "</blockquote>\n")
+    if game:
+        text += ("🎮 <b>Game</b>\n<blockquote expandable>"
+                 + "\n".join(f"<b>{e(_label_of(c))}</b> — {_GAME_HELP[c]}" for c in game)
+                 + "</blockquote>")
+    text = text.rstrip("\n")
+    rows = [row(tg("e"))]
+    if not o.get("remove_extensions"):
+        rows.append(row(tg("g")))
+    if has_tweaks(ctx.spec):
+        rows += [row(tg("w"), tg("s")), row(tg("q", THIN_HINT))]
+    else:
+        rows += [row(tg("w")), row(tg("s"), tg("q"))]
+    rows += [row(tg("u"), tg("d")), row(tg("p"), tg("gm")), row(tg("fs"), tg("lg"))]
+    if can(ctx, "presets"):
+        rows.append([_btn("⭐ Save as preset", tag, "ps")])
+    rows.append([_btn("⬅️ Back", tag, "p:h")])
     return text, _kb(rows)
 
 
@@ -731,12 +813,14 @@ def _adv(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
             f"<b>Entitlements</b>: {_keys(ctx.ent_keys, s.get('entitlements'))} — <i>applied when the "
             "app is signed; most sideloaders re-sign and may replace them.</i>")
     comp = []
-    for c in opt.COMPRESS_CHOICES:
-        label = f"{c} {_COMPRESS_NAMES.get(c, '')}".strip()
-        comp.append(_btn(f"• {label} •" if c == level else label, tag, f"c:{c}"))
-    rows = [comp, [_toggle(tag, "i", o)],
-            [_btn("📄 Info.plist merge", tag, "u:l"), _btn("🔐 Entitlements", tag, "u:x")],
-            [_btn("⬅️ Back", tag, "p:h")]]
+    if can_option(ctx, "compress"):
+        for c in opt.COMPRESS_CHOICES:
+            label = f"{c} {_COMPRESS_NAMES.get(c, '')}".strip()
+            comp.append(_btn(f"• {label} •" if c == level else label, tag, f"c:{c}"))
+    rows = [comp, [_toggle(tag, "i", o)] if _code_ok(ctx, "i") else []]
+    if can(ctx, "plists"):
+        rows.append([_btn("📄 Info.plist merge", tag, "u:l"), _btn("🔐 Entitlements", tag, "u:x")])
+    rows.append([_btn("⬅️ Back", tag, "p:h")])
     return text, _kb(rows)
 
 
@@ -754,9 +838,11 @@ def _details(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
                       line("Bundle ID", "bundle_id"), line("Min iOS", "min_os"),
                       f"Icon: {'<b>custom</b>' if ctx.spec.get('icon') else 'original'}", "",
                       "<i>Tap what you want to change.</i>"])
-    rows = [[_btn("✏️ Name", tag, "v:n"), _btn("🔢 Version", tag, "v:v")],
-            [_btn("🆔 Bundle ID", tag, "v:b"), _btn("📲 Min iOS", tag, "v:m")],
-            [_btn("🖼 Icon", tag, "u:k")], [_btn("⬅️ Back", tag, "p:h")]]
+    def v(label: str, code: str) -> list:
+        return [_btn(label, tag, f"v:{code}")] if can_option(ctx, opt.VALUE_CODES[code]) else []
+
+    rows = [v("✏️ Name", "n") + v("🔢 Version", "v"), v("🆔 Bundle ID", "b") + v("📲 Min iOS", "m"),
+            [_btn("🖼 Icon", tag, "u:k")] if can(ctx, "icon") else [], [_btn("⬅️ Back", tag, "p:h")]]
     return text, _kb(rows)
 
 
@@ -848,7 +934,8 @@ def _prompt(ctx: Ctx, tag: str, key, error) -> tuple[str, InlineKeyboardMarkup]:
     rows = []
     if code == "b":
         lines.append(f"⚠️ <i>{e(BUNDLE_WARNING)}</i>")
-        rows.append([_btn("🎲 Random suffix", tag, "rb")])
+        if can_option(ctx, "bundle_id"):
+            rows.append([_btn("🎲 Random suffix", tag, "rb")])
     if is_set:
         rows.append([_btn("↩️ Use original", tag, f"clr:{code}")])
     rows.append([_btn("⬅️ Back", tag, "p:a" if code in "lx" else "p:d")])
@@ -860,7 +947,9 @@ def _files(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
     sizes = ctx.file_sizes if isinstance(ctx.file_sizes, dict) else {}
     items = _addons(ctx)
     head = f"📎 <b>Add-ons</b> ({_n_addons(ctx)} of {_lim(ctx.limits, 'max_files')})"
-    foot = "<i>Tap 🗑 to remove a file, 💾 to keep it in your library for later jobs.</i>"
+    lib_ok = can(ctx, "library")
+    foot = ("<i>Tap 🗑 to remove a file, 💾 to keep it in your library for later jobs.</i>" if lib_ok
+            else "<i>Tap 🗑 to remove a file.</i>")
     if items:
         lines = [f"{i}. <code>{e(_mid(n, 60))}</code> — {k} · {_size(sizes.get(n))}"
                  for i, (n, k) in enumerate(items, 1)]
@@ -870,8 +959,8 @@ def _files(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
         text = f"{head}\n\n<i>Nothing added yet.</i>"
     rows = []
     for i, name in enumerate(_strs(s.get("files")) + _strs(s.get("cyan"))):
-        rows.append([_btn(f"🗑 {_mid(name, 20)} · {_size(sizes.get(name))}", tag, f"rm:{i}:{h4(name)}"),
-                     _btn("💾", tag, f"sv:{i}:{h4(name)}")])
+        rows.append([_btn(f"🗑 {_mid(name, 20)} · {_size(sizes.get(name))}", tag, f"rm:{i}:{h4(name)}")]
+                    + ([_btn("💾", tag, f"sv:{i}:{h4(name)}")] if lib_ok else []))
     if s.get("icon"):
         rows.append([_btn("🗑 Icon", tag, "clr:k")])
     if s.get("plist"):
@@ -891,8 +980,10 @@ def _cmd_html(it) -> str:
 def _library_view(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
     items = _library(ctx)
     head = f"📚 <b>Your library</b> ({len(items)} of {MAX_LIBRARY})"
+    cmd_ok = can(ctx, "commands")
     foot = ("<i>Tap ➕ to add one to this job, ✏️ to rename its command, 🗑 to forget it "
-            "(the job keeps its copy). Reply to an .ipa with the commands to patch it in one go.</i>")
+            "(the job keeps its copy). Reply to an .ipa with the commands to patch it in one go.</i>"
+            if cmd_ok else "<i>Tap ➕ to add one to this job, 🗑 to forget it (the job keeps its copy).</i>")
     rows = []
     if items:
         lines = [f"{i}. {_cmd_html(it)}<code>{e(_mid(it.get('name') or 'file', 60))}</code> — "
@@ -901,8 +992,9 @@ def _library_view(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
         lines = fit_lines(lines, TARGET_TEXT - ulen(head) - ulen(foot) - 4)
         text = "\n".join([head, ""] + lines + ["", foot])
         for it in items:
-            rows.append([_btn(f"➕ {_mid(it.get('name') or 'file', 20)}", tag, f"lb:{it['id']}"),
-                         _btn("✏️", tag, f"lc:{it['id']}"), _btn("🗑", tag, f"lr:{it['id']}")])
+            rows.append([_btn(f"➕ {_mid(it.get('name') or 'file', 20)}", tag, f"lb:{it['id']}")]
+                        + ([_btn("✏️", tag, f"lc:{it['id']}")] if cmd_ok else [])
+                        + [_btn("🗑", tag, f"lr:{it['id']}")])
     else:
         text = f"{head}\n\n<i>Nothing saved yet — tap 💾 next to an add-on to keep it.</i>"
     rows.append([_btn("⬅️ Back", tag, "p:h")])
@@ -928,8 +1020,9 @@ def _presets_view(ctx: Ctx, tag: str) -> tuple[str, InlineKeyboardMarkup]:
         for p in items:
             is_def = p["id"] == default
             rows.append([_btn(f"⭐ {_mid(_preset_name(p), PRESET_NAME_MAX)}", tag, f"pa:{p['id']}"),
-                         _btn("★" if is_def else "☆", tag, f"pd:{p['id']}"),
-                         _btn("✏️", tag, f"pr:{p['id']}"), _btn("🗑", tag, f"px:{p['id']}")])
+                         _btn("★" if is_def else "☆", tag, f"pd:{p['id']}")]
+                        + ([_btn("✏️", tag, f"pr:{p['id']}")] if can(ctx, "commands") else [])
+                        + [_btn("🗑", tag, f"px:{p['id']}")])
     else:
         text = (f"{head}\n\n<i>No presets yet — set up a job, then tap</i> ⚙️ <b>Options</b> → "
                 "⭐ <b>Save as preset</b>.")
@@ -971,8 +1064,11 @@ def _preset_rename(ctx: Ctx, tag: str, pid, error) -> tuple[str, InlineKeyboardM
     return "\n".join(lines), _kb([[_btn("⬅️ Back", tag, "p:s")]])
 
 
-def again_kb(tag: str) -> InlineKeyboardMarkup:
-    """The 🔁 Patch again button of a finished (or cancelled after Start) job."""
+def again_kb(tag: str, features=None) -> Optional[InlineKeyboardMarkup]:
+    """The 🔁 Patch again button of a finished (or cancelled after Start) job; None when the
+    'again' feature is not in features (None = every feature)."""
+    if not can(features, "again"):
+        return None
     return _kb([[_btn("🔁 Patch again", tag, "ra")]])
 
 
@@ -1019,7 +1115,8 @@ def _failed(ctx: Ctx) -> str:
         phrase = e(_FAILED_PHRASES[reason])
     else:
         phrase = e(clip(st.get("error") or "unknown error", 300))
-    foot = "<i>Files deleted. Tap 🔁 Patch again to retry, or send the .ipa again.</i>"
+    foot = ("<i>Files deleted. Tap 🔁 Patch again to retry, or send the .ipa again.</i>" if can(ctx, "again")
+            else "<i>Files deleted. Send the .ipa again to retry.</i>")
     head = f"❌ <b>Patching failed</b> — {phrase}"
     tip = hint(reason)
     if tip.rstrip(".").lower() not in foot.lower():  # only when it adds something new
@@ -1102,7 +1199,7 @@ CHECKS = {
     "no_arm64": ("No arm64 code", "it can't run on an iPhone or iPad", "Get the iOS (arm64) build of this tweak."),
     "encrypted": ("Encrypted framework", "it won't load until it's decrypted", "Patch a decrypted .ipa."),
     "arm64e": ("arm64e code", "it may not load on iOS 26",
-               "Tap 🔁 Patch again, turn on <i>Thin to arm64</i> in ⚙️ Options, then start."),
+               "Tap 🔁 Patch again, turn on <i>Thin to arm64</i> in ⚙️ Options, then start."),  # = _AGAIN_TIP
     "missing_weak": ("Missing optional library", "usually fine, but a feature may not work",
                      "Add it too if something doesn't work."),
     "dup": ("Already in the app", "it was already in the app and was replaced",
@@ -1111,6 +1208,8 @@ CHECKS = {
 _OTHER_CHECK = ("Check", "something looked unusual", "If the app misbehaves, try again with fewer add-ons.")
 # detail of an arm64e warning for a file with no plain arm64 slice (worker/preflight.ARM64E_ONLY):
 # Thin can't fix that file, so its tip differs.
+_AGAIN_TIP = "Tap 🔁 Patch again, turn on <i>Thin to arm64</i> in ⚙️ Options, then start."
+_NO_AGAIN_TIP = "Send the .ipa again with <i>Thin to arm64</i> on in ⚙️ Options."
 ARM64E_ONLY = "no arm64 build"
 ARM64E_ONLY_TIP = "Thin can't fix this file: get an arm64 build of this tweak."
 
@@ -1346,17 +1445,19 @@ def render(view: View, ctx: Ctx) -> tuple[str, Optional[InlineKeyboardMarkup]]:
         text = (f"✅ <b>Done</b>{took}\n"
                 f"📦 <code>{e(out_name(ctx.spec))}</code> · {_mb(st.get('size'))} MB — it's right below.")
         checks = _checks_html(warnings_of(st), TARGET_TEXT - ulen(text) - 2)
+        if checks and not can(ctx, "again"):  # the arm64e tip points at a button this user lacks
+            checks = checks.replace(_AGAIN_TIP, _NO_AGAIN_TIP)
         if checks:
             text += f"\n\n{checks}"
-        kb = again_kb(tag)
+        kb = again_kb(tag, ctx.features)
     elif name == "failed":
         text = _failed(ctx)
         if st.get("reason") != "rejected":  # a rejected file would only be rejected again
-            kb = again_kb(tag)
+            kb = again_kb(tag, ctx.features)
     elif name == "cancelled":
         text = "🛑 <b>Cancelled</b> — all files for this job were deleted."
         if st.get("state") in ("queued", "running", "cancelled"):  # cancelled after Start: its recipe
-            kb = again_kb(tag)  # is the latest, so Patch again stays one tap away (a discard has none)
+            kb = again_kb(tag, ctx.features)  # is the latest, so Patch again stays one tap away (a discard has none)
     else:
         raise ValueError(f"unknown view {name!r}")
     top = _notice_html(view.notice)
@@ -1486,6 +1587,8 @@ def notice(kind: str, /, **kw) -> Html:
     preset_default: name=, on= (bool)   preset_deleted: name=   preset_full: max_items=
     preset_bad_name: input=   preset_empty (nothing to save)   preset_renamed: cmd=, name=
     (a preset command's rename errors use cmd_bad / cmd_reserved / cmd_taken)
+    refusals (see refusal_html): feature_off: features=   daily_limit: limit=, now=
+    staging_limit: n=   maintenance: text=   one_job   queue_limit   addon_limit: max_files=
     """
     name = _short(kw.get("name") or "file", 100)
     if kind in ("added", "replaced"):
@@ -1582,11 +1685,103 @@ def notice(kind: str, /, **kw) -> Html:
         return Html(f"⚠️ {cmd_list} <i>only works on its own — send it in a message by itself.</i>")
     if kind == "cmd_not_started":
         return Html("⏸ <i>Not started — fix the above, then tap</i> <b>🚀 Start patching</b><i>.</i>")
+    if kind in _REFUSALS:
+        return Html(refusal_html(kind, **kw))
     if kind == "cmd_waiting":
         return Html("⏬ <i>Starting as soon as everything has arrived…</i>")
     if kind == "cmd_still_receiving":
         return Html("⏬ <i>Still receiving — tap</i> <b>🚀 Start patching</b> <i>when it's ready.</i>")
     raise ValueError(f"unknown notice {kind!r}")
+
+
+def feature_label(code) -> str:
+    """Plain '🧩 Tweaks and add-ons' for a feature code (access.FEATURES), else the code (clipped)."""
+    f = access.FEATURES.get(code) if isinstance(code, str) else None
+    if isinstance(f, tuple) and len(f) == 2:
+        return _plain(f"{f[1]} {f[0]}", 48)
+    return _plain(str(code), 20)
+
+
+def _feature_list(codes) -> str:
+    """Plain 'Tweaks, Icon' for feature codes, in access.FEATURES order, unknown ones last."""
+    codes = [c for c in _names(codes) if isinstance(c, str)] if not isinstance(codes, (set, frozenset)) \
+        else [c for c in codes if isinstance(c, str)]
+    order = list(access.FEATURES)
+    codes = sorted(set(codes), key=lambda c: (order.index(c) if c in order else len(order), c))
+    return ", ".join(feature_label(c) for c in codes[:12]) or "this"
+
+
+def _reset_in(now) -> str:
+    """'3h 12m' until the next 00:00 UTC from a unix time; '' when now is not a number."""
+    v = _finite(now)
+    if v is None:
+        return ""
+    left = 86400 - int(v) % 86400
+    return f"{left // 3600}h {left % 3600 // 60:02d}m"
+
+
+# refusal kinds (panel notices via notice(kind, ...); plain alerts via refusal_alert(kind, ...))
+_REFUSALS = ("feature_off", "daily_limit", "staging_limit", "maintenance", "one_job", "queue_limit",
+             "addon_limit")
+
+
+def refusal_html(kind: str, /, **kw) -> str:
+    """HTML notice for a refused action (also notice(kind, ...)). Every value is escaped.
+
+    feature_off: features= (codes the user may not use)   daily_limit: limit=, now= (unix, for
+    the reset countdown)   staging_limit: n= (apps at a time)   maintenance: text=
+    one_job (a job of yours is already queued or patching)   queue_limit (non-staff queue cap)
+    addon_limit: max_files=
+    """
+    if kind == "feature_off":
+        return (f"🔒 <i>Not available to you:</i> <b>{e(clip(_feature_list(kw.get('features')), 300))}</b>"
+                " — <i>remove it from this job, or ask the bot's admins.</i>")
+    if kind == "daily_limit":
+        lim = _int(kw.get("limit"), 0, 1 << 30)
+        when = _reset_in(kw.get("now"))
+        return (f"📅 <b>Daily limit reached</b> — {e(lim if lim is not None else '?')} jobs a day. "
+                f"<i>It resets at 00:00 UTC{f' (in {when})' if when else ''}; your setup is kept.</i>")
+    if kind == "staging_limit":
+        n = _int(kw.get("n"), 1, 1000) or 1
+        return (f"⚠️ <i>You can work on {n} app{'s' if n != 1 else ''} at a time. Start or discard "
+                "the one you have first.</i>")
+    if kind == "maintenance":
+        t = esc_ml(kw.get("text"), 1200) or "The bot is under maintenance."
+        # one <i> per line: a panel notice may be cut by whole lines, never inside a tag
+        body = "\n".join(f"<i>{x}</i>" if x else "" for x in t.split("\n"))
+        return f"🛠 <b>Maintenance</b>\n{body}\n<i>Try again later; your setup is kept.</i>"
+    if kind == "one_job":
+        return "⏳ <i>You already have a job queued or patching. Wait for it to finish.</i>"
+    if kind == "queue_limit":
+        return "🚦 <i>The queue is full — your setup is kept. Try again in a few minutes.</i>"
+    if kind == "addon_limit":
+        return f"⚠️ <i>That's your limit — {e(kw.get('max_files'))} add-ons per job.</i>"
+    raise ValueError(f"unknown refusal {kind!r}")
+
+
+def refusal_alert(kind: str, /, **kw) -> str:
+    """Plain text (≤ 200 characters) of a refusal, for callback answers (show_alert=True)."""
+    if kind == "feature_off":
+        t = f"🔒 Not available to you: {_feature_list(kw.get('features'))}"
+    elif kind == "daily_limit":
+        lim = _int(kw.get("limit"), 0, 1 << 30)
+        when = _reset_in(kw.get("now"))
+        t = (f"📅 Daily limit reached ({lim if lim is not None else '?'} jobs). Resets at 00:00 UTC"
+             + (f", in {when}." if when else "."))
+    elif kind == "staging_limit":
+        n = _int(kw.get("n"), 1, 1000) or 1
+        t = f"⚠️ You can work on {n} app{'s' if n != 1 else ''} at a time."
+    elif kind == "maintenance":
+        t = "🛠 " + (plain_ml(kw.get("text"), 190) or "The bot is under maintenance.")
+    elif kind == "one_job":
+        t = "⏳ You already have a job queued or patching."
+    elif kind == "queue_limit":
+        t = "🚦 The queue is full. Your setup is kept — try again in a few minutes."
+    elif kind == "addon_limit":
+        t = f"⚠️ That's your limit — {kw.get('max_files')} add-ons per job."
+    else:
+        raise ValueError(f"unknown refusal {kind!r}")
+    return _plain(t, 200)
 
 
 def _name_list(names, show: int = 5) -> str:
@@ -1659,10 +1854,12 @@ def howto(example=None) -> str:
     return e(HOWTO)
 
 
-def library_listing(library, presets=None) -> str:
+def library_listing(library, presets=None, features=None) -> str:
     """The /library reply (HTML, no keyboard): the owner's library commands, preset commands, the
     option commands and the how-to. library: the same item dicts as Ctx.library; presets: as
-    Ctx.presets; file ids are never read."""
+    Ctx.presets; file ids are never read. features: the allowed feature codes (None = all): the
+    option commands whose feature is not allowed are left out, and so are the presets without
+    'presets'."""
     items = _library(Ctx(library=library if isinstance(library, list) else []))
     pres = _presets(Ctx(presets=presets if isinstance(presets, list) else []))
     head = f"📚 <b>Your commands</b> ({len(items)} of {MAX_LIBRARY} library items)"
@@ -1675,9 +1872,15 @@ def library_listing(library, presets=None) -> str:
             lib.append(f"/{c} — {what}" if c else f"<i>(no command)</i> {what}")
     else:
         lib = ["<i>Nothing saved yet — tap 💾 next to an add-on on the panel to keep it here.</i>"]
-    opts = ["⚙️ <b>Options</b>"] + [f"/{name} — {e(label)}" for name, (_, label) in cmds.OPTION_COMMANDS.items()]
+    if not can(features, "presets"):
+        pres = []
+    opts = ["⚙️ <b>Options</b>"] + [f"/{name} — {e(label)}" for name, (key, label) in cmds.OPTION_COMMANDS.items()
+                                   if can_option(features, key)]
     first = next((item_cmd(it) for it in items if item_cmd(it)), None)
-    foot = [howto(first),
+    how = howto(first)
+    if not can_option(features, "thin"):
+        how = how.replace(" /thin", "", 1)
+    foot = [how,
             "<i>With a job open, send them without replying; add /go to start it. "
             "Tap ✏️ in 📚 Library or ⭐ Presets to rename a command.</i>"]
     pre: list[str] = []
@@ -1709,32 +1912,106 @@ def _mb_or_gb(mb: int) -> str:
     return (f"{tenths // 10}" if tenths % 10 == 0 else f"{tenths / 10:.1f}") + " GB"
 
 
-def welcome(limits: dict) -> str:
+def _tier_get(tier, key: str) -> Optional[int]:
+    """An int field of a tier (access.Limits or a dict), else None."""
+    v = tier.get(key) if isinstance(tier, dict) else getattr(tier, key, None)
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _bytes_text(n: int) -> str:
+    return _mb_or_gb(n // MB) if n >= MB else f"{n // 1024} KB"
+
+
+def tier_lines(tier, jobs_today=None) -> list[str]:
+    """Plain lines describing a non-staff user's own limits (access.Limits or a dict with upload
+    (bytes), daily (0 = no limit), staging, addons). Fields that are missing are left out."""
+    out = []
+    up = _tier_get(tier, "upload")
+    if up is not None:
+        out.append(f"Upload: {_bytes_text(up)} per file")
+    daily = _tier_get(tier, "daily")
+    if daily is not None:
+        if daily == 0:
+            out.append("Jobs: no daily limit")
+        else:
+            used = jobs_today if isinstance(jobs_today, int) and not isinstance(jobs_today, bool) else None
+            left = f" ({max(daily - used, 0)} left today)" if used is not None else ""
+            out.append(f"Jobs: {daily} per day{left}, resets at 00:00 UTC")
+    addons = _tier_get(tier, "addons")
+    if addons is not None:
+        out.append(f"Add-ons: {addons} per job")
+    staging = _tier_get(tier, "staging")
+    if staging is not None:
+        out.append(f"Apps at a time: {max(staging, 1)}")
+    return out
+
+
+WELCOME_EXTRA_MAX = 500
+
+
+def welcome(limits: dict, *, tier=None, jobs_today=None, extra=None, features=None,
+            maintenance=None) -> str:
+    """The /start text. With only limits it is the owner's text, unchanged.
+
+    tier: the user's own limits (access.Limits or dict; None for staff, who use limits);
+    jobs_today: jobs counted today (for 'N left'); extra: the panel's welcome line (plain text,
+    escaped here, at most 500 characters); features: the allowed feature codes (None = all);
+    maintenance: the maintenance text to show (None = not in maintenance).
+    """
     L = {k: _lim(limits, k) for k in _LIMIT_DEFAULTS}
-    return ("👋 <b>ipabot</b> — your private iOS app patcher\n\n"
-            "<b>How it works</b>\n"
-            "1️⃣ Send an <code>.ipa</code>\n"
-            "2️⃣ Add tweaks if you like: <code>.deb</code> · <code>.dylib</code> · <code>.zip</code> · "
-            "<code>.cyan</code>\n"
-            "3️⃣ Pick options on the panel and tap <b>🚀 Start patching</b>\n\n"
-            "↩️ Reply to an .ipa in this chat with a tweak to patch it again.\n"
-            "🔁 Tap Patch again on a finished job to reuse its app, tweaks and options.\n\n"
-            "/library — your saved tweaks as commands: reply to an .ipa with /igg /thin\n"
-            "/status — bring your panel down here\n"
-            "/cancel — stop and delete your job\n"
-            "<blockquote expandable><b>Accepted files</b>\n"
-            "<code>.zip</code> — .framework, .appex or .bundle folders at its top level\n"
-            "<code>.cyan</code> — option files made with cgen\n"
-            "<code>.plist</code> — keys merged into the app's Info.plist\n"
-            "<code>.entitlements</code> — entitlements applied when signing\n\n"
-            "<b>Limits</b>\n"
-            f"Upload: {_mb_or_gb(L['max_upload_mb'])} per file\n"
-            f"Unpacked app: {_mb_or_gb(L['max_unpacked_mb'])}\n"
-            f"Time: {L['timeout_min']} min per job\n"
-            f"Add-ons: {L['max_files']} per job\n"
-            f"Queue: {L['max_queue']} jobs, one per user\n"
-            f"Unused uploads are deleted after {L['ttl_min']} min</blockquote>\n"
+    tweaks = can(features, "tweaks")
+    steps = ("<b>How it works</b>\n"
+             "1️⃣ Send an <code>.ipa</code>\n")
+    if tweaks:
+        steps += ("2️⃣ Add tweaks if you like: <code>.deb</code> · <code>.dylib</code> · <code>.zip</code> · "
+                  "<code>.cyan</code>\n"
+                  "3️⃣ Pick options on the panel and tap <b>🚀 Start patching</b>\n\n")
+    else:
+        steps += "2️⃣ Pick options on the panel and tap <b>🚀 Start patching</b>\n\n"
+    tips = ""
+    if tweaks:
+        tips += "↩️ Reply to an .ipa in this chat with a tweak to patch it again.\n"
+    if can(features, "again"):
+        tips += "🔁 Tap Patch again on a finished job to reuse its app, tweaks and options.\n"
+    if tips:
+        tips += "\n"
+    cmds_ = ""
+    if can(features, "library") and can(features, "commands"):
+        cmds_ += "/library — your saved tweaks as commands: reply to an .ipa with /igg /thin\n"
+    cmds_ += ("/status — bring your panel down here\n"
+              "/cancel — stop and delete your job\n")
+    accepted = ["<code>.zip</code> — .framework, .appex or .bundle folders at its top level"] if tweaks else []
+    accepted.append("<code>.cyan</code> — option files made with cgen")
+    if can(features, "plists"):
+        accepted += ["<code>.plist</code> — keys merged into the app's Info.plist",
+                     "<code>.entitlements</code> — entitlements applied when signing"]
+    if tier is None:
+        lim = [f"Upload: {_mb_or_gb(L['max_upload_mb'])} per file",
+               f"Unpacked app: {_mb_or_gb(L['max_unpacked_mb'])}",
+               f"Time: {L['timeout_min']} min per job",
+               f"Add-ons: {L['max_files']} per job",
+               f"Queue: {L['max_queue']} jobs, one per user",
+               f"Unused uploads are deleted after {L['ttl_min']} min"]
+        mine = ""
+    else:
+        own = tier_lines(tier, jobs_today)
+        lim = own + [f"Unpacked app: {_mb_or_gb(L['max_unpacked_mb'])}",
+                     f"Time: {L['timeout_min']} min per job",
+                     "Queue: one job per user",
+                     f"Unused uploads are deleted after {L['ttl_min']} min"]
+        mine = ("📏 <b>Your limits</b>: " + e(" · ".join(own)) + "\n\n") if own else ""
+    top = "👋 <b>ipabot</b> — your private iOS app patcher\n\n"
+    if isinstance(maintenance, str):
+        m = esc_ml(maintenance, 1200) or "The bot is under maintenance."
+        top += f"🛠 <b>Maintenance</b> — <i>{m}</i>\n\n"
+    text = (top + mine + steps + tips + cmds_
+            + "<blockquote expandable><b>Accepted files</b>\n" + "\n".join(accepted) + "\n\n"
+            "<b>Limits</b>\n" + "\n".join(lim) + "</blockquote>\n"
             "<i>Only patch apps and tweaks you have the right to modify.</i>")
+    extra_html = esc_ml(extra, 1500) if isinstance(extra, str) else ""
+    if extra_html:
+        text += "\n\n" + extra_html
+    return text
 
 
 def status_idle(n: int, max_queue: int, free_gb) -> str:

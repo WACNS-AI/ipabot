@@ -18,6 +18,9 @@ MAX_TOKENS = 20   # command tokens in one message
 
 # The bot's own commands. "go" starts the staging job (only inside a command message).
 BASE_COMMANDS = ("start", "help", "status", "cancel", "library", "go")
+# /admin opens the control panel (staff only): reserved so no library item or preset takes it, but
+# not a base command, so a command message never tells a non-staff user that it exists.
+STAFF_ONLY = ("admin",)
 
 # Option commands, in display order: name -> (option key, label). "randomid" is not a toggle: it
 # puts a random suffix on the app's own bundle id (the same as the Bundle ID prompt's button).
@@ -37,7 +40,7 @@ OPTION_COMMANDS: dict[str, tuple[str, str]] = {
 }
 RANDOM_ID = "randomid"
 
-RESERVED = frozenset(BASE_COMMANDS) | frozenset(OPTION_COMMANDS)
+RESERVED = frozenset(BASE_COMMANDS) | frozenset(STAFF_ONLY) | frozenset(OPTION_COMMANDS)
 
 CMD_RE = re.compile(r"[a-z][a-z0-9_]{1,19}")
 _TOKEN_RE = re.compile(r"/([A-Za-z0-9_]{1,64})(?:@([A-Za-z0-9_]{1,64}))?")

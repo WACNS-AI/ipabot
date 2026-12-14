@@ -35,6 +35,11 @@ app's bundle id. A new .ipa panel (upload, forward, reply to start) gets the pre
 its bundle id, else the default preset, applied at once; each preset's cmd works in command
 messages like a library command. Library and preset commands share one namespace.
 
+Access (bot/access.py, the control panel in bot/admin.py): the outer middleware decides who may
+use the bot before any handler runs (so before any download). Owners (ALLOWED_USER_IDS) always
+pass. Features and per-tier limits are checked again on every path that adds something to a job
+and once more in start_job, under the enqueue lock, when a job is queued.
+
 Progress is cosmetic: the .ipa download percentage comes from the size of the
 Bot API server's partial file, the upload shows elapsed time. Neither side task
 ever logs or shows a path under the Bot API dir (its folder name is the token),
@@ -66,9 +71,9 @@ from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (BotCommand, BotCommandScopeChat, CallbackQuery, FSInputFile,
                            InlineKeyboardMarkup, Message, ReactionTypeEmoji, ReplyParameters,
-                           TelegramObject)
+                           TelegramObject, Update)
 
-from bot import appinfo, janitor, ui
+from bot import access, admin, appinfo, janitor, ui
 from bot.config import MB, Config
 from common import commands as cmds
 from common import jobqueue as jq
@@ -103,6 +108,11 @@ GONE = ("message to edit not found", "message can't be edited", "message_id_inva
 COMMANDS = (("start", "How it works and the limits"), ("status", "Bring your panel down here"),
             ("cancel", "Stop and delete your job"), ("help", "How it works and the limits"),
             ("library", "Your saved tweaks and their commands"))
+STAFF_COMMANDS = (("admin", "Control panel"),)
+DENY_REPLY_EVERY = 600        # a refused user gets the 'why' message at most this often (s)
+DENY_LOG_EVERY = 3600         # one INFO line per refused user at most this often (s)
+OVER_UPLOAD_ALERT = "⚠️ A file in this job is over your upload limit."
+FLOW_DECISIONS = (access.TERMS, access.REQUEST, access.PENDING, access.NEED_MEMBER)
 APPINFO_TIMEOUT = 10
 COMMANDS_WAIT_SEC = 20 * 60   # a command message that starts a job waits this long for its files
 MAX_PROBLEMS = 3              # distinct 'can't add' notices a command message shows
@@ -169,10 +179,17 @@ class App:
         self.hold_until: dict[Any, float] = {}  # chat id -> end of a Telegram flood wait
         self.tasks: set[asyncio.Task] = set()  # Patch again restores running in the background
         self.restoring: set[str] = set()       # job ids a Patch again restore is still filling
+        self.recorded: set[str] = set()        # finished job ids already counted in the stats
+        self.denied_reply: dict[int, float] = {}  # uid -> time.monotonic() of the last 'why' message
+        self.denied_log: dict[int, float] = {}    # uid -> time.monotonic() of the last refusal log line
+        self.admitted: set[int] = set()           # non-owners the gate let through since start
+        self.menu = COMMANDS                     # the command menu everyone with access gets
+        self.store = access.Store(cfg.state_dir, cfg.allowed_user_ids, access.Hard.from_config(cfg))
         api = TelegramAPIServer.from_base(cfg.bot_api_url, is_local=True)
         self.bot = Bot(token=cfg.token, session=AiohttpSession(api=api),
                        default=DefaultBotProperties(parse_mode="HTML", link_preview_is_disabled=True))
         self.dp = Dispatcher()
+        self.admin = admin.Admin(self)
         self._register()
 
     # ---------- small helpers ----------
@@ -202,11 +219,45 @@ class App:
     def user_job(self, user_id: int) -> Optional[jq.Job]:
         return self.staging_job(user_id) or self.user_active_job(user_id)
 
-    def limits(self) -> dict:
+    def limits(self, uid=None) -> dict:
+        """The limits ui shows: the env's, or with uid that user's own (upload, add-ons, queue)."""
         c = self.cfg
-        return {"max_upload_mb": c.max_upload // MB, "max_unpacked_mb": c.max_unpacked // MB,
-                "timeout_min": max(1, -(-c.job_timeout // 60)), "max_files": c.max_files,
-                "max_queue": c.max_queue, "ttl_min": max(1, c.job_ttl // 60)}
+        d = {"max_upload_mb": c.max_upload // MB, "max_unpacked_mb": c.max_unpacked // MB,
+             "timeout_min": max(1, -(-c.job_timeout // 60)), "max_files": c.max_files,
+             "max_queue": c.max_queue, "ttl_min": max(1, c.job_ttl // 60)}
+        if isinstance(uid, int) and not self.store.is_staff(uid):
+            L = self.store.limits(uid)
+            d.update(max_upload_mb=max(1, L.upload // MB), max_files=L.addons, max_queue=L.queue)
+        return d
+
+    # ----- access -----
+
+    def lim(self, uid) -> access.Limits:
+        """uid's limits (staff and owners: the env's)."""
+        return self.store.limits(uid)
+
+    def features_of(self, uid) -> Optional[frozenset]:
+        """What ui.Ctx.features gets: None (every feature) for owners, else the allowed codes."""
+        if not isinstance(uid, int) or self.store.is_owner(uid):
+            return None
+        return self.store.allowed_features(uid)
+
+    def refused_features(self, uid, codes) -> Optional[ui.Html]:
+        """The 'not available to you' notice for the codes uid may not use, or None."""
+        if not isinstance(uid, int):
+            return None
+        missing = [c for c in access.FEATURE_CODES if c in set(codes) and not self.store.feature_ok(uid, c)]
+        return ui.notice("feature_off", features=missing) if missing else None
+
+    def refused_alert(self, uid, codes) -> Optional[str]:
+        """The same as a plain callback alert, or None."""
+        if not isinstance(uid, int):
+            return None
+        missing = [c for c in access.FEATURE_CODES if c in set(codes) and not self.store.feature_ok(uid, c)]
+        return ui.refusal_alert("feature_off", features=missing) if missing else None
+
+    def addon_limit(self, uid) -> int:
+        return self.lim(uid).addons if isinstance(uid, int) else self.cfg.max_files
 
     def free_gb(self) -> int:
         return janitor.free_bytes(self.cfg.jobs_dir) // GB
@@ -408,16 +459,17 @@ class App:
                     pass
         pos = total = 0
         if job.state == jq.QUEUED:
-            queued = [j.id for j in jq.all_jobs(self.cfg.jobs_dir) if j.state == jq.QUEUED]
-            total = len(queued)
-            pos = queued.index(job.id) + 1 if job.id in queued else 0
+            total = sum(1 for j in jq.all_jobs(self.cfg.jobs_dir) if j.state == jq.QUEUED)
+            pos = jq.queue_position(self.cfg.jobs_dir, job.id)  # staff jobs run first
         s = self.sessions.get(spec.get("user_id"))
         pending = bool(s and any(jid == job.id for jid, _ in s.pending))
         library, presets, default = [], [], None
         if job.state == jq.STAGING:  # the panel shows them on Home, the library and presets views only
             library = self.library_shown(spec.get("user_id"))
             presets, default = self.presets_shown(spec.get("user_id"))
-        return ui.Ctx(job_id=job.id, spec=spec, status=status, file_sizes=sizes, limits=self.limits(),
+        uid = spec.get("user_id")
+        return ui.Ctx(job_id=job.id, spec=spec, status=status, file_sizes=sizes, limits=self.limits(uid),
+                      features=self.features_of(uid),
                       queue_pos=pos, queue_total=total, now=time.time(), pending=pending, library=library,
                       presets=presets, default_preset=default,
                       plist_keys=spec.get("plist_keys"), ent_keys=spec.get("ent_keys"),
@@ -564,8 +616,14 @@ class App:
 
     def _register(self) -> None:
         dp = self.dp
-        dp.update.outer_middleware(self.allow_list)
+        dp.update.outer_middleware(self.gate)
         private = F.chat.type == "private"
+        # The control panel first: an open panel prompt takes the staff member's next message
+        # (a forwarded .ipa must not start a job), then /admin and its buttons.
+        dp.message.register(self.admin.on_prompt, private, self.admin.has_prompt)
+        dp.message.register(self.admin.cmd_admin, private, Command("admin", ignore_case=True))
+        dp.callback_query.register(self.admin.on_button, F.data.startswith(admin.PREFIX))
+        dp.callback_query.register(self.admin.on_access_button, self.admin.is_access_cb)
         # A command message naming two or more commands goes to the command path whatever its first
         # token is: '/cancel /igg' must not cancel, '/library /igg' must not only list.
         dp.message.register(self.on_text, private, F.text, self.is_multi_command)
@@ -579,17 +637,109 @@ class App:
         dp.message.register(self.on_text, private, F.text)
         dp.callback_query.register(self.on_button)
 
-    async def allow_list(self, handler: Callable[[TelegramObject, dict], Awaitable[Any]],
-                         event: TelegramObject, data: dict) -> Any:
+    async def gate(self, handler: Callable[[TelegramObject, dict], Awaitable[Any]],
+                   event: TelegramObject, data: dict) -> Any:
+        """Who may use the bot, decided before any handler (so before any download).
+
+        Private chats only. Owners always pass; banned users are dropped silently; /admin and the
+        panel's buttons pass for staff only. Everyone else gets access.Store.access(): ok passes,
+        the rest are refused here (see refuse).
+        """
         user = data.get("event_from_user")
-        if user is None or user.id not in self.cfg.allowed_user_ids:
-            log.warning("ignored update from user id %s", getattr(user, "id", None))
-            return None  # no reply at all
         chat = data.get("event_chat")
+        if user is None:
+            return None
         if chat is None or chat.type != "private":
             log.info("ignored update from a non-private chat")
             return None  # the bot works in private chats only
-        return await handler(event, data)
+        uid = user.id
+        try:
+            self.store.seen(uid, user.first_name, user.username)
+        except Exception as e:  # the registry must never stop an update
+            log.error("user registry update failed: %s", type(e).__name__)
+        m = event.message if isinstance(event, Update) else None
+        q = event.callback_query if isinstance(event, Update) else None
+        if self.store.is_owner(uid):
+            return await handler(event, data)
+        if self.store.is_banned(uid):
+            self.log_refusal(uid, access.BANNED)
+            await self.admin.revoke(uid, q)
+            return None  # silently
+        if self.admin.is_admin_update(m, q):
+            if self.store.is_staff(uid):
+                return await handler(event, data)
+            self.log_refusal(uid, "admin")
+            # Someone who had a panel and lost their role gets an alert and their panel buttons go;
+            # anyone else (a crafted button) gets nothing at all.
+            await self.admin.revoke(uid, q)
+            return None
+        member = None
+        if self.store.needs_membership(uid):
+            member = await self.admin.is_member(uid)
+        decision = self.store.access(uid, member)
+        if decision == access.OK:
+            if uid not in self.admitted:
+                if len(self.admitted) > 20000:
+                    self.admitted.clear()
+                self.admitted.add(uid)
+            return await handler(event, data)
+        if q is not None and self.admin.is_access_cb(q) and decision in FLOW_DECISIONS:
+            return await self.admin.on_access_button(q, decision)  # I agree / Ask for access / I joined
+        await self.refuse(uid, decision, m, q)
+        return None
+
+    def was_admitted(self, uid: int) -> bool:
+        """Did uid use the bot before (so a button they press is one of ours)? Let through since
+        start, a job counted or the rights notice accepted, a Patch again recipe, or a role
+        they once had (the audit log). A stranger matches none of these."""
+        if uid in self.admitted or self.admin.was_staff(uid):
+            return True
+        e = self.store.users.get(uid) or {}
+        if e.get("total") or e.get("terms"):
+            return True
+        return os.path.exists(self.recipe_path(uid)) or self.admin.had_role(uid)
+
+    def log_refusal(self, uid: int, why: str) -> None:
+        now = time.monotonic()
+        if now - self.denied_log.get(uid, -math.inf) >= DENY_LOG_EVERY:
+            if len(self.denied_log) > 10000:
+                self.denied_log.clear()
+            self.denied_log[uid] = now
+            log.info("refused updates from user id %s (%s)", uid, why)
+
+    async def refuse(self, uid: int, decision: str, m: Optional[Message], q: Optional[CallbackQuery]) -> None:
+        """A refused update. Silent unless the settings say 'message', except the flows a user can
+        act on (terms, request, membership), which always answer /start. A message gets the 'why'
+        at most once per DENY_REPLY_EVERY (/start always); a button gets an alert. While silent,
+        a button from someone who used the bot before (their old job panel) gets an empty answer
+        so its spinner stops; a stranger's gets nothing at all."""
+        self.log_refusal(uid, decision)
+        say = self.store.settings["access"]["deny_reply"] == "message"
+        flow = decision in FLOW_DECISIONS
+        if decision == access.MAINTENANCE:
+            # only people who could use the bot otherwise learn that it is in maintenance
+            flow = (self.store.role_of(uid) == access.USER
+                    or self.store.settings["access"]["guests"] != "none")
+        if q is not None:
+            if say or flow:
+                await self.quietly(q.answer(self.admin.deny_alert(uid, decision), show_alert=True))
+            elif self.was_admitted(uid):
+                await self.quietly(q.answer())
+            return
+        if m is None:
+            return
+        text = (m.text or "").strip().lower()
+        is_start = text.split("@")[0].split(" ")[0] in ("/start", "/help")
+        if not (say or flow):
+            return
+        now = time.monotonic()
+        if not (is_start and flow) and now - self.denied_reply.get(uid, -math.inf) < DENY_REPLY_EVERY:
+            return
+        if len(self.denied_reply) > 10000:
+            self.denied_reply.clear()
+        self.denied_reply[uid] = now
+        body, kb = self.admin.deny_message(uid, decision)
+        await self.quietly(self.bot.send_message(m.chat.id, body, reply_markup=kb))
 
     async def bump_user_panel(self, uid: int) -> bool:
         async with self.lock(uid):
@@ -599,15 +749,32 @@ class App:
             await self.show(job, self.current_view(job), bump=True)
             return True
 
+    def welcome(self, uid: int) -> str:
+        """The /start text: the env limits for staff, the user's own limits otherwise, plus the
+        panel's welcome line and the maintenance text while it is on."""
+        st = self.store.settings
+        extra = st["texts"]["welcome_extra"] or None
+        maint = (st["maintenance"]["text"] or "") if st["maintenance"]["on"] else None
+        if self.store.is_owner(uid):
+            if extra is None and maint is None:
+                return ui.welcome(self.limits())  # the owner's text, unchanged
+            return ui.welcome(self.limits(), extra=extra, maintenance=maint)
+        if self.store.is_staff(uid):
+            return ui.welcome(self.limits(), extra=extra, maintenance=maint,
+                              features=self.features_of(uid))
+        return ui.welcome(self.limits(uid), tier=self.lim(uid), jobs_today=self.store.jobs_today(uid),
+                          extra=extra, maintenance=maint, features=self.features_of(uid))
+
     async def cmd_start(self, m: Message) -> None:
-        await self.quietly(m.answer(ui.welcome(self.limits())))
+        await self.quietly(m.answer(self.welcome(m.from_user.id)))
         await self.bump_user_panel(m.from_user.id)
 
     async def cmd_status(self, m: Message) -> None:
-        if await self.bump_user_panel(m.from_user.id):
+        uid = m.from_user.id
+        if await self.bump_user_panel(uid):
             return
         n = len(jq.active_jobs(self.cfg.jobs_dir))
-        await self.quietly(m.answer(ui.status_idle(n, self.cfg.max_queue, self.free_gb())))
+        await self.quietly(m.answer(ui.status_idle(n, self.lim(uid).queue, self.free_gb())))
 
     async def cmd_cancel(self, m: Message) -> None:
         uid = m.from_user.id
@@ -662,6 +829,14 @@ class App:
         if low.endswith(".ipa"):
             await self.receive_ipa(m, doc.file_id, safe, size, ui.display_file_name(name))
             return
+        kind = self.upload_kind(uid, low)
+        if kind is not None:
+            # A kind this user may not add is refused before anything is fetched (the replied .ipa too).
+            note = self.refused_features(uid, access.features_of_kind(kind))
+            if note is not None:
+                await self.react(m, "👎")
+                await self.notify(m, note)
+                return
         src = m.reply_to_message.document if m.reply_to_message is not None else None
         if (src is not None and (src.file_name or "").lower().endswith(".ipa")
                 and low.endswith(ADDON_EXTS)):
@@ -687,11 +862,18 @@ class App:
             await self.react(m, "👎")
             await self.notify(m, ui.notice("icon_hint"), ui.refused_reply("photo.jpg"))
             return
+        note = self.refused_features(uid, ("icon",))
+        if note is not None:
+            await self.react(m, "👎")
+            await self.notify(m, note)
+            return
         photo = m.photo[-1]
         await self.receive_addon(m, "icon", photo.file_id, "photo.jpg", photo.file_size or 0)
 
-    def too_big(self, kind: str, size: int) -> Optional[int]:
-        limit = plistcheck.MAX_PLIST_BYTES if kind in ("plist", "entitlements") else self.cfg.max_upload
+    def too_big(self, kind: str, size: int, uid=None) -> Optional[int]:
+        """The limit size is over (uid's own upload limit; staff and owners: the env's), or None."""
+        upload = self.lim(uid).upload if isinstance(uid, int) else self.cfg.max_upload
+        limit = plistcheck.MAX_PLIST_BYTES if kind in ("plist", "entitlements") else min(upload, self.cfg.max_upload)
         return limit if size > limit else None
 
     async def receive_ipa(self, m: Message, file_id: str, safe: str, size: int,
@@ -711,8 +893,9 @@ class App:
             kept = self.staging_job(uid)
             if kept is not None:
                 return kept.id, False  # the replied .ipa is not needed: the add-on goes to the current job
-        if size > self.cfg.max_upload:
-            await self.notify(m, ui.notice("too_big", name=safe, size=size, limit=self.cfg.max_upload))
+        limit = self.too_big("files", size, uid)
+        if limit is not None:
+            await self.notify(m, ui.notice("too_big", name=safe, size=size, limit=limit))
             return None
         if not self.disk_ok():
             await self.notify(m, ui.notice("low_disk", free_gb=self.free_gb()))
@@ -723,6 +906,17 @@ class App:
                 kept = self.staging_job(uid) if keep_staging else None
                 if kept is not None:
                     return kept.id, False
+                if self.staging_full(uid):
+                    # A non-staff user at their 'apps at a time' limit: a new .ipa does not replace
+                    # the job they are setting up (they discard it first). Nothing is fetched.
+                    note = ui.notice("staging_limit", n=self.lim(uid).staging)
+                    job = self.staging_job(uid)
+                    if job is not None:
+                        await self.show(job, self.current_view(job, note))
+                    else:
+                        await self.reply(m, note)
+                    await self.react(m, "👎")
+                    return None
                 job = await self.open_job(uid, m.chat.id, file_id, shown or safe, size)
         if busy:
             await self.reply(m, ui.ALREADY_BUSY)
@@ -731,6 +925,19 @@ class App:
                                      auto_preset=auto_preset)
         await self.react(m, "👌" if ok else "👎")
         return (job.id, True) if ok else None
+
+    def staging_full(self, uid: int) -> bool:
+        """A non-staff user's unfinished jobs (the one being set up, queued and running) are at
+        their 'apps at a time' limit (staff: no limit). Caller holds the lock.
+
+        The session model keeps one job per user (a queued or running job blocks a new one, and
+        a user has one staging job), so a limit above 1 behaves as 1."""
+        lim = self.lim(uid).staging
+        if lim <= 0:
+            return False
+        n = sum(1 for j in jq.active_jobs(self.cfg.jobs_dir) if j.spec.get("user_id") == uid)
+        n += 1 if self.staging_job(uid) is not None else 0
+        return n >= lim
 
     async def open_job(self, uid: int, chat_id, ipa_file_id: str, ipa_name: str, size: int,
                        options: Optional[dict] = None, touched: Optional[list] = None) -> jq.Job:
@@ -822,7 +1029,7 @@ class App:
 
     async def receive_addon(self, m: Message, kind: str, file_id: str, safe: str, size: int) -> None:
         uid = m.from_user.id
-        limit = self.too_big(kind, size)
+        limit = self.too_big(kind, size, uid)
         if limit is not None:
             await self.react(m, "👎")
             await self.notify(m, ui.notice("too_big", name=safe, size=size, limit=limit))
@@ -841,8 +1048,8 @@ class App:
                     pend = [n for (jid, n), k in s.pending.items() if jid == job.id and k in ("files", "cyan")]
                     if target in names or target in RESERVED or (job.id, target) in s.pending:
                         note = ui.notice("dup", name=safe)
-                    elif len(names) + len(pend) >= self.cfg.max_files:
-                        note = ui.notice("limit", max_files=self.cfg.max_files)
+                    elif len(names) + len(pend) >= self.addon_limit(uid):
+                        note = ui.notice("limit", max_files=self.addon_limit(uid))
                 elif (job.id, target) in s.pending:
                     note = ui.notice("dup", name=safe)
                 if note is not None:
@@ -972,7 +1179,12 @@ class App:
             elif job is not None and aw and aw[0] == job.id and aw[1] in opt.VALUE_CODES:
                 key = opt.VALUE_CODES[aw[1]]
                 value = opt.validate_value(key, text)
-                if value is None:
+                refused = self.refused_features(uid, (access.feature_of_option(key),))
+                if refused is not None:  # the feature was turned off while the prompt was open
+                    s.awaiting = None
+                    await self.show(job, ui.View("details", notice=refused))
+                    reaction = "👎"
+                elif value is None:
                     reason = opt.explain(key, text) or "it isn't valid"
                     err = ui.notice("invalid", input=text, reason=reason)
                     await self.show(job, ui.View("prompt", prompt_key=aw[1], error=err))
@@ -1016,11 +1228,18 @@ class App:
 
     def listing(self, uid) -> str:
         """The /library reply: library commands, preset commands, option commands, the how-to."""
-        return ui.library_listing(self.library_shown(uid), self.presets_shown(uid)[0])
+        feats = self.features_of(uid)
+        lib = self.library_shown(uid) if ui.can(feats, "library") else []
+        return ui.library_listing(lib, self.presets_shown(uid)[0], features=feats)
 
     async def cmd_library(self, m: Message) -> None:
         """/library: the owner's library and preset commands and the option commands, with the how-to."""
-        await self.quietly(m.answer(self.listing(m.from_user.id)))
+        uid = m.from_user.id
+        note = self.refused_features(uid, ("commands",))
+        if note is not None and not self.store.feature_ok(uid, "library"):
+            await self.reply(m, note)
+            return
+        await self.quietly(m.answer(self.listing(uid)))
 
     async def rename_command(self, s: Session, job: jq.Job, iid: str, text: str) -> str:
         """The rename prompt's answer: a new command name for library item iid.
@@ -1072,6 +1291,12 @@ class App:
             return
         if not has_staging and not replied_ipa:
             await self.reply(m, self.listing(uid))
+            return
+        # Everything named must be allowed, checked before anything is fetched (the replied .ipa too).
+        refused = self.refused_features(uid, self.command_features(uid, names))
+        if refused is not None:
+            await self.react(m, "👎")
+            await self.notify(m, refused)
             return
         want_go = "go" in names
         if has_staging:
@@ -1262,6 +1487,23 @@ class App:
                 reaction = "👎" if trouble else "👌"
         await self.react(m, reaction)
 
+    def command_features(self, uid: int, names: list[str]) -> set:
+        """The features a command message needs: commands, and whatever each name adds."""
+        used = {"commands"}
+        library = {it["cmd"]: it for it in self.load_library(uid)}
+        presets = {p["cmd"]: p for p in self.load_presets(uid)[0]}
+        for n in names:
+            if n in cmds.OPTION_COMMANDS:
+                code = access.feature_of_option(cmds.option_key(n))
+                if code:
+                    used.add(code)
+            elif n in library:
+                used.add("library")
+                used |= access.features_of_kind(library[n]["kind"])
+            elif n in presets:
+                used |= self.preset_features(presets[n], list(library.values()))
+        return used
+
     async def wait_until_ready(self, uid: int, job_id: str, notes: list) -> bool:
         """A starting command message: wait (up to COMMANDS_WAIT_SEC) until the job has its .ipa
         and nothing else is on its way. The panel says so while it waits.
@@ -1360,6 +1602,12 @@ class App:
         if progress_verb:  # a staging job: nothing to cancel yet
             await self.show(job, ui.View("home"))
             return None, False
+        codes = self.verb_features(verb, args)
+        refused = self.refused_features(spec.get("user_id"), codes)
+        if refused is not None:
+            # A button this user may not use (hidden on the panel; an old panel or a crafted press).
+            await self.show(job, self.current_view(job, refused))
+            return self.refused_alert(spec.get("user_id"), codes), True
 
         if verb == "p":
             s.awaiting = None
@@ -1487,8 +1735,38 @@ class App:
             if not self.disk_ok():
                 await self.show(job, ui.View("home", notice=ui.notice("low_disk", free_gb=self.free_gb())))
                 return None, False
+            refused = self.refused_features(uid, self.recipe_features(recipe))
+            if refused is not None:
+                await self.show(job, ui.View("home", notice=refused))
+                return None, False
+            over = self.recipe_over_limits(uid, recipe)
+            if over is not None:
+                return over, True
             await self.begin_again(uid, spec.get("chat_id"), recipe)
         return None, False
+
+    @staticmethod
+    def verb_features(verb: str, args: list[str]) -> tuple:
+        """The features a panel button needs (clearing or removing something never needs one)."""
+        if verb == "t":
+            return (access.feature_of_option(opt.SHORT[args[0]]),)
+        if verb == "c":
+            return ("advanced",)
+        if verb in ("v", "rb"):
+            return ("edits",)
+        if verb == "u":
+            return ({"k": "icon", "l": "plists", "x": "plists"}.get(args[0], "edits"),)
+        if verb == "p" and args[0] == "b":
+            return ("library",)
+        if verb == "p" and args[0] == "s":
+            return ("presets",)
+        if verb in ("sv", "lb", "lr", "lc"):
+            return ("library",)
+        if verb in ("ps", "pa", "pd", "px", "pr"):
+            return ("presets",)
+        if verb == "ra!":
+            return ("again",)
+        return ()
 
     async def start_job(self, s: Session, job: jq.Job,
                         note: Optional[ui.Html] = None) -> tuple[Optional[str], bool]:
@@ -1500,25 +1778,41 @@ class App:
             await self.show(job, ui.View("home"))
             return None, False
         full = low = busy = False
+        refused: Optional[tuple[ui.Html, str]] = None
         async with self.enqueue_lock:
             n = len(jq.active_jobs(self.cfg.jobs_dir))
+            lim = self.lim(uid)
+            staff = self.store.is_staff(uid)
             if self.user_active_job(uid) is not None:
                 busy = True
-            elif n >= self.cfg.max_queue:
+            else:
+                refused = self.queue_refusal(uid, job, staff, lim)
+            if busy or refused is not None:
+                pass
+            elif n >= min(lim.queue, self.cfg.max_queue):
                 full = True
             elif not self.disk_ok():
                 low = True
             else:
                 job.spec["options"] = opt.clean_options(job.spec.get("options") or {})
+                job.spec["priority"] = lim.priority  # staff jobs run first (jq.next_queued)
                 job.save_spec()
                 job.set_status(jq.QUEUED)
+                try:
+                    self.store.count_job(uid)
+                except Exception as e:
+                    log.error("could not count a job: %s", type(e).__name__)
+        if refused is not None:
+            note, alert = refused
+            await self.show(job, ui.View("home", notice=note))
+            return alert, True
         if not (busy or full or low):
             self.save_recipe(uid, self.build_recipe(job))
         if busy:
             return ui.ALREADY_BUSY, True
         if full:
             await self.show(job, ui.View("home", notice=ui.notice("queue_full")))
-            return ui.queue_full_alert(n, self.cfg.max_queue), True
+            return ui.queue_full_alert(n, min(lim.queue, self.cfg.max_queue)), True
         if low:
             await self.show(job, ui.View("home", notice=ui.notice("low_disk", free_gb=self.free_gb())))
             return None, False
@@ -1528,6 +1822,43 @@ class App:
         await self.show(job, ui.View("queued", notice=note))
         self.track(job.id)
         return None, False
+
+    def queue_refusal(self, uid: int, job: jq.Job, staff: bool,
+                      lim: access.Limits) -> Optional[tuple[ui.Html, str]]:
+        """Why this job may not be queued now (maintenance, a feature, the daily limit), as
+        (panel notice, alert); None when it may. Owners are never refused here."""
+        if self.store.is_owner(uid):
+            return None
+        st = self.store.settings
+        if st["maintenance"]["on"] and not staff:
+            text = st["maintenance"]["text"]
+            return ui.notice("maintenance", text=text), ui.refusal_alert("maintenance", text=text)
+        missing = self.store.missing_features(uid, job.spec)
+        if missing:
+            return (ui.notice("feature_off", features=missing),
+                    ui.refusal_alert("feature_off", features=missing))
+        if not staff:
+            # The tier's size and add-on limits again: Patch again and an unknown upload size
+            # (file_size 0) reach here without the upload-time check.
+            spec = job.spec
+            n_add = len(spec.get("files") or []) + len(spec.get("cyan") or [])
+            if n_add > lim.addons:
+                return (ui.notice("addon_limit", max_files=lim.addons),
+                        ui.refusal_alert("addon_limit", max_files=lim.addons))
+            for name in ["app.ipa"] + list(spec.get("files") or []) + list(spec.get("cyan") or []):
+                try:
+                    size = os.path.getsize(job.p("in", name)) if self.safe_in_name(name) else 0
+                except OSError:
+                    size = 0
+                if size > lim.upload:
+                    shown = str(spec.get("ipa_name") or "app.ipa") if name == "app.ipa" else name
+                    return (ui.notice("too_big", name=self.safe_name(shown), size=size, limit=lim.upload),
+                            OVER_UPLOAD_ALERT)
+        if lim.daily > 0 and self.store.jobs_today(uid) >= lim.daily:
+            now = self.store.now()
+            return (ui.notice("daily_limit", limit=lim.daily, now=now),
+                    ui.refusal_alert("daily_limit", limit=lim.daily, now=now))
+        return None
 
     # ---------- Patch again ----------
 
@@ -1545,18 +1876,27 @@ class App:
         ipa_id = src.get("app.ipa")
         if not isinstance(ipa_id, str) or not ipa_id or spec.get("ipa") != "app.ipa":
             return None
+        def on_disk(name: str) -> int:
+            # Every size the recipe keeps is the real one (Patch again checks it against the
+            # user's upload limit before anything is fetched again); 0 when unknown.
+            try:
+                return os.path.getsize(job.p("in", name))
+            except OSError:
+                return 0
+
         items = []
         for kind in ("files", "cyan"):
             for name in spec.get(kind) or []:
                 if self.safe_in_name(name) and isinstance(src.get(name), str) and src.get(name):
-                    items.append({"kind": kind, "name": name, "file_id": src[name]})
+                    items.append({"kind": kind, "name": name, "file_id": src[name], "size": on_disk(name)})
         for kind, fixed in FIXED.items():
             if spec.get(kind) == fixed and isinstance(src.get(fixed), str) and src.get(fixed):
-                items.append({"kind": kind, "name": fixed, "file_id": src[fixed]})
+                items.append({"kind": kind, "name": fixed, "file_id": src[fixed], "size": on_disk(fixed)})
         size = spec.get("ipa_size")
+        size = size if isinstance(size, int) and not isinstance(size, bool) and size > 0 else on_disk("app.ipa")
         return {"user_id": spec.get("user_id"), "job_id": job.id, "saved": time.time(),
                 "ipa": {"file_id": ipa_id, "name": str(spec.get("ipa_name") or "app.ipa")[:256],
-                        "size": size if isinstance(size, int) and not isinstance(size, bool) else 0},
+                        "size": size},
                 "options": opt.clean_options(spec.get("options") or {}),
                 "touched": self.clean_touched(spec.get("touched")), "items": items}
 
@@ -1615,7 +1955,9 @@ class App:
                         or (kind in FIXED and name != FIXED[kind])):
                     return None
                 seen.add(name)
-                clean.append({"kind": kind, "name": name, "file_id": it["file_id"]})
+                isize = it.get("size")  # missing in a recipe from before sizes were kept: unknown
+                isize = isize if isinstance(isize, int) and not isinstance(isize, bool) and isize >= 0 else 0
+                clean.append({"kind": kind, "name": name, "file_id": it["file_id"], "size": isize})
             if sum(1 for it in clean if it["kind"] in ("files", "cyan")) > self.cfg.max_files:
                 return None
             options = opt.clean_options(r.get("options") or {})
@@ -1651,6 +1993,10 @@ class App:
             recipe = self.load_recipe(uid)
             if recipe is None or ui.tag_of(recipe["job_id"]) != tag:
                 return ui.AGAIN_STALE_ALERT
+            alert = (self.refused_alert(uid, ("again",) + tuple(self.recipe_features(recipe)))
+                     or self.recipe_over_limits(uid, recipe))
+            if alert is not None:
+                return alert
             if self.user_active_job(uid) is not None:
                 return ui.ALREADY_BUSY
             old = self.staging_job(uid)
@@ -1673,6 +2019,40 @@ class App:
                 return None
             await self.begin_again(uid, chat_id, recipe)
         return None
+
+    def recipe_over_limits(self, uid: int, recipe: dict) -> Optional[str]:
+        """An alert when a Patch again recipe is over uid's own add-on limit, or its .ipa or any
+        add-on is over uid's upload limit (checked before anything is fetched again)."""
+        if self.store.is_staff(uid):
+            return None
+        lim = self.lim(uid)
+        n_add = sum(1 for it in recipe.get("items") or [] if it["kind"] in ("files", "cyan"))
+        if n_add > lim.addons:
+            return ui.refusal_alert("addon_limit", max_files=lim.addons)
+        if not 0 < (recipe.get("ipa") or {}).get("size", 0) <= lim.upload:
+            return OVER_UPLOAD_ALERT  # an unknown size (0) counts as over for non-staff
+        if any(self.item_over(uid, it) for it in recipe.get("items") or []):
+            return OVER_UPLOAD_ALERT
+        return None
+
+    def item_over(self, uid: int, it: dict) -> bool:
+        """A recipe add-on uid may not fetch again: over their upload limit (a plist: its own
+        cap), or of unknown size (0) for non-staff."""
+        size = it.get("size") or 0
+        if self.store.is_staff(uid):
+            return self.too_big(it["kind"], size, uid) is not None
+        return size <= 0 or self.too_big(it["kind"], size, uid) is not None
+
+    @staticmethod
+    def recipe_features(recipe: dict) -> set:
+        """The features a Patch again recipe would give its job (its add-ons and options)."""
+        spec: dict = {"options": recipe.get("options") or {}, "touched": recipe.get("touched") or []}
+        for it in recipe.get("items") or []:
+            if it["kind"] in ("files", "cyan"):
+                spec.setdefault(it["kind"], []).append(it["name"])
+            else:
+                spec[it["kind"]] = it["name"]
+        return access.features_used(spec)
 
     async def begin_again(self, uid: int, chat_id, recipe: dict) -> None:
         """Open a new staging job from a recipe and start re-fetching its files. Caller holds the lock."""
@@ -1710,6 +2090,13 @@ class App:
                     cur = self.staging_job(uid)
                     if cur is None or cur.id != job.id:
                         return
+                    if self.item_over(uid, it):
+                        # Over the user's upload limit now (lowered, or a role lost since the
+                        # recipe was made): never fetched, named in the notice instead.
+                        s.pending.pop((job.id, name), None)
+                        owned.discard(name)
+                        missing.append(name)
+                        continue
                     last = self.noticed.get(job.id)
                     if (s.view == "home" and not (s.awaiting and s.awaiting[0] == job.id)
                             and self.held(cur.spec.get("chat_id")) <= 0
@@ -1918,9 +2305,13 @@ class App:
         pend = [n for (jid, n), k in s.pending.items() if jid == job.id and k in ("files", "cyan")]
         if target in names or target in RESERVED or (job.id, target) in s.pending:
             return ui.notice("dup", name=target)
-        if len(names) + len(pend) >= self.cfg.max_files:
-            return ui.notice("limit", max_files=self.cfg.max_files)
-        limit = self.too_big(kind, item["size"])
+        uid = job.spec.get("user_id")
+        if len(names) + len(pend) >= self.addon_limit(uid):
+            return ui.notice("limit", max_files=self.addon_limit(uid))
+        note = self.refused_features(uid, access.features_of_kind(kind))
+        if note is not None:
+            return note
+        limit = self.too_big(kind, item["size"], uid)
         if limit is not None:
             return ui.notice("too_big", name=target, size=item["size"], limit=limit)
         if not self.disk_ok():
@@ -2112,6 +2503,11 @@ class App:
             await self.show(job, ui.View("presets"))
             return ui.PRESET_STALE_ALERT, True
         if verb == "pa":
+            codes = self.preset_features(p, self.load_library(uid))
+            refused = self.refused_features(uid, codes)
+            if refused is not None:
+                await self.show(job, ui.View("presets", notice=refused))
+                return self.refused_alert(uid, codes), True
             note = self.apply_preset(s, job, presets, default, p, None)
             s.view = "home"
             await self.show(job, self.current_view(job, note))  # Home (or Receiving)
@@ -2222,6 +2618,20 @@ class App:
         await self.show(job, ui.View("presets", notice=ui.notice("preset_renamed", cmd=new, name=p["name"])))
         return "👌"
 
+    @staticmethod
+    def preset_features(p: dict, library: list[dict]) -> set:
+        """The features applying preset p needs: presets, its options, and its library items."""
+        spec: dict = {"options": p.get("options") or {}, "touched": p.get("touched") or []}
+        by_id = {it["id"]: it for it in library}
+        for i in p.get("items") or []:
+            it = by_id.get(i)
+            if it is not None:
+                spec.setdefault(it["kind"], []).append(it["stored_name"])
+        used = access.features_used(spec) | {"presets"}
+        if spec.get("files") or spec.get("cyan"):
+            used.add("library")
+        return used
+
     def preset_items(self, uid, presets: list[dict], default: Optional[str], p: dict,
                      library: list[dict]) -> tuple[list[dict], list[str]]:
         """(the preset's library items, names of the ones no longer in the library). The missing ids
@@ -2302,6 +2712,8 @@ class App:
         if job.spec.get("own_setup"):
             return None
         uid = job.spec.get("user_id")
+        if not self.store.feature_ok(uid, "presets"):
+            return None
         presets, default = self.load_presets(uid)
         if not presets:
             return None
@@ -2314,6 +2726,9 @@ class App:
             why = "default"
         if p is None:
             return None
+        refused = self.refused_features(uid, self.preset_features(p, self.load_library(uid)))
+        if refused is not None:
+            return refused  # not applied: the panel says what it would need
         return self.apply_preset(s, job, presets, default, p, why, keep_job=True)
 
     async def fetch_preset_items(self, uid: int, job: jq.Job, items: list[dict], name: str,
@@ -2399,6 +2814,7 @@ class App:
                         final_deadline = time.time() + max(60, self.cfg.job_ttl)
                     shown = not held and await self.show(job, ui.View(final))
                     if shown or time.time() >= final_deadline:
+                        self.record(job, final)
                         job.delete()
                         self.forget_panel(job_id)
                         return
@@ -2423,6 +2839,30 @@ class App:
             return
         if await self.put(job, text, kb):
             self.shown[job.id] = Shown(view.name, text, now)
+
+    def record(self, job: jq.Job, state: str) -> None:
+        """Count a finished job in the stats, once (the tracker retries; a restart re-tracks)."""
+        marker = job.p(".counted")
+        if job.id in self.recorded or os.path.exists(marker):
+            return  # after a restart the marker says it was counted already
+        self.recorded.add(job.id)
+        try:
+            with open(marker, "w"):
+                pass
+        except OSError:
+            pass
+        if len(self.recorded) > 10000:
+            self.recorded.clear()
+            self.recorded.add(job.id)
+        uid = job.spec.get("user_id")
+        reason = job.status.get("reason") if isinstance(job.status, dict) else None
+        if state == "cancelled":
+            reason = "cancelled"
+        try:
+            self.store.record_job(uid if isinstance(uid, int) else 0, state,
+                                  reason if isinstance(reason, str) else None)
+        except Exception as e:
+            log.error("could not record stats: %s", type(e).__name__)
 
     @staticmethod
     def wire_name(spec: dict) -> str:
@@ -2520,7 +2960,8 @@ class App:
         # Show the result on the panel. A failed edit is retried a few times; every wait happens
         # with the user lock released. As a last resort the result goes out as a plain message.
         # Either way it keeps the Patch again button: this job's recipe is the user's latest.
-        again = ui.again_kb(ui.tag_of(job.id))
+        again = ui.again_kb(ui.tag_of(job.id), self.features_of(uid))
+        self.record(job, jq.DONE)
         for _ in range(self.final_tries):
             wait = self.held(chat)
             if wait > 0:
@@ -2559,21 +3000,39 @@ class App:
                 n2 = await asyncio.to_thread(janitor.sweep_bot_api_cache, self.cfg.bot_api_dir,
                                              self.cfg.job_ttl)
                 n3 = await asyncio.to_thread(janitor.sweep_recipes, self.cfg.jobs_dir)
-                if n1 or n2 or n3:
-                    log.info("janitor removed %d job folder(s), %d cached file(s), %d recipe(s)",
-                             n1, n2, n3)
+                # keep_user_files reads the store's dicts only (no I/O, no await): run it here, not
+                # in a thread, so it never sees them half-changed.
+                n4 = janitor.sweep_user_files(self.cfg.jobs_dir, self.store.keep_user_files)
+                if n1 or n2 or n3 or n4:
+                    log.info("janitor removed %d job folder(s), %d cached file(s), %d recipe(s), "
+                             "%d old user file(s)", n1, n2, n3, n4)
             except Exception:
                 log.exception("janitor failed")
+            try:
+                self.store.flush()  # last-seen times saved at most once a minute
+            except Exception as e:
+                log.error("could not save the user registry: %s", type(e).__name__)
             await asyncio.sleep(300)
 
     async def set_commands(self) -> None:
-        """Command menu for each allowed user only; the default scope stays empty for strangers."""
-        cmds = [BotCommand(command=c, description=d) for c, d in COMMANDS]
-        for uid in sorted(self.cfg.allowed_user_ids):
-            try:
-                await self.bot.set_my_commands(cmds, scope=BotCommandScopeChat(chat_id=uid))
-            except Exception as e:  # e.g. the user never started the bot
-                log.info("command menu not set for one user: %s", type(e).__name__)
+        """Command menu for the owners and staff (with /admin); the default scope stays empty for
+        strangers (a user with a role gets the menu when the role is given: set_menu)."""
+        staff = sorted(set(self.cfg.allowed_user_ids) | {u for u, _ in self.store.users_by("staff")})
+        for uid in staff:
+            await self.set_menu(uid)
+
+    async def set_menu(self, uid: int) -> None:
+        """uid's own command menu for their current role (none for guests)."""
+        role = self.store.role_of(uid)
+        items = list(COMMANDS) + (list(STAFF_COMMANDS) if access.is_staff_role(role) else [])
+        try:
+            if role == access.GUEST:
+                await self.bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=uid))
+            else:
+                await self.bot.set_my_commands([BotCommand(command=c, description=d) for c, d in items],
+                                               scope=BotCommandScopeChat(chat_id=uid))
+        except Exception as e:  # e.g. the user never started the bot
+            log.info("command menu not set for one user: %s", type(e).__name__)
 
     async def run(self) -> None:
         os.makedirs(self.cfg.jobs_dir, exist_ok=True)
@@ -2585,7 +3044,10 @@ class App:
         asyncio.create_task(self.janitor_loop())
         await self.set_commands()
         await self.bot.delete_webhook(drop_pending_updates=False)
-        await self.dp.start_polling(self.bot, allowed_updates=["message", "callback_query"])
+        try:
+            await self.dp.start_polling(self.bot, allowed_updates=["message", "callback_query"])
+        finally:
+            self.store.flush()
 
 
 def main() -> None:
@@ -2593,7 +3055,7 @@ def main() -> None:
                         stream=sys.stdout)
     logging.getLogger("aiogram").setLevel(logging.WARNING)
     cfg = Config.from_env()
-    log.info("starting; %d allowed user(s)", len(cfg.allowed_user_ids))
+    log.info("starting; %d owner(s)", len(cfg.allowed_user_ids))
     asyncio.run(App(cfg).run())
 
 

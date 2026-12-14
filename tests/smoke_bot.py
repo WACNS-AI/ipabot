@@ -17,10 +17,10 @@ sys.path.insert(0, sys.argv[1] if len(sys.argv) > 1 else ".")
 
 from aiogram.client.session.base import BaseSession  # noqa: E402
 from aiogram.methods import (AnswerCallbackQuery, DeleteMessage, EditMessageReplyMarkup,  # noqa: E402
-                             EditMessageText, GetFile, GetMe, SendChatAction, SendDocument, SendMessage,
-                             SetMessageReaction, SetMyCommands)
+                             EditMessageText, ExportChatInviteLink, GetChat, GetChatMember, GetFile, GetMe,
+                             SendChatAction, SendDocument, SendMessage, SetMessageReaction, SetMyCommands)
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter  # noqa: E402
-from aiogram.types import BotFullInfo, File, Message, Update  # noqa: E402
+from aiogram.types import BotFullInfo, ChatFullInfo, File, Message, Update  # noqa: E402
 
 from common import jobqueue as jq  # noqa: E402
 
@@ -28,9 +28,10 @@ TMP = tempfile.mkdtemp()
 BOTAPI = os.path.join(TMP, "botapi")
 JOBS = os.path.join(TMP, "jobs")
 os.makedirs(os.path.join(BOTAPI, "tok", "documents"))
+STATE = os.path.join(TMP, "state")
 os.makedirs(JOBS)
 os.environ.update(TELEGRAM_BOT_TOKEN="123:FAKE", ALLOWED_USER_IDS="111", BOT_API_DIR=BOTAPI,
-                  JOBS_DIR=JOBS, MIN_FREE_DISK_GB="0", MAX_QUEUE="3")
+                  JOBS_DIR=JOBS, STATE_DIR=STATE, MIN_FREE_DISK_GB="0", MAX_QUEUE="3")
 
 from bot import ui  # noqa: E402
 from bot.config import Config  # noqa: E402
@@ -52,11 +53,47 @@ sent_ids = {}      # id(SendMessage) -> the message id the fake API gave it (cal
 bad_files = set()  # file ids the fake GetFile refuses with a Telegram error (a file gone from Telegram)
 fail_send = [0]    # make the next n SendDocument calls fail (a file too big for Telegram)
 BOT_USERNAME = "ipa_test_bot"
+BOT_ID = 123
+# The fake channel world: chats[chat_id] = dict for getChat (or an Exception to raise);
+# members[(chat_id, user_id)] = a status string ('member', 'left', 'kicked', 'creator',
+# 'administrator', 'restricted', 'restricted_out') or an Exception to raise.
+chats = {}
+members = {}
+invite_links = {}  # chat id -> the link exportChatInviteLink returns (missing: it fails)
+send_fail = {}     # chat id -> an Exception SendMessage raises for it (a blocked user, a flood wait)
+send_times = []    # (time.monotonic(), SendMessage) for every message sent (keeps the objects alive)
+
+
+def chat_member(chat_id, user_id):
+    st = members.get((chat_id, user_id), "left")
+    if isinstance(st, Exception):
+        raise st
+    user = {"id": user_id, "is_bot": user_id == BOT_ID, "first_name": "m"}
+    from aiogram.types import (ChatMemberAdministrator, ChatMemberBanned, ChatMemberLeft, ChatMemberMember,
+                               ChatMemberOwner, ChatMemberRestricted)
+    if st == "member":
+        return ChatMemberMember(user=user)
+    if st == "creator":
+        return ChatMemberOwner(user=user, is_anonymous=False)
+    if st == "kicked":
+        return ChatMemberBanned(user=user, until_date=0)
+    if st == "administrator":
+        flags = {k: True for k, f in ChatMemberAdministrator.model_fields.items()
+                 if f.is_required() and f.annotation is bool}
+        return ChatMemberAdministrator(**{**flags, "user": user})
+    if st in ("restricted", "restricted_out"):
+        flags = {k: False for k, f in ChatMemberRestricted.model_fields.items()
+                 if f.is_required() and f.annotation is bool}
+        return ChatMemberRestricted(**{**flags, "user": user, "is_member": st == "restricted",
+                                       "until_date": 0})
+    return ChatMemberLeft(user=user)
 
 
 class FakeSession(BaseSession):
     async def make_request(self, bot, method, timeout=None):
         calls.append(method)
+        if isinstance(method, SendMessage):
+            send_times.append((time.monotonic(), method))
         if isinstance(method, EditMessageText):
             edit_log.append((time.monotonic(), method))
         if isinstance(method, EditMessageText) and fail_edits[0] > 0:
@@ -81,17 +118,42 @@ class FakeSession(BaseSession):
             refused.add(id(method))
             refused_keep.append(method)
             raise TelegramBadRequest(method=method, message="Bad Request: wrong file identifier")
+        if isinstance(method, SendMessage) and method.chat_id in send_fail:
+            refused.add(id(method))
+            refused_keep.append(method)
+            exc = send_fail[method.chat_id]
+            raise exc(method) if callable(exc) else exc
+        if isinstance(method, GetChatMember):
+            return chat_member(method.chat_id, method.user_id)
+        if isinstance(method, GetChat):
+            c = chats.get(method.chat_id)
+            if c is None and isinstance(method.chat_id, str):
+                c = next((v for v in chats.values() if isinstance(v, dict)
+                          and "@" + str(v.get("username")) == method.chat_id), None)
+            if c is None or isinstance(c, Exception):
+                raise c or TelegramBadRequest(method=method, message="Bad Request: chat not found")
+            flags = {k: 0 for k, f in ChatFullInfo.model_fields.items() if f.is_required()
+                     and f.annotation is int}
+            return ChatFullInfo(**{**flags, "accepted_gift_types": {
+                "unlimited_gifts": False, "limited_gifts": False, "unique_gifts": False,
+                "premium_subscription": False, "gifts_from_channels": False}, **c})
+        if isinstance(method, ExportChatInviteLink):
+            link = invite_links.get(method.chat_id)
+            if link is None:
+                raise TelegramBadRequest(method=method, message="Bad Request: not enough rights")
+            return link
         if isinstance(method, (SendMessage, SendDocument, EditMessageText)):
             mid[0] += 1
             m_id = method.message_id if isinstance(method, EditMessageText) else mid[0]
             sent_ids[id(method)] = m_id
+            cid = method.chat_id if isinstance(method.chat_id, int) else 111
             return Message.model_validate({"message_id": m_id, "date": int(time.time()),
-                                           "chat": {"id": 111, "type": "private"},
+                                           "chat": {"id": cid, "type": "private"},
                                            "text": getattr(method, "text", "") or ""}).as_(bot)
         if isinstance(method, GetMe):
             flags = {k: False for k, f in BotFullInfo.model_fields.items() if f.is_required()
                      and f.annotation is bool}
-            return BotFullInfo(**{**flags, "id": 1, "is_bot": True, "first_name": "b",
+            return BotFullInfo(**{**flags, "id": BOT_ID, "is_bot": True, "first_name": "b",
                                   "username": BOT_USERNAME})
         if isinstance(method, GetFile):
             if method.file_id in gates:
@@ -110,10 +172,16 @@ class FakeSession(BaseSession):
         pass
 
 
-def msg(uid, text=None, document=None, photo=None, n=[0], chat=None, reply_doc=None):
+def msg(uid, text=None, document=None, photo=None, n=[0], chat=None, reply_doc=None, first="u",
+        username=None, forward=None):
     n[0] += 1
+    sender = {"id": uid, "is_bot": False, "first_name": first}
+    if username:
+        sender["username"] = username
     m = {"message_id": n[0], "date": int(time.time()), "chat": chat or {"id": uid, "type": "private"},
-         "from": {"id": uid, "is_bot": False, "first_name": "u"}}
+         "from": sender}
+    if forward is not None:  # a forward_origin dict (a channel post, a user, a hidden user)
+        m["forward_origin"] = forward
     if reply_doc is not None:  # this message replies to an earlier one that holds reply_doc
         m["reply_to_message"] = {"message_id": max(1, n[0] - 1), "date": int(time.time()),
                                  "chat": chat or {"id": uid, "type": "private"},
@@ -131,11 +199,11 @@ def msg(uid, text=None, document=None, photo=None, n=[0], chat=None, reply_doc=N
     return Update.model_validate({"update_id": n[0], "message": m})
 
 
-def cb(uid, data, message_id=5, n=[1000], chat=None):
+def cb(uid, data, message_id=5, n=[1000], chat=None, first="u"):
     n[0] += 1
     return Update.model_validate({"update_id": n[0], "callback_query": {
         "id": str(n[0]), "chat_instance": "c", "data": data,
-        "from": {"id": uid, "is_bot": False, "first_name": "u"},
+        "from": {"id": uid, "is_bot": False, "first_name": first},
         "message": {"message_id": message_id, "date": int(time.time()),
                     "chat": chat or {"id": uid, "type": "private"}, "text": "x"}}})
 
@@ -721,6 +789,7 @@ async def main():
     await small_batch_checks(app, feed, check, wait_gone, staging)
     await command_checks(app, feed, check, wait_gone, staging)
     await preset_checks(app, feed, check, wait_gone, staging)
+    await access_checks(check)
 
     print("ALL PASS" if ok else "SOME FAILED")
     shutil.rmtree(TMP, ignore_errors=True)
@@ -2630,6 +2699,827 @@ async def preset_checks(app, feed, check, wait_gone, staging):
     out = logs.getvalue()
     check("FILEID-SECRET" not in out and "file_id" not in out,
           f"presets: no file id in the logs ({len(out.splitlines())} log lines captured)")
+
+
+async def access_checks(check):
+    """Roles, access modes, the control panel, features and limits, broadcast (a separate App
+    with its own jobs and state folders; the clock of its store is injected)."""
+    import dataclasses
+    import logging
+    from aiogram.exceptions import TelegramForbiddenError
+    from bot import access, admin, admin_ui
+    OWNER, ADM, MGR, USR, G1, G2, G3, G4 = 111, 2001, 2002, 2003, 2004, 2005, 2006, 2007
+    NAME = "Zed-NAME-SENTINEL"
+    jobs2, state2 = os.path.join(TMP, "jobs2"), os.path.join(TMP, "state2")
+    os.makedirs(jobs2)
+    cfg = dataclasses.replace(Config.from_env(), jobs_dir=jobs2, state_dir=state2)
+    a = App(cfg)
+    a.bot.session = FakeSession()
+    a.poll = 0.05
+    a.min_edit = 0.0
+    a.admin.rate = 0.0
+    clock = [time.time()]
+    a.store.now = lambda: clock[0]
+    feed = lambda u: a.dp.feed_update(a.bot, u)  # noqa: E731
+    logs = io.StringIO()
+    handler = logging.StreamHandler(logs)
+    handler.setLevel(logging.DEBUG)
+    root = logging.getLogger()
+    old_level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    logging.getLogger("aiogram").setLevel(logging.WARNING)
+    CHAN = -1007770001
+
+    def to(uid):
+        return [c for c in calls if isinstance(c, (SendMessage, EditMessageText)) and c.chat_id == uid]
+
+    def said(uid, text):
+        return any(text in (c.text or "") for c in to(uid))
+
+    def alerts(uid=None):
+        return [a_.text or "" for a_ in of_type(AnswerCallbackQuery) if a_.show_alert]
+
+    def kb_data(uid, text):
+        for c in reversed(to(uid)):
+            if c.reply_markup is not None:
+                for row in c.reply_markup.inline_keyboard:
+                    for b in row:
+                        if text in b.text:
+                            return b.callback_data
+        return None
+
+    def getfiles():
+        return len(of_type(GetFile))
+
+    def mine(uid, state=None):
+        return [j for j in jq.all_jobs(jobs2) if j.spec.get("user_id") == uid and (state is None or j.state == state)]
+
+    async def m(uid, text=None, **kw):
+        await feed(msg(uid, text, first=NAME, username=f"user_{uid}", **kw))
+
+    async def press(uid, data, mid=None):
+        await feed(cb(uid, data, message_id=mid or a.admin.panels.get(uid, 5), first=NAME))
+
+    async def upload_ipa(uid, size=1000, name="App.ipa"):
+        fid = f"FILEID-SECRET-ipa-{uid}-{os.urandom(3).hex()}"
+        cached(fid, make_ipa("Acc", "com.example.acc"))
+        await m(uid, document=doc(name, size=size, file_id=fid))
+        await wait_for(lambda: not a.tasks, tries=200)
+        st = mine(uid, jq.STAGING)
+        return st[0] if st else None
+
+    async def start(uid, job):
+        calls.clear()
+        await press(uid, f"{ui.tag_of(job.id)}:go", job.spec.get("panel") or 5)
+        job.reload()
+        return job.state
+
+    try:
+        # ----- defaults: owners only; a stranger gets nothing and causes no download -----
+        calls.clear()
+        cached("strangerfile", make_ipa())
+        await m(G1, "/start")
+        await m(G1, document=doc("S.ipa", file_id="strangerfile"))
+        await press(G1, "adm:h")
+        await press(G1, "adm:ur:2004:a")
+        await press(G1, "acc:ok")
+        check(calls == [] and getfiles() == 0, "defaults: a stranger gets no reply and nothing is downloaded")
+        check(a.store.role_of(G1) == access.GUEST and G1 in a.store.users,
+              "defaults: the stranger is in the registry as a guest")
+
+        # ----- the owner's panel; roles by button and by prompt -----
+        calls.clear()
+        await m(OWNER, "/admin")
+        check(said(OWNER, "Control panel") and OWNER in a.admin.panels, "/admin opens the owner's panel")
+        await press(OWNER, f"adm:ur:{ADM}:a")
+        await press(OWNER, f"adm:ur:{MGR}:m")
+        await press(OWNER, "adm:ua")
+        await m(OWNER, str(USR))
+        check(a.store.role_of(ADM) == "admin" and a.store.role_of(MGR) == "manager"
+              and a.store.role_of(USR) == "user", "owner sets admin, manager and (by prompt) user")
+        check(any(c.scope.chat_id == ADM and "admin" in [x.command for x in c.commands]
+                  for c in of_type(SetMyCommands)), "a new admin gets the menu with /admin")
+        for uid in (ADM, MGR, USR):
+            await m(uid, "/start")  # seen: a name in the registry
+
+        # ----- hierarchy: owners untouchable, nobody acts at or above their level, nor on themselves -----
+        calls.clear()
+        await m(ADM, "/admin")
+        await m(MGR, "/admin")
+        check(said(ADM, "Control panel") and said(MGR, "Control panel"), "admin and manager open their panels")
+        check(not kb_data(MGR, "Access") and kb_data(ADM, "Access"), "a manager's panel has no Access section")
+        calls.clear()
+        for data in (f"adm:ur:{OWNER}:n", f"adm:ub:{OWNER}:1", f"adm:ur:{ADM}:n", f"adm:ur:{ADM}:u",
+                     f"adm:ur:{MGR}:a"):
+            await press(ADM, data)
+        await press(MGR, f"adm:ur:{ADM}:n")
+        await press(MGR, f"adm:ur:{USR}:m")
+        await press(MGR, f"adm:ub:{ADM}:1")
+        check(a.store.role_of(OWNER) == "owner" and a.store.role_of(ADM) == "admin"
+              and a.store.role_of(MGR) == "manager" and a.store.role_of(USR) == "user"
+              and not a.store.is_banned(ADM), "hierarchy: every crafted press on owners, equals or above is refused")
+        check(len(alerts()) == 8, f"hierarchy: each refusal answers with an alert ({len(alerts())})")
+        await press(ADM, f"adm:ur:{MGR}:u")
+        check(a.store.role_of(MGR) == "user", "an admin can demote a manager")
+        await press(OWNER, f"adm:ur:{MGR}:m")
+
+        # ----- a demoted admin's old buttons are refused; a removed manager loses the panel -----
+        await press(OWNER, f"adm:ur:{ADM}:m")
+        calls.clear()
+        await press(ADM, "adm:v:acc")
+        check(any("no longer have access" in t for t in alerts()) and a.store.settings["access"]["guests"] == "none",
+              "a demoted admin's Access button is refused (role re-read on each press)")
+        await press(ADM, "adm:gm:o")
+        check(a.store.settings["access"]["guests"] == "none", "a demoted admin can't change settings")
+        await press(OWNER, f"adm:ur:{ADM}:a")
+        await press(OWNER, f"adm:ur:{MGR}:n")
+        calls.clear()
+        await press(MGR, "adm:h")
+        check(any("no longer have access" in t for t in alerts())
+              and any(isinstance(c, EditMessageReplyMarkup) and c.chat_id == MGR for c in calls),
+              "a former manager's panel press: alert, and the buttons are removed")
+        calls.clear()
+        await press(MGR, "adm:h")
+        check(not alerts() and [type(c) for c in calls] == [AnswerCallbackQuery]
+              and not of_type(AnswerCallbackQuery)[0].text,
+              "after that, their presses get only an empty answer (no spinner, no second alert)")
+        # After a restart (the in-memory panels are gone) the audit log still knows they were staff.
+        a.admin.panels.clear()
+        a.admin.alerted.clear()
+        a.admin.roles_seen = None
+        calls.clear()
+        await press(MGR, "adm:h", 77)
+        check(any("no longer have access" in t for t in alerts())
+              and any(isinstance(c, EditMessageReplyMarkup) and c.chat_id == MGR for c in calls),
+              "after a restart a former manager's old panel press still gets the alert and loses its buttons")
+        calls.clear()
+        await press(G2, "adm:h", 78)
+        await press(G2, f"adm:uc:{G2}", 78)
+        check(calls == [], "someone who was never staff still gets nothing for a crafted panel press")
+        await press(OWNER, f"adm:ur:{MGR}:m")
+
+        # ----- open: terms first (non-staff only), then the user's own limits -----
+        await press(OWNER, "adm:gm:o")
+        check(a.store.settings["access"]["guests"] == "open", "owner opens the bot to everyone")
+        calls.clear()
+        await m(G1, "/start")
+        check(said(G1, "Before you start") and kb_data(G1, "I agree") == "acc:ok",
+              "open: a guest's /start shows the rights notice with I agree")
+        await m(G1, document=doc("S.ipa", file_id="strangerfile"))
+        check(getfiles() == 0 and len(to(G1)) == 1, "open: an upload before I agree downloads nothing (no repeat reply)")
+        calls.clear()
+        await press(G1, "acc:ok")
+        check(a.store.entry(G1).get("terms") is True, "I agree is stored")
+        check(said(G1, "Your limits") and said(G1, "per day"),
+              "I agree: the welcome with the guest's own limits follows at once")
+        calls.clear()
+        await press(G1, "acc:ok")
+        check(not said(G1, "Your limits"), "I agree pressed again: no second welcome")
+        calls.clear()
+        await m(G1, "/start")
+        check(said(G1, "Your limits") and said(G1, "per day"), "open: the welcome shows the guest's own limits")
+        calls.clear()
+        await m(ADM, "/start")
+        check(not said(ADM, "Before you start") and not said(ADM, "Your limits"), "staff never see the notice")
+        j = await upload_ipa(G1)
+        check(j is not None and getfiles() == 1, "open: after I agree a guest's .ipa opens a job")
+        if j is not None:
+            j.delete()
+            a.sessions.pop(G1, None)
+
+        # ----- members mode, without and with a channel -----
+        await press(OWNER, "adm:gm:m")
+        await press(OWNER, "adm:h")
+        check(any("no channel is set" in t for t in texts(to(OWNER))), "members mode with no channel: a panel warning")
+        calls.clear()
+        await m(G2, "/start")
+        check(not to(G2), "members mode with no channel: closed (silent)")
+        chats[CHAN] = {"id": CHAN, "type": "channel", "title": "Chan", "username": "acc_chan"}
+        members[(CHAN, BOT_ID)] = "administrator"
+        await press(OWNER, "adm:v:ch")
+        await press(OWNER, "adm:ca")
+        await m(OWNER, "@acc_chan")
+        chans = a.store.channels()
+        check(len(chans) == 1 and chans[0]["id"] == CHAN and chans[0]["link"] == "https://t.me/acc_chan",
+              "a channel is added from its @username, with its link")
+        chats[CHAN - 1] = {"id": CHAN - 1, "type": "channel", "title": "NoAdmin"}
+        await press(OWNER, "adm:ca")
+        await m(OWNER, document=None, text="x", forward={"type": "channel", "date": int(time.time()),
+                                                          "chat": {"id": CHAN - 1, "type": "channel", "title": "N"},
+                                                          "message_id": 1})
+        check(len(a.store.channels()) == 1 and any("not an admin" in t for t in texts(to(OWNER))),
+              "a forwarded post from a channel where the bot isn't admin is refused")
+        await press(OWNER, "adm:pc")
+        calls.clear()
+        await m(G2, "/start")
+        check(said(G2, "Join first") and kb_data(G2, "I joined") == "acc:jn", "members: a non-member gets Join first")
+        n_gcm = len(of_type(GetChatMember))
+        members[(CHAN, G2)] = "member"
+        await press(G2, "acc:jn")
+        check(said(G2, "Before you start"), "I joined: re-checked at once, then the rights notice")
+        await press(G2, "acc:jn")
+        check(any("tap again" in t for t in alerts()), "I joined twice within 5 s: wait")
+        await press(G2, "acc:ok")
+        before = len(of_type(GetChatMember))
+        members[(CHAN, G2)] = "left"
+        calls.clear()
+        await m(G2, "/start")
+        check(said(G2, "Your limits") and len(of_type(GetChatMember)) == 0 and before > n_gcm,
+              "membership 'yes' is cached (left a moment ago: still in for 10 min)")
+        a.admin.member_cache.clear()
+        calls.clear()
+        await m(G2, "/start")
+        check(said(G2, "Join first"), "after the cache, a member who left is asked to join again")
+
+        def lookups(uid):
+            return len([c for c in of_type(GetChatMember) if c.user_id == uid])
+        calls.clear()
+        await m(G2, "/start")
+        await m(G2, "/start")
+        check(lookups(G2) == 0 and said(G2, "Join first"), "membership 'no' is cached too (no lookup within 60 s)")
+        ok_until = a.admin.member_cache[G2][1]
+        check(55 <= ok_until - time.monotonic() <= 60, "the 'no' is kept for 60 s, not 10 min")
+        a.admin.member_cache[G2] = (False, time.monotonic() - 1)  # 60 s later
+        calls.clear()
+        await m(G2, "/start")
+        check(lookups(G2) == len(a.store.channels()) == 1, "after 60 s a 'no' is looked up again (once per channel)")
+        for st, want in (("member", True), ("creator", True), ("administrator", True), ("restricted", True),
+                         ("restricted_out", False), ("left", False), ("kicked", False),
+                         (TelegramBadRequest(method=GetMe(), message="Bad Request: user not found"), False)):
+            members[(CHAN, G3)] = st
+            got = await a.admin.is_member(G3, force=True)
+            check(got is want, f"membership status {st if isinstance(st, str) else 'error'}: {want}")
+        members.pop((CHAN, G3), None)
+
+        # ----- request mode -----
+        await press(OWNER, "adm:gm:r")
+        a.store.users.get(G3, {}).pop("terms", None)
+        calls.clear()
+        await m(G3, "/start")
+        check(said(G3, "Ask for access") and kb_data(G3, "Ask for access") == "acc:rq", "request: /start offers the request")
+        await press(G3, "acc:rq")
+        req_msgs = [c for c in calls if isinstance(c, SendMessage) and "Access request" in (c.text or "")]
+        check(a.store.entry(G3).get("req") and {c.chat_id for c in req_msgs} >= {OWNER, ADM},
+              "a request is stored and sent to staff with the users permission")
+        check(all(NAME in c.text and len(c.text) < 4096 for c in req_msgs), "the request names the person (escaped)")
+        calls.clear()
+        await press(G3, "acc:rq")
+        await m(G3, "/start")
+        check(said(G3, "waiting"), "a pending request: /start says it is waiting")
+        owner_notice = next((sent_ids.get(id(c)) for c in req_msgs if c.chat_id == OWNER), None)
+        calls.clear()
+        await press(OWNER, f"adm:uc:{G3}", owner_notice)
+        card_panel = a.admin.panels.get(OWNER)
+        check(card_panel is not None and card_panel != owner_notice
+              and any(isinstance(c, SendMessage) and c.chat_id == OWNER and NAME in (c.text or "") for c in calls)
+              and not any(isinstance(c, EditMessageText) and c.message_id == owner_notice for c in calls),
+              "Card on a request notice opens the card as a new panel; the notice is left alone")
+        check((kb_data(OWNER, "Back") or "").startswith("adm:rl:"),
+              "the card opened from a request notice goes Back to Requests")
+        calls.clear()
+        await press(OWNER, f"adm:ra:{G3}", owner_notice)
+        check(a.store.role_of(G3) == "user" and said(G3, "got access")
+              and any("Approved" in t for t in texts(to(ADM))), "approve: role user, they're told, the notices say so")
+        check(a.admin.panels.get(OWNER) == card_panel
+              and any(isinstance(c, EditMessageText) and c.message_id == owner_notice and "Approved" in (c.text or "")
+                      for c in calls)
+              and not any(isinstance(c, EditMessageText) and c.message_id == card_panel for c in calls),
+              "answering the request edits the notice, never the panel opened from it")
+        await m(G4, "/start")
+        await press(G4, "acc:rq")
+        calls.clear()
+        await press(ADM, "adm:v:rq")
+        await press(ADM, f"adm:rd:{G4}")
+        check(not a.store.entry(G4).get("req") and not to(G4), "deny (silent): cleared, no message to them")
+        calls.clear()
+        await press(G4, "acc:rq")
+        check(any("already asked" in t for t in alerts()) and not a.store.entry(G4).get("req"),
+              "asking again within 24 h is refused")
+        clock[0] += 86400 + 60
+        await press(G4, "acc:rq")
+        check(a.store.entry(G4).get("req"), "after 24 h they may ask again")
+        await press(ADM, f"adm:rb:{G4}")
+        check(a.store.is_banned(G4), "deny and ban")
+        calls.clear()
+        await m(G4, "/start")
+        await press(G4, "acc:rq")
+        check(calls == [], "a banned user gets nothing at all")
+
+        # ----- maintenance -----
+        a.store.users[USR]["terms"] = True
+        ju = await upload_ipa(USR)
+        check(ju is not None, "a user opens a job")
+        queued = jq.create(jobs2, 3999, 3999)
+        queued.set_status(jq.QUEUED)
+        await press(OWNER, "adm:mo:1")
+        check(a.store.settings["maintenance"]["on"], "maintenance on")
+        calls.clear()
+        n0 = getfiles()
+        await m(USR, document=doc("x.dylib", file_id="strangerfile"))
+        await m(USR, "/start")
+        check(getfiles() == n0 and said(USR, "Maintenance"), "maintenance: a user's upload is refused, /start says why")
+        queued.reload()
+        check(queued.state == jq.QUEUED and not queued.cancel_requested(), "maintenance: queued and running jobs are left alone")
+        queued.delete()
+        if ju is not None:  # the job was set up before: its Start is refused at queue time
+            ju.spec["panel"] = 5
+            ju.save_spec()
+            st_ = a.store.settings["maintenance"]
+            a.store.settings["maintenance"] = dict(st_, on=True)
+            # the middleware refuses the press itself; check the queue-time gate directly
+            note = a.queue_refusal(USR, ju, False, a.lim(USR))
+            check(note is not None and "Maintenance" in note[0], "maintenance: the queue-time check refuses a user's Start")
+        ja = await upload_ipa(ADM)
+        check(ja is not None, "maintenance: staff still upload")
+        if ja is not None:
+            check(await start(ADM, ja) == jq.QUEUED and ja.spec.get("priority") == 0,
+                  "maintenance: staff still start (priority 0)")
+            ja.delete()
+        await press(OWNER, "adm:mo:0")
+
+        # ----- features: each path refuses what the user's audience excludes; owners always -----
+        for code in ("tweaks", "basic", "library", "presets", "again", "commands", "edits"):
+            await press(OWNER, f"adm:fc:{code}:o")
+        check(all(a.store.settings["features"][c] == "owners"
+                  for c in ("tweaks", "basic", "library", "presets", "again", "commands")), "features set to owners only")
+        ju = mine(USR, jq.STAGING)[0] if mine(USR, jq.STAGING) else await upload_ipa(USR)
+        tag = ui.tag_of(ju.id)
+        calls.clear()
+        n0 = getfiles()
+        await m(USR, document=doc("t.deb", file_id="strangerfile"))
+        check(getfiles() == n0 and any("Not available to you" in t for t in texts(to(USR))),
+              "feature: a tweak upload is refused before any download")
+        calls.clear()
+        await press(USR, f"{tag}:t:s:1", ju.spec.get("panel"))
+        ju.reload()
+        check(not ju.spec["options"].get("fakesign") and any("Not available" in t for t in alerts()),
+              "feature: an option button is refused")
+        for data in (f"{tag}:p:b", f"{tag}:p:s", f"{tag}:v:n", f"{tag}:rb"):
+            calls.clear()
+            await press(USR, data, ju.spec.get("panel"))
+            check(any("Not available" in t for t in alerts()), f"feature: {data.split(':', 1)[1]} is refused")
+        calls.clear()
+        await m(USR, "/thin /fakesign")
+        ju.reload()
+        check(not ju.spec["options"] and any("Not available" in t for t in texts(to(USR))),
+              "feature: a command message is refused")
+        os.makedirs(os.path.join(jobs2, ".presets"), exist_ok=True)
+        with open(os.path.join(jobs2, ".presets", f"{USR}.json"), "w", encoding="utf-8") as f:
+            json.dump({"user_id": USR, "default": None, "presets": [
+                {"id": "abcdef", "name": "P", "cmd": "pp", "options": {"fakesign": True}, "touched": [],
+                 "items": [], "bundles": []}]}, f)
+        calls.clear()
+        await press(USR, f"{tag}:pa:abcdef", ju.spec.get("panel"))
+        ju.reload()
+        check(not ju.spec["options"].get("fakesign") and any("Not available" in t for t in alerts()),
+              "feature: a preset apply is refused")
+        ju.spec["options"] = {"fakesign": True}  # set up before the feature went away
+        ju.save_spec()
+        await press(OWNER, "adm:fc:edits:e")
+        check(await start(USR, ju) == jq.STAGING and any("Not available" in t for t in alerts()),
+              "feature: Start refuses a job using a feature the user lost")
+        ju.spec["options"] = {}
+        ju.save_spec()
+        os.makedirs(os.path.join(jobs2, ".recipes"), exist_ok=True)
+        rid = jq.new_job_id()
+        with open(os.path.join(jobs2, ".recipes", f"{USR}.json"), "w", encoding="utf-8") as f:
+            json.dump({"user_id": USR, "job_id": rid, "saved": time.time(),
+                       "ipa": {"file_id": "FILEID-SECRET-r", "name": "a.ipa", "size": 1},
+                       "options": {}, "touched": [], "items": []}, f)
+        calls.clear()
+        await press(USR, f"{ui.tag_of(rid)}:ra")
+        check(any("Not available" in t for t in alerts()) and mine(USR, jq.STAGING)[0].id == ju.id,
+              "feature: Patch again is refused")
+        # every other feature, one path each (switched off one at a time)
+        with open(os.path.join(jobs2, ".library", f"{USR}.json") if os.path.isdir(os.path.join(jobs2, ".library"))
+                  else (os.makedirs(os.path.join(jobs2, ".library")) or os.path.join(jobs2, ".library", f"{USR}.json")),
+                  "w", encoding="utf-8") as f:
+            json.dump({"user_id": USR, "items": [{"id": "a1b2c3", "name": "L.deb", "stored_name": "L.deb",
+                                                  "kind": "files", "size": 10, "file_id": "FILEID-SECRET-lib",
+                                                  "saved_at": time.time(), "cmd": "ll"}]}, f)
+        for code in ("tweaks", "basic", "library", "presets", "again", "commands"):
+            await press(OWNER, f"adm:fc:{code}:e")
+        cached("cy", b"PK")
+        cached("pl2", plistlib.dumps({"A": 1}))
+        table = (("icon", "press", f"{tag}:u:k"), ("plists", "press", f"{tag}:u:l"),
+                 ("plists", "upload", doc("x.plist", file_id="pl2")), ("advanced", "press", f"{tag}:c:9"),
+                 ("advanced", "press", f"{tag}:t:i:1"), ("game", "press", f"{tag}:t:gm:1"),
+                 ("library", "press", f"{tag}:lb:a1b2c3"), ("tweaks", "press", f"{tag}:lb:a1b2c3"),
+                 ("icon", "upload", doc("z.cyan", file_id="cy")), ("tweaks", "upload", doc("z.cyan", file_id="cy")))
+        for code, how, what in table:
+            await press(OWNER, f"adm:fc:{code}:o")
+            before = json.dumps(mine(USR, jq.STAGING)[0].spec, sort_keys=True)
+            calls.clear()
+            if how == "press":
+                await press(USR, what, ju.spec.get("panel"))
+                refused_ = any("Not available" in t for t in alerts() + texts(to(USR)))
+            else:
+                await m(USR, document=what)
+                refused_ = any("Not available" in t for t in texts(to(USR))) and getfiles() == 0
+            await wait_for(lambda: not a.tasks, tries=100)
+            after = json.dumps(mine(USR, jq.STAGING)[0].spec, sort_keys=True)
+            check(refused_ and before == after and getfiles() == 0,
+                  f"feature {code} off: {how} {what if isinstance(what, str) else what['file_name']} is refused")
+            await press(OWNER, f"adm:fc:{code}:e")
+        # the 'apps at a time' cap: a second .ipa does not replace the job being set up
+        calls.clear()
+        await m(USR, document=doc("Second.ipa", file_id="strangerfile"))
+        check(getfiles() == 0 and mine(USR, jq.STAGING)[0].id == ju.id
+              and any("at a time" in t for t in texts(to(USR))), "staging cap: a second .ipa is refused, nothing fetched")
+        for code in access.FEATURE_CODES:  # every feature for owners only: the owner still has them all
+            await press(OWNER, f"adm:fc:{code}:o")
+        check(all(v == "owners" for v in a.store.settings["features"].values())
+              and a.refused_features(USR, ("tweaks",)) is not None, "every feature set to owners only")
+        jo = await upload_ipa(OWNER)
+        cached("ownerdeb", b"!<arch>\n")
+        await m(OWNER, document=doc("o.deb", file_id="ownerdeb"))
+        jo.reload()
+        check(jo is not None and jo.spec.get("files") == ["o.deb"], "owners keep every feature (all set to owners)")
+        jo.delete()
+        a.sessions.pop(OWNER, None)
+        for code in access.FEATURE_CODES:
+            await press(OWNER, f"adm:fc:{code}:e")
+
+        # ----- per-tier limits -----
+        await press(OWNER, "adm:lm:uup:1")
+        await press(OWNER, "adm:lm:uad:1")
+        await press(OWNER, "adm:lm:udj:1")
+        await press(OWNER, "adm:lm:q:1")
+        lim = a.lim(USR)
+        check(lim.upload == 1024 * 1024 and lim.addons == 1 and lim.daily == 1 and lim.queue == 1,
+              f"limits set from the panel ({lim})")
+        calls.clear()
+        n0 = getfiles()
+        await m(USR, document=doc("Big.ipa", size=2 * 1024 * 1024, file_id="strangerfile"))
+        check(getfiles() == n0 and any("Too big" in t for t in texts(to(USR))),
+              "upload cap: refused before any download")
+        cached("d1", b"\xcf\xfa\xed\xfe" + b"\0" * 60)
+        cached("d2", b"\xcf\xfa\xed\xfe" + b"\0" * 60)
+        await m(USR, document=doc("one.dylib", file_id="d1"))
+        n0 = getfiles()
+        await m(USR, document=doc("two.dylib", file_id="d2"))
+        ju.reload()
+        check(ju.spec.get("files") == ["one.dylib"] and getfiles() == n0, "add-on cap: the second add-on is refused")
+        with open(ju.p("in", "app.ipa"), "ab") as f:  # bigger than the user's limit (an unknown size)
+            f.write(b"\0" * (1024 * 1024 + 1))
+        check(await start(USR, ju) == jq.STAGING and any("over your upload limit" in t for t in alerts()),
+              "queue time: a file over the user's upload limit is refused")
+        with open(ju.p("in", "app.ipa"), "wb") as f:
+            f.write(make_ipa("Acc", "com.example.acc"))
+        with open(os.path.join(jobs2, ".recipes", f"{USR}.json"), "w", encoding="utf-8") as f:
+            json.dump({"user_id": USR, "job_id": rid, "saved": time.time(),
+                       "ipa": {"file_id": "FILEID-SECRET-r", "name": "a.ipa", "size": 1}, "options": {},
+                       "touched": [], "items": [{"kind": "files", "name": f"r{i}.dylib",
+                                                 "file_id": f"FILEID-SECRET-r{i}"} for i in range(2)]}, f)
+        calls.clear()
+        await press(USR, f"{ui.tag_of(rid)}:ra")
+        check(any("add-ons per job" in t for t in alerts()) and getfiles() == 0,
+              "Patch again over the user's add-on limit is refused before any download")
+        other = jq.create(jobs2, 3998, 3998)
+        other.set_status(jq.QUEUED)
+        check(await start(USR, ju) == jq.STAGING and any("queue is full" in t.lower() for t in alerts()),
+              "queue cap: a user's Start is refused at the panel's queue limit")
+        js = await upload_ipa(ADM)
+        check(await start(ADM, js) == jq.QUEUED, "queue cap: staff use the server's limit")
+        check(jq.queue_position(jobs2, js.id) == 1 and jq.next_queued(jobs2).id == js.id,
+              "staff job first in the queue (priority)")
+        for j_ in (other, js):
+            j_.delete()
+        check(await start(USR, ju) == jq.QUEUED and ju.spec.get("priority") == 1
+              and a.store.jobs_today(USR) == 1, "a user's job is queued with priority 1 and counted")
+        ju.delete()
+        ju = await upload_ipa(USR)
+        check(await start(USR, ju) == jq.STAGING and any("Daily limit" in t for t in alerts()),
+              "daily cap: the second job today is refused")
+        clock[0] += 86400
+        check(await start(USR, ju) == jq.QUEUED, "daily cap: resets at the next UTC day")
+        # stats: a finished job is counted once
+        with open(ju.p("out", "patched.ipa"), "wb") as f:
+            f.write(b"patched")
+        ju.set_status(jq.DONE, result="out/patched.ipa", size=7, log=[], started=time.time() - 2,
+                      finished=time.time(), reason="ok")
+        a.track(ju.id)
+        await wait_for(lambda: not os.path.exists(ju.path), tries=200)
+        today = a.store.stats.get(access.utc_day(clock[0])) or {}
+        check(today.get("jobs") == 1 and today.get("ok") == 1, f"stats: the finished job is counted once ({today})")
+        await press(OWNER, "adm:v:st")
+        check(any("Stats" in t for t in texts(to(OWNER))), "the stats view renders")
+
+        # ----- Patch again: every add-on's size against the user's own upload limit -----
+        check(not mine(USR, jq.STAGING) and not mine(USR, jq.QUEUED), "USR has no job now")
+        await press(OWNER, "adm:lm:uup:2")
+
+        def recipe(job_id, items, ipa_fid="FILEID-SECRET-rg", ipa_size=1000):
+            with open(os.path.join(jobs2, ".recipes", f"{USR}.json"), "w", encoding="utf-8") as f:
+                json.dump({"user_id": USR, "job_id": job_id, "saved": time.time(),
+                           "ipa": {"file_id": ipa_fid, "name": "a.ipa", "size": ipa_size}, "options": {},
+                           "touched": [], "items": items}, f)
+        rid3 = jq.new_job_id()
+        for items, what in (([{"kind": "files", "name": "big.dylib", "file_id": "FILEID-SECRET-rbig",
+                               "size": 3 * 1024 * 1024}], "over the limit"),
+                            ([{"kind": "files", "name": "big.dylib", "file_id": "FILEID-SECRET-rbig"}],
+                             "of unknown size")):
+            recipe(rid3, items)
+            calls.clear()
+            await press(USR, f"{ui.tag_of(rid3)}:ra")
+            await wait_for(lambda: not a.tasks, tries=100)
+            check(any("over your upload limit" in t for t in alerts()) and getfiles() == 0
+                  and not mine(USR, jq.STAGING), f"Patch again with an add-on {what}: refused before any download")
+        cached("FILEID-SECRET-rg", make_ipa("Acc", "com.example.acc"))
+        cached("FILEID-SECRET-rbig", b"\xcf\xfa\xed\xfe" + b"\0" * 60)
+        recipe(rid3, [{"kind": "files", "name": "big.dylib", "file_id": "FILEID-SECRET-rbig",
+                       "size": 1536 * 1024}])
+        gates["FILEID-SECRET-rg"] = asyncio.Event()  # the restore waits on the .ipa...
+        calls.clear()
+        await press(USR, f"{ui.tag_of(rid3)}:ra")
+        await wait_for(lambda: mine(USR, jq.STAGING), tries=100)
+        await press(OWNER, "adm:lm:uup:1")           # ...while the limit goes down
+        gates["FILEID-SECRET-rg"].set()
+        await wait_for(lambda: not a.tasks, tries=200)
+        fetched = [c.file_id for c in of_type(GetFile)]
+        jr = mine(USR, jq.STAGING)
+        check("FILEID-SECRET-rg" in fetched and "FILEID-SECRET-rbig" not in fetched
+              and jr and not jr[0].spec.get("files") and any("big.dylib" in t for t in texts(to(USR))),
+              "Patch again: an add-on over the limit (lowered during the restore) is not fetched, and is named")
+        for j_ in jr:
+            j_.delete()
+        a.sessions.pop(USR, None)
+        os.remove(os.path.join(jobs2, ".recipes", f"{USR}.json"))
+
+        # ----- a reply command to an .ipa (no job yet): features refused before the .ipa is fetched -----
+        cached("FILEID-SECRET-rc", make_ipa("Acc", "com.example.acc"))
+        for code in ("commands", "basic"):
+            await press(OWNER, f"adm:fc:{code}:o")
+            calls.clear()
+            await m(USR, "/thin", reply_doc=doc("R.ipa", file_id="FILEID-SECRET-rc"))
+            await wait_for(lambda: not a.tasks, tries=100)
+            check(any("Not available" in t for t in texts(to(USR))) and getfiles() == 0 and not mine(USR),
+                  f"feature {code} off: a reply command to an .ipa is refused before anything is fetched")
+            await press(OWNER, f"adm:fc:{code}:e")
+
+        # ----- cancelling from the panel: managers not a staff member's job -----
+        jstaff = jq.create(jobs2, ADM, ADM)
+        jstaff.set_status(jq.QUEUED)
+        juser = jq.create(jobs2, USR, USR)
+        juser.set_status(jq.QUEUED)
+        calls.clear()
+        await press(MGR, "adm:v:st")
+        check(kb_data(MGR, ui.tag_of(juser.id)) and not kb_data(MGR, ui.tag_of(jstaff.id)),
+              "stats & queue: a manager sees Cancel for a user's job, not a staff job")
+        await press(MGR, f"adm:jk:{ui.tag_of(jstaff.id)}")
+        check(not jstaff.cancel_requested(), "a manager's crafted cancel of a staff job is refused")
+        await press(MGR, f"adm:jk:{ui.tag_of(juser.id)}")
+        check(juser.cancel_requested(), "a manager cancels a user's job (the usual cancel path)")
+        await press(OWNER, f"adm:jk:{ui.tag_of(jstaff.id)}")
+        check(jstaff.cancel_requested(), "the owner cancels a staff job")
+        jstaff.delete()
+        juser.delete()
+
+        # ----- broadcast -----
+        a.store.users[G2]["last"] = clock[0]
+        a.store.users[G1]["last"] = clock[0] - 200 * 86400  # not seen for 200 days: skipped
+        send_fail[ADM] = TelegramForbiddenError(method=SendMessage(chat_id=ADM, text="x"), message="Forbidden: bot was blocked")
+        flood = [1]
+
+        def flood_once(method):
+            flood[0] -= 1
+            if flood[0] <= 0:
+                send_fail.pop(MGR, None)
+            return TelegramRetryAfter(method=method, message="Too Many Requests: retry after 1", retry_after=0)
+        send_fail[MGR] = flood_once
+        calls.clear()
+        await press(OWNER, "adm:v:bc")
+        await press(OWNER, "adm:bp")
+        await m(OWNER, "Hello <b>BROADCAST-TEXT-SENTINEL</b>")
+        await press(OWNER, "adm:ba:e")
+        await press(OWNER, "adm:bq")
+        await press(OWNER, "adm:bs")
+        await wait_for(lambda: a.admin.bcast and a.admin.bcast.get("done"), tries=200)
+        b = a.admin.bcast
+        bsent = [c for c in calls if isinstance(c, SendMessage) and (c.text or "").startswith("Hello <b>BROADCAST")]
+        got = {c.chat_id for c in bsent if id(c) not in refused}
+        check(b["done"] and all(c.parse_mode is None for c in bsent), "broadcast: plain text (parse_mode None)")
+        check(OWNER in got and G2 in got and MGR in got and G4 not in got and G1 not in got,
+              f"broadcast: banned and long-unseen people skipped, a flood wait retried ({sorted(got)})")
+        check(a.store.entry(ADM).get("blocked") is True and b["blocked"] == 1, "broadcast: Forbidden marks the user blocked")
+        send_fail.clear()
+        a.admin.rate = 0.2
+        await press(OWNER, "adm:bp")
+        await m(OWNER, "second BROADCAST-TEXT-SENTINEL")
+        await press(OWNER, "adm:ba:e")
+        await press(OWNER, "adm:bs")
+        await press(OWNER, "adm:bx")
+        await wait_for(lambda: a.admin.bcast.get("done"), tries=200)
+        check(a.admin.bcast["stopped"] and a.admin.bcast["sent"] < a.admin.bcast["total"], "broadcast: Stop stops it")
+        check(any(r.get("act") == "broadcast" and "BROADCAST" not in str(r.get("detail"))
+                  for r in a.store.read_audit(20)), "broadcast: the audit keeps counts only")
+        # after a finished broadcast its sender can write and send another one
+        calls.clear()
+        await press(OWNER, "adm:bp")
+        await m(OWNER, "third BROADCAST-TEXT-SENTINEL")
+        check(kb_data(OWNER, "Send") == "adm:bq" and said(OWNER, "Preview"),
+              "after a finished broadcast a new message shows its preview and Send again")
+        await press(OWNER, "adm:bd")
+        # the pace: about 20 a second, never faster than the rate
+        check(admin.BROADCAST_RATE >= 0.05 and admin.BROADCAST_PROGRESS == 5.0,
+              "broadcast pace: at most 20 messages a second, progress every 5 s")
+        a.admin.rate = 0.1
+        await press(OWNER, "adm:bp")
+        await m(OWNER, "paced BROADCAST-TEXT-SENTINEL")
+        await press(OWNER, "adm:ba:e")
+        await press(OWNER, "adm:bs")
+        await wait_for(lambda: a.admin.bcast.get("done"), tries=200)
+        times = [t for t, c in send_times if (c.text or "").startswith("paced BROADCAST")]
+        gaps = [y - x for x, y in zip(times, times[1:])]
+        check(len(times) >= 3 and min(gaps) >= 0.1 - 0.03,
+              f"broadcast: messages are spaced by the rate ({len(times)} sent, min gap {min(gaps or [0]):.3f} s)")
+        # a sender who loses the broadcast permission stops their running broadcast
+        a.admin.rate = 0.2
+        await press(ADM, "adm:v:bc")
+        await press(ADM, "adm:bp")
+        await m(ADM, "admin BROADCAST-TEXT-SENTINEL")
+        await press(ADM, "adm:ba:e")
+        await press(ADM, "adm:bs")
+        check(a.admin.bcast.get("running") and a.admin.bcast.get("by") == ADM, "an admin's broadcast is running")
+        await press(OWNER, f"adm:ur:{ADM}:m")
+        await wait_for(lambda: a.admin.bcast.get("done"), tries=200)
+        check(a.admin.bcast["stopped"] and a.admin.bcast["sent"] < a.admin.bcast["total"],
+              "broadcast: demoting its sender stops it")
+        await press(OWNER, f"adm:ur:{ADM}:a")
+        await press(ADM, "adm:v:bc")
+        await press(ADM, "adm:bp")
+        await m(ADM, "admin2 BROADCAST-TEXT-SENTINEL")
+        await press(ADM, "adm:bs")
+        check(a.admin.bcast.get("running") and a.admin.bcast.get("by") == ADM, "an admin's second broadcast is running")
+        a.store.users[ADM]["role"] = "manager"  # a role change that bypasses the panel's own stop
+        await wait_for(lambda: a.admin.bcast.get("done"), tries=200)
+        check(a.admin.bcast["stopped"] and a.admin.bcast["sent"] < a.admin.bcast["total"],
+              "broadcast: the send loop re-checks its sender's permission before every message")
+        a.admin.drafts[ADM] = {"text": "late BROADCAST-TEXT-SENTINEL", "audience": "e"}
+        check(a.admin.start_broadcast(ADM) == admin_ui.NO_ACCESS_ALERT and a.admin.bcast.get("by") == ADM
+              and not a.admin.bcast.get("running"), "broadcast: start re-checks the permission (a press that waited)")
+        a.admin.drafts.pop(ADM, None)
+        await press(OWNER, f"adm:ur:{ADM}:a")
+        a.admin.rate = 0.0
+
+        # ----- refused people get a short message when the settings say so -----
+        G5, G6 = 2008, 2009
+        await press(OWNER, "adm:v:acc")
+        await press(OWNER, "adm:gm:n")
+        await press(OWNER, "adm:dr:m")
+        calls.clear()
+        await m(G5, "hello")
+        await m(G5, "again")
+        await m(G5, "/start")
+        check(len(to(G5)) == 1 and said(G5, "private"), "deny reply 'message': one short reply, then quiet for 10 min")
+        calls.clear()
+        await press(G5, "x1y2z3:go")
+        check(any("private" in t for t in alerts()), "deny reply 'message': a button gets an alert")
+        await press(OWNER, "adm:gm:r")
+        await m(G6, "/start")
+        await press(G6, "acc:rq")
+        calls.clear()
+        await press(OWNER, f"adm:rd:{G6}")
+        check(said(G6, "declined"), "deny reply 'message': a denied requester is told")
+        await press(OWNER, "adm:dr:s")
+        await press(OWNER, "adm:gm:n")
+        # closed and silent: a former user's old job button stops spinning (empty answer), a stranger's gets nothing
+        await press(OWNER, f"adm:ur:{USR}:n")
+        calls.clear()
+        await press(USR, "x1y2z3:go")
+        check([type(c) for c in calls] == [AnswerCallbackQuery] and not of_type(AnswerCallbackQuery)[0].text,
+              "closed + silent: a former user's button gets an empty answer (no spinner, no text)")
+        calls.clear()
+        await press(G6, "x1y2z3:go")
+        check(calls == [], "closed + silent: a stranger's button still gets nothing")
+        await press(OWNER, f"adm:ur:{USR}:u")
+
+        # ----- the rest of the panel's buttons -----
+        calls.clear()
+        await press(OWNER, "adm:v:tx")
+        await press(OWNER, "adm:tp")
+        await m(OWNER, "Welcome <i>friends</i>")
+        check(a.store.settings["texts"]["welcome_extra"] == "Welcome <i>friends</i>", "welcome line set by prompt")
+        calls.clear()
+        await m(USR, "/start")
+        check(said(USR, "Welcome &lt;i&gt;friends&lt;/i&gt;"), "the welcome line is shown, escaped")
+        await press(OWNER, "adm:tc")
+        check(a.store.settings["texts"]["welcome_extra"] == "", "welcome line cleared")
+        await press(OWNER, "adm:lp:gdj")
+        await m(OWNER, "abc")
+        check(any("Send a number" in t for t in texts(to(OWNER))), "a bad typed limit: the prompt says why")
+        await m(OWNER, "7")
+        check(a.store.settings["limits"]["guest"]["daily_jobs"] == 7, "a typed limit is saved")
+        # an open prompt lets the bot's commands and files through (and closes)
+        await press(OWNER, "adm:uf")
+        calls.clear()
+        await m(OWNER, "/status")
+        check(OWNER not in a.admin.prompts and not said(OWNER, "No one with that id")
+              and said(OWNER, "prompt was closed") and len(to(OWNER)) >= 2,
+              "a prompt open: /status is answered as usual and the prompt closes")
+        await press(OWNER, "adm:uf")
+        jp = await upload_ipa(OWNER)
+        check(jp is not None and OWNER not in a.admin.prompts, "a prompt open: an .ipa opens a job as usual")
+        if jp is not None:
+            jp.delete()
+            a.sessions.pop(OWNER, None)
+        await press(OWNER, "adm:ua")
+        n0 = getfiles()
+        await m(OWNER, document=doc("F.ipa", file_id="strangerfile"),
+                forward={"type": "hidden_user", "date": int(time.time()), "sender_user_name": "h"})
+        check(OWNER in a.admin.prompts and getfiles() == n0 and not mine(OWNER, jq.STAGING),
+              "the add-user prompt still takes a forward (a forwarded .ipa never starts a job)")
+        await press(OWNER, "adm:pc")
+        await press(OWNER, "adm:uf")
+        await m(OWNER, f"@user_{USR}")
+        check(a.admin.state(OWNER)["view"] == "card" and a.admin.state(OWNER)["target"] == USR,
+              "find a user by @username opens their card")
+        a.store.users[USR]["day"] = access.utc_day(clock[0])
+        a.store.users[USR]["today"] = 3
+        await press(OWNER, f"adm:uz:{USR}")
+        check(a.store.jobs_today(USR) == 0, "reset today's jobs")
+        await press(OWNER, f"adm:ub:{G4}:0")
+        check(not a.store.is_banned(G4), "unban")
+        await press(OWNER, "adm:mp")
+        await m(OWNER, "/cancel")
+        check(OWNER not in a.admin.prompts and a.store.settings["maintenance"]["text"] == "",
+              "/cancel drops an open prompt")
+        jq_ = jq.create(jobs2, USR, USR)
+        jq_.set_status(jq.QUEUED)
+        calls.clear()
+        await press(OWNER, f"adm:jc:{ui.tag_of(jq_.id)}")
+        check(any("Cancel this job?" in t for t in texts(to(OWNER))) and not jq_.cancel_requested(),
+              "cancel asks first")
+        jq_.delete()
+        await press(OWNER, "adm:v:ch")
+        await press(OWNER, "adm:cr")
+        check(a.admin.channel_status.get(CHAN) == "ok", "re-check: the bot is admin in the channel")
+        await press(OWNER, f"adm:cx:{CHAN}")
+        check(a.store.channels() == [], "a channel is removed")
+        calls.clear()
+        await press(OWNER, "adm:x")
+        check(OWNER not in a.admin.panels and of_type(DeleteMessage), "Close removes the panel")
+        await m(OWNER, "/admin")
+
+        # ----- callback data and texts with many users and long names -----
+        for i in range(60):
+            a.store.users[9999999990000 + i] = {"name": "N" * 32, "first": clock[0], "last": clock[0], "day": "",
+                                                 "today": 0, "total": 0, "req": clock[0]}
+        datas = []
+        for data in ("adm:h", "adm:v:us", "adm:ul:g:3", "adm:ul:r:0", "adm:v:rq", "adm:uc:9999999990001",
+                     "adm:v:acc", "adm:v:ch", "adm:v:ft", "adm:v:lm", "adm:v:au", "adm:v:tx", "adm:v:mt"):
+            calls.clear()
+            await press(OWNER, data)
+            for c in to(OWNER):
+                check(len(c.text or "") <= 4096, f"panel {data}: text within 4096")
+                if c.reply_markup is not None:
+                    datas += [b_.callback_data for row in c.reply_markup.inline_keyboard for b_ in row if b_.callback_data]
+        check(datas and all(len(d.encode()) <= 64 for d in datas), f"every panel button is at most 64 bytes ({len(datas)})")
+
+        # ----- a corrupt settings file: owners only, .bad kept, a panel warning -----
+        os.makedirs(state2, exist_ok=True)
+        with open(os.path.join(state2, "settings.json"), "w", encoding="utf-8") as f:
+            f.write("{not json")
+        b2 = App(dataclasses.replace(cfg, jobs_dir=jobs2))
+        b2.bot.session = FakeSession()
+        check(b2.store.degraded and os.path.exists(os.path.join(state2, "settings.json.bad")),
+              "corrupt settings: degraded, the bad file kept as .bad")
+        calls.clear()
+        await b2.dp.feed_update(b2.bot, msg(ADM, "/admin", first=NAME))
+        await b2.dp.feed_update(b2.bot, msg(USR, "/start", first=NAME))
+        check(calls == [], "corrupt settings: an admin and a user get nothing (owners only)")
+        await b2.dp.feed_update(b2.bot, msg(OWNER, "/admin", first=NAME))
+        check(any("couldn't be read" in t for t in texts(to(OWNER))), "corrupt settings: the owner's panel warns")
+        await b2.dp.feed_update(b2.bot, cb(ADM, "adm:wc", message_id=b2.admin.panels.get(ADM, 5), first=NAME))
+        check(b2.store.degraded, "an admin can't accept the state (owners only; they get nothing)")
+        await b2.dp.feed_update(b2.bot, cb(OWNER, "adm:wc", message_id=b2.admin.panels.get(OWNER, 5), first=NAME))
+        check(not b2.store.degraded, "the owner accepts the current state: the bot leaves owners-only mode")
+        # a damaged users.json: what still decodes is salvaged, and the owner is told what accepting does
+        state3, jobs3 = os.path.join(TMP, "state3"), os.path.join(TMP, "jobs3")
+        os.makedirs(state3)
+        with open(os.path.join(state3, "users.json"), "w", encoding="utf-8") as f:
+            f.write('{"%d": {"role": "admin"}, "%d": {"banned": true}, "77' % (ADM, USR))
+        b3 = App(dataclasses.replace(cfg, jobs_dir=jobs3, state_dir=state3))
+        b3.bot.session = FakeSession()
+        check(b3.store.degraded and b3.store.salvaged == {"entries": 2, "roles": 1, "bans": 1},
+              "damaged users.json: degraded, one role and one ban salvaged")
+        calls.clear()
+        await b3.dp.feed_update(b3.bot, msg(OWNER, "/admin", first=NAME))
+        check(any("1 role and 1 ban recovered" in t for t in texts(to(OWNER))),
+              "damaged users.json: the owner's panel says what accepting keeps")
+        calls.clear()
+        await b3.dp.feed_update(b3.bot, cb(OWNER, "adm:wc", message_id=b3.admin.panels.get(OWNER, 5), first=NAME))
+        check(not b3.store.degraded and b3.store.role_of(ADM) == "admin" and b3.store.is_banned(USR)
+              and any("they were kept" in t for t in texts(to(OWNER))),
+              "accepting a salvaged users.json keeps its roles and bans, and says so")
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(old_level)
+    out = logs.getvalue()
+    check(NAME not in out and "BROADCAST-TEXT-SENTINEL" not in out and "FILEID-SECRET" not in out
+          and "user_20" not in out and "acc_chan" not in out and "Chan" not in out,
+          f"access: no names, usernames, texts, file ids or channel names in the logs ({len(out.splitlines())} lines)")
 
 
 asyncio.run(main())
