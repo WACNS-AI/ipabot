@@ -113,7 +113,8 @@ Telegram ⇄ telegram-bot-api (local mode, up to 2 GB files) ⇄ bot ──jobs 
 
 `/admin` (private chat, staff only) opens the control panel: one message, edited in place. Everything it changes is
 saved in the bot's own state folder (`STATE_DIR`, `/opt/ipabot/state` on the server), which the worker never sees.
-The bot still works **in private chats only**; a channel is used only to check who is a member.
+By default the bot works **in private chats only**; a channel is used only to check who is a member. It can also
+work inside groups the owners allow (👪 Groups, below).
 
 **Roles.** Owners are the IDs in `ALLOWED_USER_IDS`: they can never be demoted, banned, limited, blocked by
 maintenance or locked out by a setting or a broken file. Below them, set from the panel: **admin** (everything but
@@ -136,7 +137,8 @@ and tweaks you have the right to modify). Refused people get no reply (silent) o
 Patch again, reply commands: everyone / users / staff / owners), 📏 Limits per tier (upload size, jobs per day,
 jobs being set up, add-ons, and the queue for non-staff; never above the `.env` limits), 👥 Users (find, add, roles,
 ban, today's count), 🙋 Requests, 🛠 Maintenance (new jobs from non-staff are refused; running jobs finish),
-📊 Stats & queue (cancel a job), 📣 Broadcast (plain text, admins and owners), 📜 Audit, ✏️ Texts. Staff jobs go to
+📊 Stats & queue (cancel a job; 👪 marks a group job), 📣 Broadcast (plain text, admins and owners), 📜 Audit,
+✏️ Texts, 👪 Groups (owners and admins). Staff jobs go to
 the front of the queue. Every limit and feature is checked again when a job is started, not only hidden on the panel;
 🔁 Patch again checks the `.ipa` and every add-on it would fetch again against the user's current upload limit first.
 A broadcast stops by itself when its sender loses the broadcast permission. While a panel prompt waits for your
@@ -153,15 +155,69 @@ loaded, without a notice; `/library` lists the new name, and ✏️ in 📚 Libr
    questions to an admin bot. Then in 📢 Channels tap ➕ and forward a post from the channel, or send its
    `@username` or ID.
 2. Anyone who knows the bot's username can already message it. In **@BotFather** you may set its description,
-   about text and picture for new people. Keep **inline mode off** and do not add the bot to groups yet.
+   about text and picture for new people. Keep **inline mode off**.
 3. Open it: 🔐 Access → choose the guests mode. Check 📏 Limits first.
+4. For groups (optional): see *Groups* below. Making the bot a group admin, or turning its privacy mode off in
+   @BotFather, is the owner's step.
 
 If the settings or users file is ever unreadable, the bot falls back to owners only, keeps the bad file as
 `settings.json.bad` / `users.json.bad` (the copy from an earlier incident is kept as `.bad.1`) and says so on the
 panel's home. From a damaged users file the bot recovers every entry it still can; the warning says how many roles
 and bans that is, and ✅ Accept current state keeps them (with nothing recovered, accepting resets all roles and bans).
 
-**Inline mode stays off.** Do not enable it in @BotFather: the bot only accepts private messages and button presses.
+**Inline mode stays off.** Do not enable it in @BotFather: the bot only accepts messages and button presses.
+
+### Groups
+
+Off by default: until an owner or admin turns on **👪 Groups → Bot in groups** and allows a group, the bot ignores
+every group exactly as before (it does not even answer there).
+
+**Adding a group.** Turn groups on, then add the bot to the group in Telegram yourself (as an owner or admin of the
+bot): it sends you **✅ Allow / 🚫 Ignore** in private, and the group is also listed under 👪 Groups. 🚫 Ignore
+also makes the bot leave the group. If someone without that right adds the bot to a group that isn't allowed, it
+leaves (*Leave groups added by others*, on by default; for a supergroup after a few seconds, in case it is an
+allowed group being upgraded). An owner or admin who sends `/start` in a group that isn't allowed gets the same Allow message.
+
+**Per group** (👪 Groups → the group): who may use the bot there (**everyone** in the group, with guest limits
+unless they have a role, never banned people; or **users & staff** only), where patched apps go (**in private**,
+the default, or **in the group** as a reply to the user's `.ipa`), pause / resume, and remove (the bot leaves the
+group; a job still running there finishes, but its result can't be posted in the group any more). Inside a group
+channel membership is never needed (the group is the gate); the rights notice still applies to non-staff, with an
+**✅ I agree** only that person can press.
+
+**Using it in a group.** Send an `.ipa`: the bot answers with *your* panel (its first line says whose app it is),
+in the same forum topic. Only you can press its buttons; anyone else gets *This panel belongs to …*. Your tweaks and
+other files sent there go to your job; other people's files are ignored. When the panel asks for a value (a name,
+a version...), **reply to the panel** with it: only your own reply counts (the bot sees replies to it even with
+privacy mode on). An icon is a photo or image sent as a reply to the icon prompt. `/start`, `/help`, `/status`,
+`/cancel` and `/go` work there, with or without `@botname`. One setup per person across all chats: with a setup in
+private or in another group you get *You already have an app set up in another chat*, and nothing is replaced.
+
+**Private only:** the tweak library, presets (and their auto-apply), 🔁 Patch again and reply commands. Their
+buttons are hidden in groups and every path answers *Open me in private for that*, with a link. Nothing from your
+private library or presets is ever shown in a group, and a group job leaves your Patch again recipe as it was.
+
+**Delivery in private** needs you to have started the bot in private once; if Telegram refuses (you never did),
+the app is posted in the group instead, with a note.
+
+**Quiet by design.** Refusals in a group are silent, except your own `/start` (one short reason), the rights notice,
+*Turn off "Remain anonymous"* for an anonymous admin (at most every 10 minutes per group), and alerts on buttons.
+Telegram allows about 20 messages a minute in one group, so everything the bot sends or edits in a group waits at
+least 3.5 s after its previous message there (all jobs together), progress there is updated at most every 10 s, and
+the bot adds no reactions there. In a busy group a button is answered (its alert shown) before its panel edit waits
+for the group's turn, so the panel itself may change a little later. A flood wait from Telegram holds the whole
+group: nothing else is sent there until it ends, except the patched app, which waits for it.
+
+**Seeing files (the owner's step).** With BotFather's privacy mode on (the default), a bot in a group sees only
+commands and replies to it. To pick up an `.ipa` sent there without replying, either make the bot an **admin** of the
+group, or in @BotFather run `/setprivacy` → *Disable*, then remove the bot from the group and add it again. 👪 Groups
+shows ✓ or ⚠️ for each group, and `/start` in a group tells staff when the bot can't see everything. A group keeps
+the privacy mode it had when the bot was added, so ✓ for a plain member is known only from that moment; after a
+demotion, or for a group allowed later without that, it shows ❔ (unknown, and staff get the hint) until the bot is
+made admin or re-added. Unless the bot is known to see everything (✓), the group welcome and the panel ask users to
+send their `.ipa` and tweaks as replies to the bot's message, which works in both modes.
+
+If a group becomes a supergroup, its entry and its jobs move to the new chat id by themselves.
 
 ### Options → cyan flags
 
@@ -302,7 +358,18 @@ The manual steps it automates are below.
 - With `aiogram==3.34.0` installed, the same command also runs `tests/test_ui.py` (every panel view, the callback grammar, escaping and length limits); without aiogram those tests are skipped.
 - `tests/test_thumb.py` covers the thumbnail: Apple's CgBI PNGs decoded with the stdlib (a synthetic one is built in the test), normal PNGs, oversized or bomb PNGs refused, missing icons; the Pillow parts (the JPEG, quality lowered until it fits 200 KB, transparency flattened on white) skip where Pillow is not installed, and the `worker-e2e` workflow runs this file inside the worker image, where they must run.
 - `tests/e2e_worker.py` runs real patch jobs through the worker inside the real worker image, locked down as on the server: a `.dylib` with every common option, a `.deb`, an icon, the advanced options (Info.plist merge, entitlements, compression 1, ignore encryption check), the 🎮 Game switches (their keys end up in the output `Info.plist`), the icon thumbnail (`out/thumb.jpg`, at most 320 px and 200 KB), the checks after patching (an injected dylib that needs a missing `@rpath` library gives `missing_dep`, a fat `arm64`+`arm64e` dylib with Thin off gives `arm64e`, an `arm64e`-only dylib with Thin on gives `arm64e` with detail *no arm64 build*, a clean job gives none), and a hostile `.ipa`. CI runs it on GitHub's arm64 runner (`worker-e2e` workflow).
-- `python tests/smoke_bot.py .` (needs `aiogram==3.34.0`) drives the bot's handlers against a fake Bot API: allow-list (messages and buttons), the panel lifecycle, uploads (including two at once, `.plist`, refused and oversized files), removing add-ons, options, stale buttons, the queue limit, queueing, sending the result as a reply to the panel (with the icon thumbnail when the worker made one), the failure view, the shortcuts, Thin on by default with tweaks, the tweak library (save, add, remove, the 20-item cap, other users' ids, a restart, the janitor), the random bundle-id suffix, the reply commands (start from a reply, unknown commands, fetch failures, a staging job, `/go`, `/go` while the `.ipa` is still arriving, the same reply sent twice, the bot's own commands inside a list, `@botusername`, mixed text, renames, `/library`, file ids kept out of the logs) and the presets (save, apply, the default and the per-app preset applied to a new `.ipa`, none for a reply command, delete, rename, a preset command, a library item that is gone, the janitor), the *Already contains* card line and the checks on the Done panel, and the control panel (defaults: strangers get nothing and cause no download; roles and the hierarchy with crafted buttons; a demoted admin's old buttons; each guests mode with channel membership, its cache and *I joined*; requests; the rights notice; maintenance; every feature refused on each path; the per-tier upload, add-on, daily and queue limits; staff priority; stats; cancelling from the panel; broadcast with flood waits, blocked users and Stop; button sizes with 13-digit ids; a corrupt settings file; no names or texts in the logs).
+- `python tests/smoke_bot.py .` (needs `aiogram==3.34.0`) drives the bot's handlers against a fake Bot API: allow-list (messages and buttons), the panel lifecycle, uploads (including two at once, `.plist`, refused and oversized files), removing add-ons, options, stale buttons, the queue limit, queueing, sending the result as a reply to the panel (with the icon thumbnail when the worker made one), the failure view, the shortcuts, Thin on by default with tweaks, the tweak library (save, add, remove, the 20-item cap, other users' ids, a restart, the janitor), the random bundle-id suffix, the reply commands (start from a reply, unknown commands, fetch failures, a staging job, `/go`, `/go` while the `.ipa` is still arriving, the same reply sent twice, the bot's own commands inside a list, `@botusername`, mixed text, renames, `/library`, file ids kept out of the logs) and the presets (save, apply, the default and the per-app preset applied to a new `.ipa`, none for a reply command, delete, rename, a preset command, a library item that is gone, the janitor), the *Already contains* card line and the checks on the Done panel, and the control panel (defaults: strangers get nothing and cause no download; roles and the hierarchy with crafted buttons; a demoted admin's old buttons; each guests mode with channel membership, its cache and *I joined*; requests; the rights notice; maintenance; every feature refused on each path; the per-tier upload, add-on, daily and queue limits; staff priority; stats; cancelling from the panel; broadcast with flood waits, blocked users and Stop; button sizes with 13-digit ids; a corrupt settings file; no names or texts in the logs), and groups (off by
+default: no handler, call or download; not allowed; added by a stranger (the bot leaves) or by the owner (Allow);
+the rights notice only its user can accept, crafted gate buttons naming other ids (a fixed alert, no name), banned
+users' gate buttons (an empty answer); who gets into the users registry from a group (never chatter, never 'blocked'
+cleared); the panel in the forum topic answering the `.ipa`; another member's
+presses; every private-only path; prompt answers by reply only; one setup per user across chats; delivery in
+private, the fallback to the group on Forbidden, delivery in the group; anonymous admins, channel forwards, other bots,
+banned users, rule roles, a paused group; the 3.5 s gap and 10 s progress spacing measured on a virtual clock (the
+constants pinned), a flood wait that starts while other calls wait for their slot, a press in a busy group answered
+before its edit waits; migration to a supergroup, also when the bot's own update for the new chat comes first;
+the 👪 Groups view's buttons and permissions; Ignore leaves the group; promote/demote and can_read (privacy mode
+only trusted at the moment the bot joins); no names, titles or texts in the logs).
 - `tests/test_preflight.py` (stdlib only) covers the checks on the patched `.ipa`: the Mach-O parser on synthetic thin and fat binaries, `@rpath` resolution, each warning code, the limits and the time box, and that it never raises. `tests/test_appinfo.py` covers the app card, including the known injected items and loose dylibs found by name.
 - `tests/test_commands.py` (stdlib only) covers command names derived from file names and preset names, renames, the reserved list and the message tokenizer.
 

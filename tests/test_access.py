@@ -979,6 +979,10 @@ class RegistryTest(Base):
         self.assertNotIn(6, s.broadcast_targets("everyone"))
         s.seen(6, "back")
         self.assertNotIn("blocked", self.store().entry(6))
+        s.mark_blocked(6)
+        s.seen(6, "in a group", keep_blocked=True)      # group activity never clears it
+        self.assertTrue(self.store().entry(6).get("blocked"))
+        self.assertEqual(s.entry(6).get("name"), "in a group")
 
 
 class BroadcastTargetsTest(Base):
@@ -1081,6 +1085,405 @@ class StatsTest(Base):
             s = self.store()
         self.assertEqual(s.stats, {})
         self.assertFalse(s.degraded)                   # stats are not access state
+
+G1 = -1001234567890       # supergroup ids: 14 characters
+G2 = -1009876543210
+G3 = -4321                # a basic group
+
+
+class GroupsNormalizeTest(unittest.TestCase):
+    def test_defaults_off(self):
+        g = ac.defaults(HARD)["groups"]
+        self.assertEqual(g, {"enabled": False, "leave_unknown": True, "list": [], "pending": []})
+        self.assertEqual(ac.normalize({}, HARD)["groups"], g)
+        self.assertEqual(ac.PRIVATE_ONLY, frozenset({"library", "presets", "again", "commands"}))
+        self.assertTrue(ac.PRIVATE_ONLY <= set(ac.FEATURE_CODES))
+
+    def test_garbage(self):
+        for raw in (None, [], "x", {"enabled": "yes", "leave_unknown": 0, "list": {"id": G1},
+                                    "pending": "x"}):
+            n = ac.normalize({"groups": raw}, HARD)["groups"]
+            self.assertEqual(n, ac.defaults(HARD)["groups"], raw)
+
+    def test_entries_cleaned(self):
+        lst = [{"id": G1, "title": "A\u202e" + "t" * 100, "rule": "roles", "deliver": "group",
+                "paused": True, "can_read": True, "gone": True, "evil": 1},
+               {"id": G1, "title": "dup"},
+               {"id": 5, "title": "private id"}, {"id": 0}, {"id": True}, {"id": "x"},
+               {"id": -10 ** 16}, "x",
+               {"id": G2, "rule": "anyone", "deliver": "chan", "paused": "no", "can_read": 1}]
+        n = ac.normalize({"groups": {"enabled": True, "leave_unknown": False, "list": lst}}, HARD)
+        g = n["groups"]
+        self.assertTrue(g["enabled"])
+        self.assertFalse(g["leave_unknown"])
+        self.assertEqual([x["id"] for x in g["list"]], [G1, G2])
+        a, b = g["list"]
+        self.assertNotIn("evil", a)
+        self.assertNotIn("\u202e", a["title"])
+        self.assertLessEqual(len(a["title"]), ac.GROUP_TITLE_MAX)
+        self.assertEqual((a["rule"], a["deliver"], a["paused"], a["can_read"], a["gone"]),
+                         ("roles", "group", True, True, True))
+        # a bad rule fails closed to "roles"; the rest to their defaults
+        self.assertEqual((b["rule"], b["deliver"], b["paused"], b["can_read"], b["gone"]),
+                         ("roles", "private", False, None, False))
+        self.assertEqual(b["title"], str(G2))
+        self.assertEqual(ac.normalize(n, HARD), n)
+
+    def test_caps_and_pending(self):
+        lst = [{"id": -100 - i, "rule": "members"} for i in range(ac.MAX_GROUPS + 5)]
+        pend = [{"id": -100, "title": "listed"}] + [{"id": -500 - i, "title": f"p{i}"} for i in range(15)]
+        pend.append({"id": -500, "title": "dup"})
+        g = ac.normalize({"groups": {"list": lst, "pending": pend}}, HARD)["groups"]
+        self.assertEqual(len(g["list"]), ac.MAX_GROUPS)
+        self.assertEqual(len(g["pending"]), ac.MAX_PENDING_GROUPS)
+        self.assertNotIn(-100, [x["id"] for x in g["pending"]])    # already allowed
+        self.assertEqual(set(g["pending"][0]), {"id", "title"})
+
+    def test_helpers(self):
+        self.assertTrue(ac.is_group_chat(G1))
+        self.assertFalse(ac.is_group_chat(42))
+        self.assertFalse(ac.is_group_chat(None))
+        self.assertFalse(ac.is_group_chat(True))
+        self.assertFalse(ac.is_group_chat(0))
+        self.assertTrue(ac.valid_group_id(G3))
+        self.assertFalse(ac.valid_group_id(-10 ** 16))
+
+    def test_setting_paths(self):
+        self.assertIn(("groups", "enabled"), ac.SETTING_PATHS)
+        self.assertIn(("groups", "leave_unknown"), ac.SETTING_PATHS)
+        self.assertNotIn(("groups", "list"), ac.SETTING_PATHS)
+
+
+class GroupsBase(Base):
+    def grouped(self, rule="members", enabled=True):
+        s = self.staffed()
+        if enabled:
+            self.assertTrue(s.set_setting(OWNER, ("groups", "enabled"), True)[0])
+        self.assertEqual(s.allow_group(OWNER, G1, "Group one", rule=rule), (True, ""))
+        return s
+
+
+class GroupAccessTest(GroupsBase):
+    def test_defaults_everything_off(self):
+        s = self.staffed()
+        self.assertFalse(s.groups_enabled())
+        for uid in (OWNER, 2, 4, 6, 8, 99):
+            self.assertEqual(s.group_access(uid, G1), ac.GROUP_OFF)
+        self.assertIsNone(s.group(G1))
+        self.assertEqual(s.groups(), [])
+
+    def test_allowed_but_disabled(self):
+        s = self.grouped(enabled=False)
+        for uid in (OWNER, 2, 6, 8):
+            self.assertEqual(s.group_access(uid, G1), ac.GROUP_OFF)
+
+    def test_enabled_unknown_group(self):
+        s = self.grouped()
+        for uid in (OWNER, 2, 6, 8):
+            self.assertEqual(s.group_access(uid, G2), ac.GROUP_OFF)
+            self.assertEqual(s.group_access(uid, uid), ac.GROUP_OFF)   # a private chat id
+
+    def test_rule_members(self):
+        s = self.grouped("members")
+        self.assertEqual(s.group_access(OWNER, G1), ac.OK)
+        self.assertEqual(s.group_access(2, G1), ac.OK)
+        self.assertEqual(s.group_access(4, G1), ac.OK)
+        self.assertEqual(s.group_access(6, G1), ac.TERMS)     # terms on by default for non-staff
+        self.assertEqual(s.group_access(8, G1), ac.TERMS)
+        self.assertEqual(s.group_access(99, G1), ac.TERMS)    # never seen: a guest
+        s.accept_terms(8)
+        s.accept_terms(6)
+        self.assertEqual(s.group_access(8, G1), ac.OK)
+        self.assertEqual(s.group_access(6, G1), ac.OK)
+        s.set_setting(OWNER, ("access", "terms"), False)
+        self.assertEqual(s.group_access(99, G1), ac.OK)
+        # the private access mode is not the group's gate
+        self.assertEqual(s.access(99), ac.CLOSED)
+
+    def test_rule_members_needs_no_channel(self):
+        s = self.grouped("members")
+        s.set_setting(OWNER, ("access", "guests"), "members")
+        s.set_setting(OWNER, ("access", "users_need_membership"), True)
+        s.add_channel(OWNER, -1005, "C")
+        s.accept_terms(8)
+        s.accept_terms(6)
+        self.assertEqual(s.access(8), ac.NEED_MEMBER)
+        self.assertEqual(s.group_access(8, G1), ac.OK)
+        self.assertEqual(s.group_access(6, G1), ac.OK)
+
+    def test_rule_roles(self):
+        s = self.grouped("roles")
+        s.accept_terms(8)
+        s.accept_terms(6)
+        self.assertEqual(s.group_access(8, G1), ac.ROLES_ONLY)
+        self.assertEqual(s.group_access(99, G1), ac.ROLES_ONLY)
+        self.assertEqual(s.group_access(6, G1), ac.OK)
+        self.assertEqual(s.group_access(4, G1), ac.OK)
+        self.assertEqual(s.group_access(OWNER, G1), ac.OK)
+        self.assertEqual(s.group_access(7, G1), ac.TERMS)
+
+    def test_banned(self):
+        s = self.grouped("members")
+        s.accept_terms(8)
+        self.assertTrue(s.set_banned(OWNER, 8, True)[0])
+        self.assertTrue(s.set_banned(OWNER, 6, True)[0])
+        self.assertEqual(s.group_access(8, G1), ac.BANNED)
+        self.assertEqual(s.group_access(6, G1), ac.BANNED)
+        self.assertEqual(s.group_access(8, G2), ac.GROUP_OFF)   # unknown group: off first
+
+    def test_paused(self):
+        s = self.grouped("members")
+        self.assertEqual(s.set_group(OWNER, G1, "paused", True), (True, ""))
+        for uid in (OWNER, 2, 6, 8):
+            self.assertEqual(s.group_access(uid, G1), ac.GROUP_OFF)
+        self.assertEqual(s.set_group(OWNER, G1, "paused", False), (True, ""))
+        self.assertEqual(s.group_access(OWNER, G1), ac.OK)
+
+    def test_maintenance(self):
+        s = self.grouped("members")
+        s.accept_terms(8)
+        s.accept_terms(6)
+        s.set_setting(OWNER, ("maintenance", "on"), True)
+        self.assertEqual(s.group_access(8, G1), ac.MAINTENANCE)
+        self.assertEqual(s.group_access(6, G1), ac.MAINTENANCE)
+        self.assertEqual(s.group_access(4, G1), ac.OK)
+        self.assertEqual(s.group_access(OWNER, G1), ac.OK)
+        s.set_group(OWNER, G1, "rule", "roles")
+        self.assertEqual(s.group_access(8, G1), ac.ROLES_ONLY)   # the rule before maintenance
+        self.assertEqual(s.group_access(6, G1), ac.MAINTENANCE)
+
+    def test_gone_is_informational(self):
+        s = self.grouped("members")
+        self.assertTrue(s.set_group_gone(G1, True))
+        self.assertFalse(s.set_group_gone(G1, True))        # no change
+        self.assertTrue(s.group(G1)["gone"])
+        self.assertEqual(s.group_access(OWNER, G1), ac.OK)
+        self.assertTrue(s.allow_group(OWNER, G1)[0])        # re-allowing clears it
+        self.assertFalse(s.group(G1)["gone"])
+        self.assertEqual(s.group(G1)["title"], "Group one")   # an empty title keeps the old one
+
+    def test_degraded_owners_only(self):
+        self.write(ac.SETTINGS_FILE, {"v": 1, "groups": {"enabled": True, "list": [
+            {"id": G1, "rule": "members"}]}})
+        self.write(ac.USERS_FILE, "{broken")
+        s = self.store()
+        self.assertTrue(s.degraded)
+        self.assertEqual(s.group_access(OWNER, G1), ac.OK)
+        self.assertEqual(s.group_access(8, G1), ac.GROUP_OFF)
+        self.assertEqual(s.allow_group(OWNER, G2, "x"), (False, "degraded"))
+        self.assertFalse(s.migrate_group(G1, G2))
+        self.assertFalse(s.set_group_can_read(G1, True))
+
+    def test_bad_settings_file_means_off(self):
+        self.write(ac.SETTINGS_FILE, "{broken")
+        s = self.store()
+        self.assertEqual(s.group_access(OWNER, G1), ac.GROUP_OFF)
+
+    def test_decisions_listed(self):
+        s = self.grouped("roles")
+        for uid in (OWNER, 2, 6, 8, 99):
+            for chat in (G1, G2):
+                self.assertIn(s.group_access(uid, chat), ac.GROUP_DECISIONS)
+
+
+class GroupRegistryTest(GroupsBase):
+    def test_perm(self):
+        s = self.staffed()
+        for uid in (4, 6, 8, 99):
+            self.assertEqual(s.allow_group(uid, G1, "x"), (False, "perm"))
+            self.assertEqual(s.add_pending_group(uid, G1, "x"), (False, "perm"))
+        self.assertTrue(s.allow_group(2, G1, "x")[0])       # admin may
+        for uid in (4, 6, 8):
+            self.assertEqual(s.remove_group(uid, G1), (False, "perm"))
+            self.assertEqual(s.set_group(uid, G1, "rule", "roles"), (False, "perm"))
+            self.assertEqual(s.remove_pending_group(uid, G1), (False, "perm"))
+        self.assertEqual(s.set_setting(4, ("groups", "enabled"), True), (False, "perm"))
+
+    def test_allow_and_defaults(self):
+        s = self.staffed()
+        self.assertEqual(s.allow_group(OWNER, 5, "x"), (False, "bad"))       # a user id
+        self.assertEqual(s.allow_group(OWNER, True, "x"), (False, "bad"))
+        self.assertEqual(s.allow_group(OWNER, G1, "x", rule="any"), (False, "bad"))
+        self.assertEqual(s.allow_group(OWNER, G1, "x", deliver="chan"), (False, "bad"))
+        self.assertEqual(s.allow_group(OWNER, G1, "T\u202eitle"), (True, ""))
+        g = s.group(G1)
+        self.assertEqual(g, {"id": G1, "title": "Title", "rule": ac.GROUP_RULE_DEFAULT,
+                             "deliver": "private", "paused": False, "can_read": None, "gone": False})
+        g["rule"] = "evil"                                   # a copy
+        self.assertEqual(s.group(G1)["rule"], ac.GROUP_RULE_DEFAULT)
+        self.assertEqual(self.store().group(G1)["title"], "Title")   # saved
+        self.assertTrue(s.allow_group(OWNER, G1, "New")[0])          # title update in place
+        self.assertEqual(len(s.groups()), 1)
+        self.assertEqual(s.group(G1)["title"], "New")
+
+    def test_full(self):
+        s = self.staffed()
+        for i in range(ac.MAX_GROUPS):
+            self.assertTrue(s.allow_group(OWNER, -100 - i, f"g{i}")[0])
+        self.assertEqual(s.allow_group(OWNER, -999, "x"), (False, "full"))
+        self.assertTrue(s.allow_group(OWNER, -100, "renamed")[0])   # an existing one still updates
+
+    def test_remove(self):
+        s = self.grouped()
+        self.assertEqual(s.remove_group(OWNER, G2), (False, "none"))
+        self.assertEqual(s.remove_group(2, G1), (True, ""))
+        self.assertIsNone(s.group(G1))
+        self.assertEqual(s.group_access(OWNER, G1), ac.GROUP_OFF)
+        self.assertIsNone(self.store().group(G1))
+
+    def test_set_group(self):
+        s = self.grouped()
+        self.assertEqual(s.set_group(OWNER, G2, "rule", "roles"), (False, "none"))
+        self.assertEqual(s.set_group(OWNER, G1, "id", G2), (False, "bad_key"))
+        self.assertEqual(s.set_group(OWNER, G1, "can_read", True), (False, "bad_key"))
+        self.assertEqual(s.set_group(OWNER, G1, "rule", "anyone"), (False, "bad_value"))
+        self.assertEqual(s.set_group(OWNER, G1, "deliver", ["group"]), (False, "bad_value"))
+        self.assertEqual(s.set_group(OWNER, G1, "paused", 1), (False, "bad_value"))
+        self.assertEqual(s.set_group(OWNER, G1, "title", None), (False, "bad_value"))
+        self.assertEqual(s.set_group(2, G1, "rule", "roles"), (True, ""))
+        self.assertEqual(s.set_group(2, G1, "deliver", "group"), (True, ""))
+        self.assertEqual(s.set_group(2, G1, "title", "Renamed \x00 here"), (True, ""))
+        g = self.store().group(G1)
+        self.assertEqual((g["rule"], g["deliver"], g["title"]), ("roles", "group", "Renamed here"))
+        self.assertEqual(s.set_group(2, G1, "title", ""), (True, ""))
+        self.assertEqual(s.group(G1)["title"], str(G1))
+
+    def test_pending(self):
+        s = self.staffed()
+        self.assertEqual(s.add_pending_group(OWNER, 5, "x"), (False, "bad"))
+        self.assertEqual(s.add_pending_group(2, G1, "One"), (True, ""))
+        self.assertTrue(s.is_pending_group(G1))
+        self.assertEqual(s.pending_groups(), [{"id": G1, "title": "One"}])
+        self.assertEqual(self.store().pending_groups(), [{"id": G1, "title": "One"}])
+        self.assertEqual(s.group_access(OWNER, G1), ac.GROUP_OFF)   # pending is not allowed
+        self.assertTrue(s.add_pending_group(OWNER, G1, "One again")[0])   # no duplicate
+        self.assertEqual(len(s.pending_groups()), 1)
+        self.assertEqual(s.remove_pending_group(OWNER, G2), (False, "none"))
+        self.assertEqual(s.remove_pending_group(OWNER, G1), (True, ""))
+        self.assertEqual(s.pending_groups(), [])
+        # allowing drops it from pending; an allowed group is never pending
+        s.add_pending_group(OWNER, G2, "Two")
+        self.assertTrue(s.allow_group(OWNER, G2, "Two")[0])
+        self.assertFalse(s.is_pending_group(G2))
+        self.assertEqual(s.add_pending_group(OWNER, G2, "Two"), (False, "allowed"))
+
+    def test_pending_cap_drops_oldest(self):
+        s = self.staffed()
+        for i in range(ac.MAX_PENDING_GROUPS + 3):
+            self.assertTrue(s.add_pending_group(OWNER, -200 - i, f"p{i}")[0])
+        ids = [x["id"] for x in s.pending_groups()]
+        self.assertEqual(len(ids), ac.MAX_PENDING_GROUPS)
+        self.assertNotIn(-200, ids)
+        self.assertEqual(ids[-1], -200 - ac.MAX_PENDING_GROUPS - 2)
+
+    def test_migrate(self):
+        s = self.grouped("roles")
+        s.set_group(OWNER, G1, "deliver", "group")
+        self.assertFalse(s.migrate_group(G2, G3))          # unknown
+        self.assertFalse(s.migrate_group(G1, G1))
+        self.assertFalse(s.migrate_group(G1, 5))
+        self.assertTrue(s.migrate_group(G1, G2))
+        self.assertIsNone(s.group(G1))
+        g = s.group(G2)
+        self.assertEqual((g["rule"], g["deliver"], g["title"]), ("roles", "group", "Group one"))
+        self.assertEqual(self.store().group(G2)["rule"], "roles")
+        self.assertEqual(s.group_access(OWNER, G2), ac.OK)
+        a = s.read_audit(1)[0]
+        self.assertEqual((a["by"], a["act"]), (0, "group_migrate"))
+
+    def test_migrate_onto_existing_and_pending(self):
+        s = self.grouped("roles")
+        s.allow_group(OWNER, G2, "Other", rule="members")
+        self.assertTrue(s.migrate_group(G1, G2))
+        self.assertEqual(len(s.groups()), 1)
+        self.assertEqual(s.group(G2)["rule"], "roles")     # the migrating group's settings win
+        s.add_pending_group(OWNER, G3, "P")
+        self.assertTrue(s.migrate_group(G3, -1005555555555))
+        self.assertEqual([x["id"] for x in s.pending_groups()], [-1005555555555])
+        s.add_pending_group(OWNER, G3, "P2")
+        self.assertTrue(s.migrate_group(G3, G2))           # pending onto allowed: just allowed
+        self.assertFalse(s.is_pending_group(G2))
+        self.assertIsNotNone(s.group(G2))
+
+    def test_can_read(self):
+        s = self.grouped()
+        self.assertFalse(s.set_group_can_read(G2, True))   # not allowed
+        self.assertFalse(s.set_group_can_read(G1, 1))
+        self.assertFalse(s.set_group_can_read(G1, None))   # unchanged (None already)
+        self.assertTrue(s.set_group_can_read(G1, True))
+        self.assertFalse(s.set_group_can_read(G1, True))
+        self.assertTrue(s.set_group_can_read(G1, False))
+        self.assertIs(self.store().group(G1)["can_read"], False)
+        self.assertTrue(s.set_group_can_read(G1, None))
+        self.assertIsNone(s.group(G1)["can_read"])
+
+    def test_audit_has_no_titles(self):
+        s = self.staffed()
+        s.allow_group(OWNER, G1, "Secret title")
+        s.set_group(OWNER, G1, "title", "Another secret")
+        s.add_pending_group(OWNER, G2, "Hidden name")
+        s.migrate_group(G1, G3)
+        s.set_group_can_read(G3, True)
+        s.set_group_gone(G3, True)
+        s.remove_group(OWNER, G3)
+        recs = s.read_audit(20)
+        text = json.dumps(recs)
+        for word in ("Secret", "secret", "Hidden"):
+            self.assertNotIn(word, text)
+        acts = [r["act"] for r in recs]
+        for act in ("group_allow", "group_set", "group_pending", "group_migrate", "group_state",
+                    "group_remove"):
+            self.assertIn(act, acts)
+        self.assertIn(str(G1), text)
+
+    def test_io_error_keeps_memory(self):
+        s = self.grouped()
+        orig = ac.write_json_atomic
+
+        def boom(*a, **k):
+            raise OSError("disk")
+        ac.write_json_atomic = boom
+        try:
+            self.assertEqual(s.allow_group(OWNER, G2, "x"), (False, "io"))
+            self.assertFalse(s.migrate_group(G1, G2))
+        finally:
+            ac.write_json_atomic = orig
+        self.assertIsNone(s.group(G2))
+        self.assertIsNotNone(s.group(G1))
+
+
+class GroupFeaturesTest(GroupsBase):
+    def test_private_only_never_in_groups(self):
+        s = self.grouped()
+        for uid in (OWNER, 2, 4, 6, 8):
+            allowed = s.allowed_features(uid, G1)
+            self.assertFalse(allowed & ac.PRIVATE_ONLY, uid)
+            self.assertEqual(allowed, s.allowed_features(uid) - ac.PRIVATE_ONLY)
+            for code in ac.PRIVATE_ONLY:
+                self.assertFalse(s.feature_ok(uid, code, G1))
+        self.assertEqual(s.allowed_features(OWNER), frozenset(ac.FEATURE_CODES))
+        self.assertEqual(s.allowed_features(OWNER, OWNER), frozenset(ac.FEATURE_CODES))  # private
+
+    def test_audience_still_applies(self):
+        s = self.grouped()
+        s.set_setting(OWNER, ("features", "icon"), "users")
+        self.assertFalse(s.feature_ok(8, "icon", G1))
+        self.assertTrue(s.feature_ok(6, "icon", G1))
+        self.assertFalse(s.feature_ok(8, "nope", G1))
+        self.assertTrue(s.feature_ok(OWNER, "nope"))          # as before: owners pass first
+
+    def test_missing_features(self):
+        s = self.grouped()
+        spec = {"files": [{"n": 1}], "used": ["library", "again"]}
+        self.assertEqual(s.missing_features(OWNER, spec), [])
+        self.assertEqual(s.missing_features(OWNER, spec, G1), ["library", "again"])
+
+    def test_limits_in_groups(self):
+        s = self.grouped()
+        for uid in (OWNER, 4, 6, 8, 99):
+            self.assertEqual(s.limits(uid, G1), s.limits(uid))
+        self.assertEqual(s.limits(99, G1), ac.Limits(1024 * MB, 5, 1, 10, 1, 3))   # guest tier
+        self.assertEqual(s.limits(6, G1).daily, 20)
 
 
 class CleanTextTest(unittest.TestCase):

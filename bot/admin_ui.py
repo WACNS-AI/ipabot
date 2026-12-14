@@ -60,6 +60,7 @@ SECTIONS: dict[str, tuple[str, str]] = {
     "bc": ("📣 Broadcast", "broadcast"),
     "au": ("📜 Audit", "audit"),
     "tx": ("✏️ Texts", "settings"),
+    "gr": ("👪 Groups", "settings"),
 }
 GUEST_CODES = {"n": "none", "m": "members", "r": "request", "o": "open"}
 AUD_CODES = {"e": "everyone", "u": "users", "s": "staff", "o": "owners"}
@@ -68,6 +69,8 @@ DENY_CODES = {"s": "silent", "m": "message"}
 RULE_CODES = ("any", "all")
 ROLE_CODES = {"a": "admin", "m": "manager", "u": "user", "n": None}   # n: remove the stored role
 BC_AUD = {"e": "everyone", "u": "users", "s": "staff"}               # broadcast audiences
+GROUP_RULE_CODES = {"m": "members", "r": "roles"}                    # a group's rule
+GROUP_DELIVER_CODES = {"p": "private", "g": "group"}               # where its patched apps go
 TABS = {"s": "Staff", "u": "Users", "b": "Banned", "r": "Requests", "g": "Recent guests"}
 # limit keys: code -> (tier or "queue", field or None)
 LIMIT_KEYS: dict[str, tuple[str, Optional[str]]] = {
@@ -89,6 +92,7 @@ GUEST = access.GUEST
 
 _UID = r"[1-9][0-9]{0,15}"
 _CHAT = r"-?[1-9][0-9]{0,15}"
+_GID = r"-[1-9][0-9]{0,15}"          # a group id: always negative
 _NUM = r"0|[1-9][0-9]{0,6}"
 _TAG = r"[0-9a-f]{6}"
 _FEATURE = r"[a-z]{1,12}"
@@ -139,6 +143,16 @@ VERBS: dict[str, tuple[str, ...]] = {
     "tc": (),                                   # welcome extra: clear
     "wc": (),                                   # owner: accept the state after a bad file (Store.clear_bad)
     "pc": (),                                   # cancel the open prompt
+    "ge": ("0|1",),                             # groups: enabled (the value to set)
+    "gl": ("0|1",),                             # groups: leave groups added by non-staff
+    "gc": (_GID,),                              # group card
+    "gq": (_GID, _alt(GROUP_RULE_CODES)),       # group rule
+    "gd": (_GID, _alt(GROUP_DELIVER_CODES)),    # group delivery
+    "gp": (_GID, "0|1"),                        # pause (1) / resume (0)
+    "gx": (_GID,),                              # remove a group: ask
+    "gk": (_GID,),                              # remove a group: confirmed (the bot leaves it)
+    "ga": (_GID,),                              # allow a pending group
+    "gi": (_GID,),                              # ignore a pending group
 }
 _VERB_RES = {v: tuple(re.compile(a) for a in args) for v, args in VERBS.items()}
 GATE_VERBS = ("rq", "jn", "ok")
@@ -155,6 +169,8 @@ VERB_PERMS: dict[str, Optional[str]] = {
     "jc": "cancel_any", "jk": "cancel_any",
     "bp": "broadcast", "ba": "broadcast", "bq": "broadcast", "bs": "broadcast", "bx": "broadcast",
     "bd": "broadcast",
+    "ge": "settings", "gl": "settings", "gc": "settings", "gq": "settings", "gd": "settings",
+    "gp": "settings", "gx": "settings", "gk": "settings", "ga": "settings", "gi": "settings",
 }
 
 
@@ -189,17 +205,39 @@ def cb(verb: str, *args) -> str:
 
 
 def parse_gate(data) -> Optional[str]:
-    """The verb (rq, jn, ok) of a gate callback 'acc:<verb>', else None. Never raises."""
+    """The verb (rq, jn, ok) of a gate callback 'acc:<verb>', else None. Never raises.
+    'acc:ok:<uid>' (the group rights notice, ui.group_terms) is 'ok' too: gate_uid() gives the
+    user it was addressed to."""
     if not isinstance(data, str) or not _fits(data):
         return None
     head, _, verb = data.partition(":")
-    return verb if head == GATE_PREFIX and verb in GATE_VERBS else None
+    if head != GATE_PREFIX:
+        return None
+    if verb in GATE_VERBS:
+        return verb
+    v, _, uid = verb.partition(":")
+    return v if v == "ok" and re.fullmatch(_UID, uid) else None
 
 
-def gate_cb(verb: str) -> str:
+def gate_uid(data) -> Optional[int]:
+    """The user id of an addressed gate callback 'acc:ok:<uid>' (only that user may press it),
+    None for a plain gate callback or anything else."""
+    if parse_gate(data) != "ok":
+        return None
+    parts = data.split(":")
+    return int(parts[2]) if len(parts) == 3 else None
+
+
+def gate_cb(verb: str, uid: Optional[int] = None) -> str:
+    """'acc:<verb>', or 'acc:ok:<uid>' addressed to one user (group rights notice)."""
     if verb not in GATE_VERBS:
         raise ValueError(f"bad gate callback {verb!r}")
-    return f"{GATE_PREFIX}:{verb}"
+    if uid is None:
+        return f"{GATE_PREFIX}:{verb}"
+    data = f"{GATE_PREFIX}:{verb}:{uid}"
+    if gate_uid(data) is None:
+        raise ValueError(f"bad gate callback {verb!r}")
+    return data
 
 
 def perm_for(verb: str, args: list) -> Optional[str]:
@@ -323,6 +361,7 @@ class AdminCtx:
     tab: str = "s"                          # users tab (TABS)
     page: int = 0
     target: Optional[int] = None            # the user shown on the card
+    group: Optional[int] = None             # the group shown on the group card (a negative id)
     came_from: str = "us"                   # the list the card was opened from: us (Users) / rq (Requests)
     salvaged: Optional[dict] = None         # Store.salvaged: {entries, roles, bans} from users.json.bad
     jobs: list = field(default_factory=list)       # active jobs: {tag, state, uid, size, age, staff}
@@ -608,6 +647,9 @@ def _home(ctx: AdminCtx):
         f"Requests waiting: {c['pending']}",
         f"Queue now: {_i(ctx.queue_now)} · jobs today: {_i(today.get('jobs'))}",
     ]
+    gl = _groups_line(ctx)
+    if gl:
+        lines.append(gl)
     w = _warnings(ctx)
     if w:
         lines += [""] + w
@@ -1020,6 +1062,7 @@ def _stats(ctx: AdminCtx):
             body.append(f"{_STATE_ICON.get(state, '•')} {e(clip(state, 12))} · {e(who)}"
                         + (f" <code>{uid}</code>" if _uid_ok(uid) else "")
                         + (" · <i>staff</i>" if j.get("staff") is True else "")
+                        + (" · 👪" if j.get("group") is True else "")
                         + f" · {e(_sz(j.get('size')))} · {e(ui._dur(j.get('age')))}")
             if job_cancel_ok(ctx, j) and state in ("staging", "queued", "running"):
                 rows.append([_btn(f"✖ Cancel {who} · {j['tag']}", cb("jc", j["tag"]))])
@@ -1111,6 +1154,9 @@ AUDIT_ACTS = {
     "approve": "approved", "deny": "denied", "deny_ban": "denied and banned", "set": "set",
     "channel_add": "added a channel", "channel_remove": "removed a channel", "clear_bad": "accepted the state",
     "broadcast": "broadcast", "cancel": "cancelled a job of", "add_user": "added",
+    "group_allow": "allowed a group", "group_remove": "removed a group", "group_set": "changed a group",
+    "group_pending": "noted a new group", "group_ignore": "ignored a group", "group_migrate": "moved a group",
+    "group_state": "updated a group",
 }
 
 
@@ -1120,7 +1166,7 @@ def _audit(ctx: AdminCtx):
     body = []
     for x in reversed(es):
         by = x.get("by")
-        who = _name(_entry(ctx, by), 20) if _uid_ok(by) else "?"
+        who = _name(_entry(ctx, by), 20) if _uid_ok(by) else ("the bot" if by == 0 and not isinstance(by, bool) else "?")
         act = x.get("act") if isinstance(x.get("act"), str) else "?"
         tgt = x.get("target")
         det = x.get("detail")
@@ -1183,19 +1229,202 @@ def prompt(code: str, ctx: Optional[AdminCtx] = None, error=None):
     return "\n".join(lines), _kb([[_btn("✖ Cancel", cb("pc")), _btn("⬅️ Back", cb("v", back) if back else cb("h"))]])
 
 
+# ---------- groups ----------
+
+GROUP_RULE_LABELS = {"members": "everyone in the group", "roles": "users and staff only"}
+GROUP_DELIVER_LABELS = {"private": "in private", "group": "in the group"}
+GROUP_HOWTO = ("<b>How to add a group</b>\n"
+               "1. Turn on <b>Groups</b> here.\n"
+               "2. In Telegram, add the bot to the group (you, as an owner or admin of the bot).\n"
+               "3. Tap ✅ Allow on the message the bot sends you, or below.\n"
+               "4. For the bot to see files that aren't replies to it, either make it an admin of "
+               "the group, or turn off its privacy mode in BotFather (/setprivacy → Disable) and "
+               "add it again. That step is the bot owner's.\n"
+               "<i>⚠️ marks a group where the bot only sees replies and commands.</i>")
+
+
+def _group_list(settings) -> list[dict]:
+    lst = _g(_d(settings), "groups", "list", default=[])
+    return [x for x in (lst if isinstance(lst, list) else [])
+            if isinstance(x, dict) and access.valid_group_id(x.get("id"))][:access.MAX_GROUPS]
+
+
+def _pending_list(settings) -> list[dict]:
+    lst = _g(_d(settings), "groups", "pending", default=[])
+    return [x for x in (lst if isinstance(lst, list) else [])
+            if isinstance(x, dict) and access.valid_group_id(x.get("id"))][:access.MAX_PENDING_GROUPS]
+
+
+def _gtitle(g, n: int = 64) -> str:
+    """Raw group title (untrusted; escape at render time), or its id."""
+    t = g.get("title") if isinstance(g, dict) else None
+    t = " ".join(ui._clean(t).split()) if isinstance(t, str) else ""
+    return ui._plain(t, n) if t else str(g.get("id") if isinstance(g, dict) else "group")
+
+
+def _read_mark(g) -> str:
+    v = g.get("can_read")
+    return "✓ sees all messages" if v is True else "⚠️ sees replies only" if v is False else "❔ not checked yet"
+
+
+def _groups_line(ctx: AdminCtx) -> str:
+    st = _settings(ctx)
+    on = _g(st, "groups", "enabled") is True
+    pend = len(_pending_list(st))
+    if not on and not pend:
+        return ""
+    return (f"Groups: <b>{'on' if on else 'off'}</b> · {len(_group_list(st))} allowed"
+            + (f" · {pend} waiting" if pend else ""))
+
+
+def _group_status(g) -> str:
+    out = []
+    if g.get("gone") is True:
+        out.append("🚪 bot was removed")
+    if g.get("paused") is True:
+        out.append("⏸ paused")
+    return " · ".join(out)
+
+
+def _groups_view(ctx: AdminCtx):
+    st = _settings(ctx)
+    on = _g(st, "groups", "enabled") is True
+    leave = _g(st, "groups", "leave_unknown", default=True) is not False
+    gs, pend = _group_list(st), _pending_list(st)
+    lines = _notice(ctx) + [f"👪 <b>Groups</b> ({len(gs)} of {access.MAX_GROUPS})", "",
+                            f"Bot in groups: <b>{'on' if on else 'off'}</b>"
+                            + ("" if on else " — <i>every group is ignored</i>"),
+                            f"Leave groups added by others: <b>{'yes' if leave else 'no'}</b>", ""]
+    body = []
+    for i, g in enumerate(gs, 1):
+        rule, dl = g.get("rule"), g.get("deliver")
+        status = _group_status(g)
+        body.append(f"{i}. <b>{e(clip(_gtitle(g), 64))}</b> <code>{int(g['id'])}</code>\n"
+                    f"   {e(GROUP_RULE_LABELS.get(rule, 'users and staff only'))} · apps "
+                    f"{e(GROUP_DELIVER_LABELS.get(dl, 'in private'))} · {e(_read_mark(g))}"
+                    + (f" · {e(status)}" if status else ""))
+    if not body:
+        body = ["<i>No groups allowed yet.</i>"]
+    pbody = []
+    if pend:
+        pbody = ["", f"<b>Waiting for you</b> ({len(pend)})"] + [
+            f"• {e(clip(_gtitle(p), 64))} <code>{int(p['id'])}</code>" for p in pend]
+    tail = ["", f"<blockquote expandable>{GROUP_HOWTO}</blockquote>"]
+    fixed = ulen("\n".join(lines + pbody + tail))
+    lines += fit_lines(body, TARGET_TEXT - fixed - 2) + pbody + tail
+    rows = [[_btn(f"{'✅' if on else '▫️'} Bot in groups", cb("ge", 0 if on else 1))],
+            [_btn(f"{'✅' if leave else '▫️'} Leave groups added by others", cb("gl", 0 if leave else 1))]]
+    for g in gs:
+        cr = g.get("can_read")
+        mark = "⏸ " if g.get("paused") is True else "" if cr is True else "⚠️ " if cr is False else "❔ "
+        rows.append([_btn(f"{mark}⚙️ {_gtitle(g, 40)}", cb("gc", g["id"]))])
+    for p in pend:
+        rows.append([_btn(f"✅ Allow {_gtitle(p, 30)}", cb("ga", p["id"])), _btn("🚫 Ignore", cb("gi", p["id"]))])
+    rows.append(_back())
+    return "\n".join(lines), _kb(rows)
+
+
+def _find_group(ctx: AdminCtx, gid) -> Optional[dict]:
+    return next((g for g in _group_list(_settings(ctx)) if g["id"] == gid), None)
+
+
+def _group_card(ctx: AdminCtx):
+    g = _find_group(ctx, ctx.group)
+    if g is None:
+        return "👪 <b>Group</b>\n\n<i>That group is no longer allowed.</i>", _kb([_back("gr")])
+    gid, rule, dl = g["id"], g.get("rule"), g.get("deliver")
+    paused = g.get("paused") is True
+    status = _group_status(g)
+    lines = _notice(ctx) + [f"👪 <b>{e(clip(_gtitle(g), 64))}</b>", f"ID: <code>{int(gid)}</code>",
+                            f"Who can use the bot here: <b>{e(GROUP_RULE_LABELS.get(rule, 'users and staff only'))}</b>",
+                            "<i>Everyone: anyone in the group, with guest limits unless they have a role. "
+                            "Banned people never.</i>",
+                            f"Patched apps are sent: <b>{e(GROUP_DELIVER_LABELS.get(dl, 'in private'))}</b>",
+                            f"Reading: {e(_read_mark(g))}"]
+    if status:
+        lines.append(f"Status: <b>{e(status)}</b>")
+    if g.get("can_read") is False:
+        lines += ["", "⚠️ <i>The bot only sees replies to it and commands here. Make it a group admin, "
+                  "or turn off its privacy mode in BotFather (/setprivacy).</i>"]
+    elif g.get("can_read") is not True:
+        lines += ["", "❔ <i>Privacy mode unknown: the bot may only see replies to it and commands here. "
+                  "To be sure, make it a group admin, or turn off its privacy mode in BotFather (/setprivacy).</i>"]
+    rows = [[_btn(_radio(rule == "members", "Everyone"), cb("gq", gid, "m")),
+             _btn(_radio(rule != "members", "Users & staff"), cb("gq", gid, "r"))],
+            [_btn(_radio(dl != "group", "Send in private"), cb("gd", gid, "p")),
+             _btn(_radio(dl == "group", "Send in group"), cb("gd", gid, "g"))],
+            [_btn("▶️ Resume" if paused else "⏸ Pause", cb("gp", gid, 0 if paused else 1))],
+            [_btn("✖ Remove (the bot leaves)", cb("gx", gid))],
+            _back("gr")]
+    return "\n".join(lines), _kb(rows)
+
+
+def group_remove_confirm(ctx: AdminCtx, gid):
+    """'Remove this group?' (gone: says so)."""
+    g = _find_group(ctx, gid)
+    if g is None:
+        return "👪 <b>Remove a group</b>\n\n<i>That group is no longer allowed.</i>", _kb([_back("gr")])
+    text = (f"✖ <b>Remove this group?</b>\n\n<b>{e(clip(_gtitle(g), 64))}</b> <code>{int(g['id'])}</code>\n"
+            "<i>The bot leaves it and stops answering there. Jobs already running finish.</i>")
+    return text, _kb([[_btn("✖ Yes, remove", cb("gk", g["id"])), _btn("⬅️ Keep", cb("gc", g["id"]))]])
+
+
+def group_added(gid: int, title) -> tuple[str, InlineKeyboardMarkup]:
+    """The private message to the staff member who added the bot to a group that isn't allowed."""
+    text = (f"👪 <b>You added me to a group</b>\n<b>{e(clip(_gtitle({'id': gid, 'title': title}), 64))}</b> "
+            f"<code>{int(gid)}</code>\n<i>Allow it to use me there? You can change who may use me and "
+            "where apps are sent in /admin → 👪 Groups.</i>")
+    return text, _kb([[_btn("✅ Allow", cb("ga", gid)), _btn("🚫 Ignore", cb("gi", gid))]])
+
+
+def group_added_done(gid: int, title, outcome: str) -> str:
+    """That message after it was answered: allowed / ignored / gone (no keyboard)."""
+    word = {"allowed": "✅ Allowed", "ignored": "🚫 Ignored"}.get(outcome, "⌛ No longer waiting")
+    return f"👪 <b>{e(clip(_gtitle({'id': gid, 'title': title}), 64))}</b> <code>{int(gid)}</code>\n{word}"
+
+
+GROUP_DENIAL_HTML = {
+    "banned": BANNED_HTML,
+    "roles_only": "🔒 <b>Here I'm only for the bot's users.</b> <i>Ask its admins for access.</i>",
+    "group_off": "⏸ <i>I'm not taking apps in this group right now.</i>",
+}
+
+
+def group_denial(decision: str, settings=None, *, uid: int = 0, name=None,
+                 bot_username=None) -> tuple[str, Optional[InlineKeyboardMarkup]]:
+    """The one short answer to a refused user's own /start in a group (access.GROUP_DECISIONS):
+    terms gives the rights notice addressed to uid (ui.group_terms), maintenance the text."""
+    if decision == "terms":
+        return ui.group_terms(uid, name)
+    if decision == "maintenance":
+        return f"🛠 <b>Maintenance</b>\n<i>{maint_html(_d(settings))}</i>", None
+    return GROUP_DENIAL_HTML.get(decision, GROUP_DENIAL_HTML["group_off"]), None
+
+
+def group_denial_alert(decision: str, settings=None) -> str:
+    """Plain alert (<= 200 characters) for a refused button press in a group."""
+    if decision in ("banned", "maintenance", "terms"):
+        return denial_alert(decision, settings)
+    return {"roles_only": "🔒 Here I'm only for the bot's users. Ask its admins for access."}.get(
+        decision, "⏸ I'm not taking apps in this group right now.")
+
+
 VIEWS = {
     "home": _home, "acc": _access, "ch": _channels_view, "ft": _features, "lm": _limits,
     "us": _users, "rq": _requests, "mt": _maintenance, "st": _stats, "bc": _broadcast,
-    "au": _audit, "tx": _texts, "card": _card,
+    "au": _audit, "tx": _texts, "card": _card, "gr": _groups_view, "gcard": _group_card,
 }
 
 
 def render(view: str, ctx: AdminCtx) -> tuple[str, InlineKeyboardMarkup]:
-    """Text (HTML, <= 4096) and keyboard of one panel view: 'home', a SECTIONS code or 'card'.
+    """Text (HTML, <= 4096) and keyboard of one panel view: 'home', a SECTIONS code, 'card' or
+    'gcard' (the group card of ctx.group).
     A section the actor has no permission for renders home instead (the caller alerts)."""
     if view in SECTIONS and not section_ok(view, ctx.perms):
         view = "home"
     if view == "card" and "users" not in _perms(ctx.perms):
+        view = "home"
+    if view == "gcard" and not section_ok("gr", ctx.perms):
         view = "home"
     fn = VIEWS.get(view, _home)
     text, kb = fn(ctx)

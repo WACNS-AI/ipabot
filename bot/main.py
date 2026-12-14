@@ -49,6 +49,7 @@ and neither can fail a job.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import errno
 import json
 import logging
@@ -67,13 +68,14 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.methods import SendDocument
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
-from aiogram.types import (BotCommand, BotCommandScopeChat, CallbackQuery, FSInputFile,
+from aiogram.types import (BotCommand, BotCommandScopeChat, CallbackQuery, ChatMemberUpdated, FSInputFile,
                            InlineKeyboardMarkup, Message, ReactionTypeEmoji, ReplyParameters,
                            TelegramObject, Update)
 
-from bot import access, admin, appinfo, janitor, ui
+from bot import access, admin, admin_ui, appinfo, janitor, ui
 from bot.config import MB, Config
 from common import commands as cmds
 from common import jobqueue as jq
@@ -133,6 +135,28 @@ PRESET_BUNDLES_MAX = 50                   # bundle ids one preset is remembered 
 # preset must not rename every app or give it another app's bundle id).
 APP_KEYS = ("name", "version", "bundle_id")
 BUNDLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.\-]{0,154}")
+# Groups (README, Groups). Telegram allows about 20 messages a minute in one group: every call
+# that writes into a group waits for its slot, GROUP_GAP s after the previous one; progress edits
+# there are dropped unless the slot is free and GROUP_PROGRESS s have passed for that job.
+GROUP_TYPES = ("group", "supergroup")
+GROUP_GAP = 3.5
+GROUP_PROGRESS = 10.0
+LIMITED_METHODS = ("Send", "Edit", "Delete", "SetMessageReaction", "Copy", "Forward", "Pin", "Unpin")
+ANON_NOTICE_EVERY = 600       # the 'turn off Remain anonymous' notice, at most this often per group (s)
+GROUP_STARTS = ("start", "help")
+# The commands the bot answers in a group (a bare '/rules' may be for another bot).
+GROUP_COMMANDS = ("start", "help", "status", "cancel", "go", "library")
+# A gate button ('acc:...') in a group that names someone else: a fixed answer, never a name looked
+# up by the id in the button (that would turn the users registry into a lookup by id).
+NOT_YOURS_ALERT = "🔒 This button isn't for you."
+TERMS_MSGS_MAX = 500          # rights notices remembered (chat, message id) -> (user id, first name)
+# The bot shows up in an unknown supergroup: a basic group being upgraded gets a new id, and its
+# migrate service message may be handled after the my_chat_member update. Wait this long (s) and
+# look again before leaving it or noting it as pending.
+MIGRATE_WAIT = 5.0
+# The callback query being handled in a group (on_button): answered early, before a panel edit
+# waits for the group's next slot, so the spinner stops and an alert still arrives in time.
+CB_ANSWER: contextvars.ContextVar = contextvars.ContextVar("cb_answer", default=None)
 
 
 @dataclass
@@ -149,6 +173,24 @@ class Shown:
     view: str
     text: str
     at: float
+
+
+class GroupHeld(TelegramRetryAfter):
+    """App.limit refusing a call into a group that is already in a flood wait. Callers treat it as
+    a flood wait but never hold the chat again for it (that would push the wait back on every tap)."""
+
+
+class GroupBot(Bot):
+    """A Bot whose every API call goes through App.limit (the per-group flood limiter).
+
+    One choke point for everything sent into a group (panels, notices, documents, deletes), from
+    any module; it does not depend on the session, so a test may swap the session freely."""
+    limit: Optional[Callable[[Any, Callable[[], Awaitable[Any]]], Awaitable[Any]]] = None
+
+    async def __call__(self, method, request_timeout=None):
+        if self.limit is None:
+            return await Bot.__call__(self, method, request_timeout)
+        return await self.limit(method, lambda: Bot.__call__(self, method, request_timeout))
 
 
 class App:
@@ -184,10 +226,26 @@ class App:
         self.denied_log: dict[int, float] = {}    # uid -> time.monotonic() of the last refusal log line
         self.admitted: set[int] = set()           # non-owners the gate let through since start
         self.menu = COMMANDS                     # the command menu everyone with access gets
+        # groups: the flood limiter (clock and sleep injectable for tests), progress throttle, notices
+        self.group_gap = GROUP_GAP
+        self.group_progress = GROUP_PROGRESS
+        self.gclock: Callable[[], float] = time.monotonic
+        self.gsleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
+        self.next_slot: dict[int, float] = {}     # group chat id -> gclock() when its next call may start
+        self.last_start: dict[int, float] = {}    # group chat id -> gclock() when its last call started
+        self.group_calls: Optional[list] = None   # tests: (gclock(), method) of every call into a group
+        self.gprogress: dict[str, float] = {}     # job id -> gclock() of its last progress edit in a group
+        self.anon_noticed: dict[int, float] = {}  # group chat id -> time.monotonic() of the anon notice
+        self.ghold: dict[int, float] = {}         # group chat id -> gclock() when its flood wait ends
+        self.terms_msgs: dict[tuple, tuple] = {}  # (chat, message id) of a rights notice -> (uid, first name)
+        self.joined_read: dict[int, Optional[bool]] = {}  # unknown group -> privacy off when the bot joined it
+        self.migrate_wait = MIGRATE_WAIT
+        self.me_name = ""                         # the bot's username (getMe, cached), for private links
         self.store = access.Store(cfg.state_dir, cfg.allowed_user_ids, access.Hard.from_config(cfg))
         api = TelegramAPIServer.from_base(cfg.bot_api_url, is_local=True)
-        self.bot = Bot(token=cfg.token, session=AiohttpSession(api=api),
-                       default=DefaultBotProperties(parse_mode="HTML", link_preview_is_disabled=True))
+        self.bot = GroupBot(token=cfg.token, session=AiohttpSession(api=api),
+                            default=DefaultBotProperties(parse_mode="HTML", link_preview_is_disabled=True))
+        self.bot.limit = self.limit
         self.dp = Dispatcher()
         self.admin = admin.Admin(self)
         self._register()
@@ -219,45 +277,72 @@ class App:
     def user_job(self, user_id: int) -> Optional[jq.Job]:
         return self.staging_job(user_id) or self.user_active_job(user_id)
 
-    def limits(self, uid=None) -> dict:
+    def limits(self, uid=None, chat=None) -> dict:
         """The limits ui shows: the env's, or with uid that user's own (upload, add-ons, queue)."""
         c = self.cfg
         d = {"max_upload_mb": c.max_upload // MB, "max_unpacked_mb": c.max_unpacked // MB,
              "timeout_min": max(1, -(-c.job_timeout // 60)), "max_files": c.max_files,
              "max_queue": c.max_queue, "ttl_min": max(1, c.job_ttl // 60)}
         if isinstance(uid, int) and not self.store.is_staff(uid):
-            L = self.store.limits(uid)
+            L = self.lim(uid, chat)
             d.update(max_upload_mb=max(1, L.upload // MB), max_files=L.addons, max_queue=L.queue)
         return d
 
     # ----- access -----
 
-    def lim(self, uid) -> access.Limits:
-        """uid's limits (staff and owners: the env's)."""
-        return self.store.limits(uid)
+    @staticmethod
+    def group_of(chat) -> Optional[int]:
+        """chat when it is a group (negative id), else None: what the Store's chat_id gets."""
+        return chat if access.is_group_chat(chat) else None
 
-    def features_of(self, uid) -> Optional[frozenset]:
-        """What ui.Ctx.features gets: None (every feature) for owners, else the allowed codes."""
-        if not isinstance(uid, int) or self.store.is_owner(uid):
+    @staticmethod
+    def chat_of(job: Optional[jq.Job]) -> Any:
+        return job.spec.get("chat_id") if job is not None else None
+
+    def lim(self, uid, chat=None) -> access.Limits:
+        """uid's limits (staff and owners: the env's); chat: where they use the bot."""
+        g = self.group_of(chat)
+        return self.store.limits(uid, g) if g is not None else self.store.limits(uid)
+
+    def features_of(self, uid, chat=None) -> Optional[frozenset]:
+        """What ui.Ctx.features gets: None (every feature) for owners in private, else the allowed
+        codes (in a group: never the private-only ones)."""
+        g = self.group_of(chat)
+        if not isinstance(uid, int):
+            return None
+        if g is not None:
+            return self.store.allowed_features(uid, g)
+        if self.store.is_owner(uid):
             return None
         return self.store.allowed_features(uid)
 
-    def refused_features(self, uid, codes) -> Optional[ui.Html]:
-        """The 'not available to you' notice for the codes uid may not use, or None."""
+    def feature_ok(self, uid, code: str, chat=None) -> bool:
+        g = self.group_of(chat)
+        return self.store.feature_ok(uid, code, g) if g is not None else self.store.feature_ok(uid, code)
+
+    def refused_features(self, uid, codes, chat=None) -> Optional[ui.Html]:
+        """The 'not available to you' notice for the codes uid may not use, or None. In a group a
+        private-only feature gets 'Open me in private for that' instead."""
         if not isinstance(uid, int):
             return None
-        missing = [c for c in access.FEATURE_CODES if c in set(codes) and not self.store.feature_ok(uid, c)]
+        codes = set(codes)
+        if self.group_of(chat) is not None and codes & access.PRIVATE_ONLY:
+            return ui.notice("private_only", bot=self.me_name)
+        missing = [c for c in access.FEATURE_CODES if c in codes and not self.feature_ok(uid, c, chat)]
         return ui.notice("feature_off", features=missing) if missing else None
 
-    def refused_alert(self, uid, codes) -> Optional[str]:
+    def refused_alert(self, uid, codes, chat=None) -> Optional[str]:
         """The same as a plain callback alert, or None."""
         if not isinstance(uid, int):
             return None
-        missing = [c for c in access.FEATURE_CODES if c in set(codes) and not self.store.feature_ok(uid, c)]
+        codes = set(codes)
+        if self.group_of(chat) is not None and codes & access.PRIVATE_ONLY:
+            return ui.PRIVATE_ONLY_ALERT
+        missing = [c for c in access.FEATURE_CODES if c in codes and not self.feature_ok(uid, c, chat)]
         return ui.refusal_alert("feature_off", features=missing) if missing else None
 
-    def addon_limit(self, uid) -> int:
-        return self.lim(uid).addons if isinstance(uid, int) else self.cfg.max_files
+    def addon_limit(self, uid, chat=None) -> int:
+        return self.lim(uid, chat).addons if isinstance(uid, int) else self.cfg.max_files
 
     def free_gb(self) -> int:
         return janitor.free_bytes(self.cfg.jobs_dir) // GB
@@ -386,9 +471,12 @@ class App:
                     if job is None or job.id != job_id or job.spec.get("ipa"):
                         return
                     self.downloads[job_id] = {"got": got, "total": total}
+                    if not self.progress_due(job):
+                        continue  # a group: coalesced, the next poll shows the latest percentage
                     view = self.current_view(job)
                     if view.name == "receiving" and await self.show(job, view):
                         last_pct = pct
+                        self.progress_sent(job)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -429,12 +517,15 @@ class App:
             return None
 
     async def react(self, m: Message, emoji: str) -> None:
+        if access.is_group_chat(m.chat.id):
+            return  # the panel says it; a group's few calls a minute are kept for panels
         await self.quietly(self.bot.set_message_reaction(
             m.chat.id, m.message_id, [ReactionTypeEmoji(emoji=emoji)]))
 
-    async def reply(self, m: Message, text: str) -> None:
-        await self.quietly(self.bot.send_message(
-            m.chat.id, text,
+    async def reply(self, m: Message, text: str, kb: Optional[InlineKeyboardMarkup] = None) -> Any:
+        """Reply to m in its chat and topic; the sent message, or None."""
+        return await self.quietly(self.bot.send_message(
+            m.chat.id, text, reply_markup=kb, message_thread_id=self.topic(m),
             reply_parameters=ReplyParameters(message_id=m.message_id, allow_sending_without_reply=True)))
 
     @staticmethod
@@ -464,17 +555,36 @@ class App:
         s = self.sessions.get(spec.get("user_id"))
         pending = bool(s and any(jid == job.id for jid, _ in s.pending))
         library, presets, default = [], [], None
-        if job.state == jq.STAGING:  # the panel shows them on Home, the library and presets views only
-            library = self.library_shown(spec.get("user_id"))
+        chat = spec.get("chat_id")
+        in_group = access.is_group_chat(chat)
+        if job.state == jq.STAGING and not in_group:  # Home, the library and presets views only;
+            library = self.library_shown(spec.get("user_id"))  # never anything private in a group
             presets, default = self.presets_shown(spec.get("user_id"))
         uid = spec.get("user_id")
-        return ui.Ctx(job_id=job.id, spec=spec, status=status, file_sizes=sizes, limits=self.limits(uid),
-                      features=self.features_of(uid),
+        owner = deliver_private = can_read = None
+        if in_group:
+            owner = (self.store.users.get(uid) or {}).get("name") if isinstance(uid, int) else None
+            deliver_private = self.delivers_private(job)
+            can_read = (self.store.group(chat) or {}).get("can_read")
+        return ui.Ctx(job_id=job.id, spec=spec, status=status, file_sizes=sizes, limits=self.limits(uid, chat),
+                      features=self.features_of(uid, chat),
                       queue_pos=pos, queue_total=total, now=time.time(), pending=pending, library=library,
                       presets=presets, default_preset=default,
                       plist_keys=spec.get("plist_keys"), ent_keys=spec.get("ent_keys"),
                       download=self.downloads.get(job.id),
-                      upload_started=self.upload_started.get(job.id))
+                      upload_started=self.upload_started.get(job.id),
+                      in_group=in_group, owner_name=owner if isinstance(owner, str) else "",
+                      deliver_private=bool(deliver_private), bot_username=self.me_name,
+                      can_read=can_read if isinstance(can_read, bool) else None)
+
+    def delivers_private(self, job: jq.Job) -> bool:
+        """A group job's app goes (or went) to its owner's private chat: what happened once it was
+        sent (spec["delivered"]), else the group's current setting (unknown group: private)."""
+        spec = job.spec
+        if spec.get("delivered") in ("private", "group"):
+            return spec["delivered"] == "private"
+        g = self.store.group(spec.get("chat_id"))
+        return g is None or g.get("deliver") != "group"
 
     def forget_panel(self, job_id: str) -> None:
         self.panels.pop(job_id, None)
@@ -511,6 +621,110 @@ class App:
             return 0.0
         return left
 
+    # ----- the group flood limiter -----
+
+    @staticmethod
+    def limited_chat(method) -> Optional[int]:
+        """The group a call writes into (sends, edits, deletes, reactions), or None."""
+        cid = getattr(method, "chat_id", None)
+        if access.is_group_chat(cid) and type(method).__name__.startswith(LIMITED_METHODS):
+            return cid
+        return None
+
+    async def limit(self, method, call: Callable[[], Awaitable[Any]]) -> Any:
+        """GroupBot's choke point: a call into a group starts no sooner than group_gap s after the
+        previous one there (all jobs, all users). The slot is reserved before waiting, so calls
+        keep their order and a long upload never blocks the next slot. A flood wait holds the chat:
+        it is checked on entry and again every time a waiting call wakes up (a RetryAfter may have
+        come in while it slept), so no call that was already waiting goes out during the wait."""
+        chat = self.limited_chat(method)
+        if chat is None:
+            return await call()
+        doc = isinstance(method, SendDocument)
+        self.check_held(chat, method, doc)
+        now = self.gclock()
+        at = max(now, self.next_slot.get(chat, -math.inf))
+        if len(self.next_slot) > 1000:
+            self.next_slot = {k: v for k, v in self.next_slot.items() if v > now}
+            self.last_start = {k: v for k, v in self.last_start.items() if v + self.group_gap > now}
+            self.ghold = {k: v for k, v in self.ghold.items() if v > now}
+        self.next_slot[chat] = at + self.group_gap
+        while True:
+            # the reserved slot, never sooner than group_gap after the call that really went out
+            # last (a call that woke up late pushes the next one back), and never inside a flood
+            # wait (only the document waits it out; anything else fails at once)
+            self.check_held(chat, method, doc, now)
+            ready = max(at, self.last_start.get(chat, -math.inf) + self.group_gap,
+                        self.ghold.get(chat, -math.inf))
+            if now >= ready:
+                break
+            await self.answer_early()  # a button press waiting for the slot: stop its spinner now
+            await self.gsleep(ready - now)
+            now = self.gclock()
+        self.last_start[chat] = now
+        self.next_slot[chat] = max(self.next_slot[chat], now + self.group_gap)
+        if self.group_calls is not None:
+            self.group_calls.append((now, method))
+        try:
+            return await call()
+        except TelegramRetryAfter as e:
+            self.hold(chat, e.retry_after)
+            try:
+                wait = min(max(float(e.retry_after), 0.0), 3600.0)
+            except (TypeError, ValueError):
+                wait = 1.0
+            end = self.gclock() + wait
+            self.ghold[chat] = max(self.ghold.get(chat, -math.inf), end)
+            self.next_slot[chat] = max(self.next_slot.get(chat, -math.inf), end)
+            raise
+
+    def check_held(self, chat: int, method, doc: bool, now: Optional[float] = None) -> None:
+        """Raise GroupHeld while this group is in a flood wait, except for a document (the patched
+        app), which waits for the end of it instead. Callers hold a user lock: the next render
+        retries."""
+        if doc:
+            return
+        left = self.held(chat)
+        if left <= 0:
+            now = self.gclock() if now is None else now
+            left = self.ghold.get(chat, -math.inf) - now
+        if left > 0:
+            raise GroupHeld(method=method, message="Too Many Requests: held", retry_after=max(1, math.ceil(left)))
+
+    async def answer_early(self, text: Optional[str] = None, alert: bool = False) -> None:
+        """Answer the button press being handled in a group now (CB_ANSWER, set by on_button), once:
+        before a panel edit waits for the group's slot, so Telegram gets the answer in time."""
+        holder = CB_ANSWER.get()
+        if holder is None or holder["done"]:
+            return
+        holder["done"] = True
+        q = holder["q"]
+        if text:
+            await self.quietly(q.answer(text, show_alert=alert))
+        else:
+            await self.quietly(q.answer())
+
+    def slot_free(self, chat_id) -> bool:
+        """A call into this chat would go out now (always true outside groups)."""
+        if not access.is_group_chat(chat_id):
+            return True
+        return self.held(chat_id) <= 0 and self.gclock() >= self.next_slot.get(chat_id, -math.inf)
+
+    def progress_due(self, job: jq.Job) -> bool:
+        """A droppable progress edit (tracker, download %, upload clock) may go out now: always in
+        private; in a group only when its slot is free and group_progress s passed for this job.
+        Dropping is coalescing: the next poll renders the latest state."""
+        chat = job.spec.get("chat_id")
+        if not access.is_group_chat(chat):
+            return True
+        return self.slot_free(chat) and self.gclock() - self.gprogress.get(job.id, -math.inf) >= self.group_progress
+
+    def progress_sent(self, job: jq.Job) -> None:
+        if access.is_group_chat(job.spec.get("chat_id")):
+            if len(self.gprogress) > 10000:
+                self.gprogress.clear()
+            self.gprogress[job.id] = self.gclock()
+
     async def edit_panel(self, chat_id, mid: int, text: str,
                          kb: Optional[InlineKeyboardMarkup]) -> str:
         """'ok', 'gone' (send a new panel) or 'error' (leave it; the next render retries)."""
@@ -518,7 +732,8 @@ class App:
             await self.bot.edit_message_text(text=text, chat_id=chat_id, message_id=mid, reply_markup=kb)
             return "ok"
         except TelegramRetryAfter as e:
-            self.hold(chat_id, e.retry_after)
+            if not isinstance(e, GroupHeld):
+                self.hold(chat_id, e.retry_after)
             return "error"  # never sleep while holding a user lock
         except TelegramBadRequest as e:
             low = (e.message or "").lower()
@@ -532,13 +747,38 @@ class App:
             log.warning("panel edit failed: %s", type(e).__name__)
             return "error"
 
+    @staticmethod
+    def thread_of(job: jq.Job) -> Optional[int]:
+        """The forum topic a group job lives in (spec["thread_id"]), or None."""
+        t = job.spec.get("thread_id")
+        return t if isinstance(t, int) and not isinstance(t, bool) and t > 0 else None
+
+    @staticmethod
+    def topic(m: Message) -> Optional[int]:
+        """The forum topic m was written in (None outside forum topics: a plain reply thread's id
+        must not be sent back)."""
+        t = m.message_thread_id
+        return t if m.is_topic_message and isinstance(t, int) and t > 0 else None
+
+    def group_reply(self, job: jq.Job) -> Optional[ReplyParameters]:
+        """A new group panel answers the user's .ipa message (spec["reply_to"])."""
+        r = job.spec.get("reply_to")
+        if access.is_group_chat(job.spec.get("chat_id")) and isinstance(r, int) and not isinstance(r, bool) and r > 0:
+            return ReplyParameters(message_id=r, allow_sending_without_reply=True)
+        return None
+
     async def put(self, job: jq.Job, text: str, kb: Optional[InlineKeyboardMarkup],
-                  bump: bool = False) -> bool:
+                  bump: bool = False, force: bool = False) -> bool:
         """Show text on the job's panel: edit it in place, or (bump/gone) post a new one.
 
-        Returns False when nothing was shown (the caller may retry later).
+        In a group a bump edits in place (a delete and a send cost two of the group's few calls a
+        minute) unless force (/start, /status there). Returns False when nothing was shown (the
+        caller may retry later).
         """
         chat = job.spec.get("chat_id")
+        group = access.is_group_chat(chat)
+        if group and bump and not force:
+            bump = False
         mid = self.panel_id(job)
         if mid is not None and not bump:
             result = await self.edit_panel(chat, mid, text, kb)
@@ -549,9 +789,14 @@ class App:
         elif mid is not None:
             await self.quietly(self.bot.delete_message(chat, mid))
         try:
-            m = await self.bot.send_message(chat, text, reply_markup=kb)
+            if group:
+                m = await self.bot.send_message(chat, text, reply_markup=kb, message_thread_id=self.thread_of(job),
+                                                reply_parameters=self.group_reply(job))
+            else:
+                m = await self.bot.send_message(chat, text, reply_markup=kb)
         except TelegramRetryAfter as e:
-            self.hold(chat, e.retry_after)
+            if not isinstance(e, GroupHeld):
+                self.hold(chat, e.retry_after)
             return False
         except Exception as e:
             log.warning("panel send failed: %s", type(e).__name__)
@@ -560,7 +805,7 @@ class App:
         self.edited[job.id] = time.monotonic()
         return True
 
-    async def show(self, job: jq.Job, view: ui.View, bump: bool = False) -> bool:
+    async def show(self, job: jq.Job, view: ui.View, bump: bool = False, force: bool = False) -> bool:
         """Render a view onto the job's panel. Returns False when nothing was shown."""
         if job.state == jq.STAGING and view.name in STAGING_PAGES:
             self.session(job.spec.get("user_id")).view = view.name
@@ -573,7 +818,7 @@ class App:
         except Exception:
             log.exception("render failed for view %s", view.name)
             return False
-        shown = await self.put(job, text, kb, bump=bump)
+        shown = await self.put(job, text, kb, bump=bump, force=force)
         if shown and (view.notice is not None or view.error is not None):
             self.noticed[job.id] = time.monotonic()
         elif shown:
@@ -603,11 +848,11 @@ class App:
         return ui.View(name, notice=notice)
 
     async def notify(self, m: Message, note: ui.Html, fallback: Optional[str] = None) -> None:
-        """Show a notice on the user's panel, or reply to m when there is none."""
+        """Show a notice on the user's panel in this chat, or reply to m when there is none."""
         uid = m.from_user.id
         async with self.lock(uid):
             job = self.user_job(uid)
-            if job is not None:
+            if job is not None and self.chat_of(job) == m.chat.id:
                 await self.show(job, self.current_view(job, note))
                 return
         await self.reply(m, fallback if fallback is not None else note)
@@ -635,23 +880,42 @@ class App:
         dp.message.register(self.on_document, private, F.document)
         dp.message.register(self.on_photo, private, F.photo)
         dp.message.register(self.on_text, private, F.text)
+        # Groups (only reached when the gate let the update through: groups on, group allowed).
+        # Command() checks an @mention: a command for another bot is not ours.
+        group = F.chat.type.in_(GROUP_TYPES)
+        dp.message.register(self.group_text, group, F.text, self.is_multi_command)  # '/cancel /x' never cancels
+        dp.message.register(self.group_start, group, CommandStart(ignore_case=True))
+        dp.message.register(self.group_start, group, Command("help", ignore_case=True))
+        dp.message.register(self.cmd_status, group, Command("status", ignore_case=True))
+        dp.message.register(self.cmd_cancel, group, Command("cancel", ignore_case=True))
+        dp.message.register(self.group_go, group, Command("go", ignore_case=True))
+        dp.message.register(self.group_private_only, group, Command("library", ignore_case=True))
+        dp.message.register(self.on_document, group, F.document)
+        dp.message.register(self.on_photo, group, F.photo)
+        dp.message.register(self.group_text, group, F.text)
         dp.callback_query.register(self.on_button)
 
     async def gate(self, handler: Callable[[TelegramObject, dict], Awaitable[Any]],
                    event: TelegramObject, data: dict) -> Any:
         """Who may use the bot, decided before any handler (so before any download).
 
-        Private chats only. Owners always pass; banned users are dropped silently; /admin and the
+        Private chats: owners always pass; banned users are dropped silently; /admin and the
         panel's buttons pass for staff only. Everyone else gets access.Store.access(): ok passes,
-        the rest are refused here (see refuse).
+        the rest are refused here (see refuse). Groups and supergroups: group_gate. Anything else
+        (channels) is ignored.
         """
         user = data.get("event_from_user")
         chat = data.get("event_chat")
+        if isinstance(event, Update) and event.my_chat_member is not None:
+            await self.on_my_chat_member(event.my_chat_member)
+            return None
         if user is None:
             return None
+        if chat is not None and chat.type in GROUP_TYPES:
+            return await self.group_gate(handler, event, data, user, chat)
         if chat is None or chat.type != "private":
             log.info("ignored update from a non-private chat")
-            return None  # the bot works in private chats only
+            return None
         uid = user.id
         try:
             self.store.seen(uid, user.first_name, user.username)
@@ -741,12 +1005,348 @@ class App:
         body, kb = self.admin.deny_message(uid, decision)
         await self.quietly(self.bot.send_message(m.chat.id, body, reply_markup=kb))
 
-    async def bump_user_panel(self, uid: int) -> bool:
+    # ----- groups: the gate -----
+
+    async def group_gate(self, handler: Callable[[TelegramObject, dict], Awaitable[Any]],
+                         event: TelegramObject, data: dict, user, chat) -> Any:
+        """An update from a group or supergroup. With groups off (the default) it is ignored as
+        before: no handler, no call, nothing stored. Otherwise only a real user (not an anonymous
+        admin, a channel, an automatic forward or a bot) writing in an allowed, unpaused group
+        whom Store.group_access admits reaches a handler. Refusals are silent except the user's
+        own /start (one short reason), the rights notice, and alerts for buttons."""
+        if not self.store.groups_enabled():
+            log.info("ignored update from a non-private chat")
+            return None
+        m = event.message if isinstance(event, Update) else None
+        q = event.callback_query if isinstance(event, Update) else None
+        if m is None and q is None:
+            return None
+        cid = chat.id
+        if m is not None and (m.migrate_to_chat_id or m.migrate_from_chat_id):
+            await self.migrate(m)
+            return None
+        g = self.store.group(cid)
+        if m is not None and (m.sender_chat is not None or m.is_automatic_forward):
+            # A channel post, an automatic forward, or an admin writing as the group itself.
+            if (m.sender_chat is not None and m.sender_chat.id == cid and g is not None and not g["paused"]
+                    and await self.addressed(m)):
+                await self.anon_notice(m)
+            return None
+        if user.is_bot:
+            return None
+        uid = user.id
+        if m is not None and not await self.relevant(m):
+            return None  # chatter (the bot sees it all when it is an admin): not for us
+        if self.admin.is_admin_update(m, q):
+            return None  # the control panel lives in private chats only
+        if g is None:
+            # Not allowed: silent, except that staff who may allow it get the Allow message.
+            if m is not None and self.store.perm(uid, "settings") and await self.is_group_start(m):
+                await self.offer_group(uid, chat)
+            return None
+        decision = self.store.group_access(uid, cid)
+        if decision == access.BANNED:
+            await self.group_refuse(uid, decision, user, m, q)  # nothing at all (an empty answer)
+            return None
+        if q is not None and self.admin.is_access_cb(q):
+            await self.group_access_button(q, uid, decision)
+            return None
+        if decision == access.OK:
+            await self.group_seen(uid, user, m, q)
+            if uid not in self.admitted:
+                if len(self.admitted) > 20000:
+                    self.admitted.clear()
+                self.admitted.add(uid)
+            return await handler(event, data)
+        await self.group_refuse(uid, decision, user, m, q)
+        return None
+
+    async def group_seen(self, uid: int, user, m: Optional[Message], q: Optional[CallbackQuery]) -> None:
+        """Keep an admitted group user's registry entry fresh (their name on their panel). Only
+        someone already known, a button press, or a message meant for the bot (an .ipa, one of its
+        group commands, a reply to it) is registered: group chatter that the bot sees as an admin
+        must not fill the registry. Group activity never clears 'blocked': only a private update
+        shows that the user can be messaged again."""
+        if not (uid in self.store.users or q is not None or (m is not None and await self.for_bot(m))):
+            return
+        try:
+            self.store.seen(uid, user.first_name, user.username, keep_blocked=True)
+        except Exception as e:
+            log.error("user registry update failed: %s", type(e).__name__)
+
+    async def for_bot(self, m: Message) -> bool:
+        """An .ipa, one of the bot's group commands, or a reply to the bot."""
+        if m.document is not None and (m.document.file_name or "").lower().endswith(".ipa"):
+            return True
+        return self.replies_to_bot(m) or await self.command_name(m) in GROUP_COMMANDS
+
+    def replies_to_bot(self, m: Message) -> bool:
+        r = m.reply_to_message
+        return r is not None and r.from_user is not None and r.from_user.id == self.bot.id
+
+    async def relevant(self, m: Message) -> bool:
+        """A group message that may concern the bot: a file, a photo, a command, or a reply to one
+        of the bot's messages. Anything else is chatter and never reaches a handler."""
+        if m.document is not None or m.photo:
+            return True
+        text = m.text or ""
+        if text.lstrip().startswith("/"):
+            return True
+        return text != "" and self.replies_to_bot(m)
+
+    async def addressed(self, m: Message) -> bool:
+        """A message clearly meant for the bot: an .ipa, or a command (bare or @this bot)."""
+        if m.document is not None and (m.document.file_name or "").lower().endswith(".ipa"):
+            return True
+        return await self.command_name(m) is not None
+
+    async def command_name(self, m: Message) -> Optional[str]:
+        """The command m starts with ('/name' or '/name@thisbot', lower case), or None (no command,
+        or one for another bot)."""
+        text = (m.text or "").strip()
+        if not text.startswith("/"):
+            return None
+        head = text.split(maxsplit=1)[0][1:]
+        name, _, mention = head.partition("@")
+        if mention:
+            names = {n.lower() for n in await self.bot_usernames()}
+            if mention.lower() not in names:
+                return None
+        return name.lower() or None
+
+    async def is_group_start(self, m: Message) -> bool:
+        return await self.command_name(m) in GROUP_STARTS
+
+    async def anon_notice(self, m: Message) -> None:
+        """'Turn off Remain anonymous to use me here', at most once per ANON_NOTICE_EVERY per group."""
+        now = time.monotonic()
+        cid = m.chat.id
+        if now - self.anon_noticed.get(cid, -math.inf) < ANON_NOTICE_EVERY:
+            return
+        if len(self.anon_noticed) > 1000:
+            self.anon_noticed.clear()
+        self.anon_noticed[cid] = now
+        log.info("anonymous admin in group %s told to write as themselves", cid)
+        await self.reply(m, ui.ANON_ADMIN_HTML)
+
+    async def offer_group(self, uid: int, chat) -> None:
+        """Staff (perm settings) sent /start in a group that isn't allowed: note it as pending and
+        send them the Allow / Ignore message in private (at most once a minute per group)."""
+        now = time.monotonic()
+        key = ("offer", chat.id)
+        if now - self.anon_noticed.get(key, -math.inf) < 60:
+            return
+        self.anon_noticed[key] = now
+        async with self.store.lock:
+            self.store.add_pending_group(uid, chat.id, chat.title or "")
+        await self.admin.send_group_added(uid, chat.id, chat.title or "")
+
+    def group_alert(self, decision: str) -> str:
+        return admin_ui.group_denial_alert(decision, self.store.settings)
+
+    async def group_refuse(self, uid: int, decision: str, user, m: Optional[Message],
+                           q: Optional[CallbackQuery]) -> None:
+        """A refused group update. A button gets an alert; a message gets nothing, except the
+        user's own /start (one short reason, at most once per DENY_REPLY_EVERY unless it is the
+        rights notice) and an .ipa while the rights notice is pending (once per DENY_REPLY_EVERY).
+        Banned people get nothing at all."""
+        self.log_refusal(uid, decision)
+        if decision == access.BANNED:
+            if q is not None:
+                await self.quietly(q.answer())
+            return
+        if q is not None:
+            await self.quietly(q.answer(self.group_alert(decision), show_alert=True))
+            return
+        if m is None:
+            return
+        is_start = await self.is_group_start(m)
+        is_ipa = m.document is not None and (m.document.file_name or "").lower().endswith(".ipa")
+        if not (is_start or (decision == access.TERMS and is_ipa)):
+            return
+        now = time.monotonic()
+        key = (m.chat.id, uid)
+        if not (is_start and decision == access.TERMS) and now - self.denied_reply.get(key, -math.inf) < DENY_REPLY_EVERY:
+            return
+        if len(self.denied_reply) > 10000:
+            self.denied_reply.clear()
+        self.denied_reply[key] = now
+        text, kb = admin_ui.group_denial(decision, self.store.settings, uid=uid, name=user.first_name,
+                                         bot_username=self.me_name)
+        sent = await self.reply(m, text, kb)
+        if decision == access.TERMS and isinstance(sent, Message):
+            # the rights notice: someone else pressing its button is told whose it is
+            if len(self.terms_msgs) >= TERMS_MSGS_MAX:
+                self.terms_msgs.pop(next(iter(self.terms_msgs)))
+            self.terms_msgs[(m.chat.id, sent.message_id)] = (uid, user.first_name)
+
+    async def group_access_button(self, q: CallbackQuery, uid: int, decision: str) -> None:
+        """✅ I agree on a group rights notice ('acc:ok:<uid>': only that user may accept it); any
+        other gate button pressed in a group just gets an alert. The presser's own decision comes
+        first (the gate already gave banned people an empty answer). A button naming someone else
+        never looks that id up: only a rights notice the bot sent to them here shows their name
+        (kept from when it was sent), anything else gets a fixed alert."""
+        verb = admin_ui.parse_gate(q.data)
+        target = admin_ui.gate_uid(q.data)
+        msg = q.message
+        if decision not in (access.OK, access.TERMS):
+            await self.quietly(q.answer(self.group_alert(decision), show_alert=True))
+            return
+        if verb != "ok" or target != uid:
+            if decision == access.TERMS:
+                alert = admin_ui.denial_alert(access.TERMS)
+            elif not target or target == uid:
+                alert = admin_ui.TERMS_OK_ALERT
+            else:
+                sent_to = (self.terms_msgs.get((msg.chat.id, msg.message_id))
+                           if isinstance(msg, Message) else None)
+                alert = (ui.owner_only_alert(sent_to[1]) if sent_to is not None and sent_to[0] == target
+                         else NOT_YOURS_ALERT)
+            await self.quietly(q.answer(alert, show_alert=True))
+            return
+        if decision == access.TERMS:
+            async with self.store.lock:
+                self.store.accept_terms(uid)
+            log.info("rights notice accepted in a group by user id %s", uid)
+        # answered before the edit: the edit may wait behind this group's flood limiter, and this
+        # path runs from group_gate, outside on_button (no CB_ANSWER), so nothing answers it early
+        await self.quietly(q.answer(admin_ui.TERMS_OK_ALERT, show_alert=True))
+        if isinstance(msg, Message):
+            self.terms_msgs.pop((msg.chat.id, msg.message_id), None)
+            await self.quietly(self.bot.edit_message_reply_markup(chat_id=msg.chat.id, message_id=msg.message_id,
+                                                                  reply_markup=None))
+
+    async def on_my_chat_member(self, u: ChatMemberUpdated) -> None:
+        """The bot was added to, removed from, promoted or demoted in a group. Added by staff who
+        may allow groups: noted as pending and they get Allow / Ignore in private. Added by anyone
+        else to a group that isn't allowed: the bot leaves when leave_unknown is on. Removed: an
+        allowed group is marked gone. Promoted/demoted: can_read is updated.
+
+        Upgrading a basic group to a supergroup gives it a new id, and this update for the new id
+        may be handled before the migrate service message: the bot showing up in an unknown
+        supergroup waits migrate_wait s and looks again before leaving or noting it."""
+        chat = u.chat
+        if chat.type not in GROUP_TYPES:
+            return  # a private chat blocked or unblocked the bot: nothing to do
+        if not self.store.groups_enabled():
+            log.info("ignored update from a non-private chat")
+            return
+        cid = chat.id
+        new, old = admin.member_status(u.new_chat_member), admin.member_status(u.old_chat_member)
+        inside = ("member", "administrator", "creator", "restricted")
+        actor = u.from_user.id if u.from_user is not None and not u.from_user.is_bot else 0
+        async with self.store.lock:  # ordered with migrate() moving an entry to its new id
+            g = self.store.group(cid)
+        if new not in inside:
+            self.joined_read.pop(cid, None)
+            if g is not None:
+                async with self.store.lock:
+                    self.store.set_group_gone(cid, True)
+            log.info("bot left or was removed from group %s", cid)
+            return
+        joined = old not in inside
+        if g is None and joined and chat.type == "supergroup" and self.migrate_wait > 0:
+            await asyncio.sleep(self.migrate_wait)  # maybe an allowed group being upgraded
+            async with self.store.lock:
+                g = self.store.group(cid)
+        if g is not None:
+            can_read = await self.read_state(new, joined)
+            async with self.store.lock:
+                if self.store.group(cid) is None:
+                    return  # removed meanwhile
+                if self.store.group(cid).get("gone"):
+                    self.store.set_group_gone(cid, False)
+                self.store.set_group_can_read(cid, can_read)
+            return
+        if not joined:
+            return  # promoted or demoted in a group that isn't allowed
+        if actor and self.store.perm(actor, "settings"):
+            if len(self.joined_read) > 100:
+                self.joined_read.pop(next(iter(self.joined_read)))
+            self.joined_read[cid] = await self.privacy_off()  # for can_read once it is allowed
+            async with self.store.lock:
+                self.store.add_pending_group(actor, cid, chat.title or "")
+            log.info("added to group %s by staff user id %s: waiting to be allowed", cid, actor)
+            await self.admin.send_group_added(actor, cid, chat.title or "")
+            return
+        if self.store.settings["groups"]["leave_unknown"]:
+            log.info("left group %s: added by someone who can't allow groups", cid)
+            await self.quietly(self.bot.leave_chat(cid))
+
+    async def privacy_off(self) -> Optional[bool]:
+        """BotFather privacy mode is off now (a fresh getMe; None when it failed). It only applies
+        to groups the bot joins from now on: a group keeps the mode it had when the bot was added."""
+        me = await self.quietly(self.bot.get_me())
+        if me is None:
+            return None
+        return bool(getattr(me, "can_read_all_group_messages", False))
+
+    async def read_state(self, status: str, joined: bool) -> Optional[bool]:
+        """can_read for the bot's status in a group: an admin sees everything; a member that has
+        just joined sees everything when privacy mode is off now; otherwise unknown (None: the
+        panel and /start show the hint), because getMe tells today's setting, not the one the
+        group got when the bot was added."""
+        if status in ("administrator", "creator"):
+            return True
+        if joined:
+            return await self.privacy_off()
+        return None
+
+    async def check_group_read(self, cid: int) -> None:
+        """Best effort: record whether the bot sees every message in an allowed group (on Allow).
+        A plain member: what privacy mode was when it joined (noted then), else unknown."""
+        cm = await self.quietly(self.bot.get_chat_member(cid, self.bot.id))
+        if cm is None:
+            return
+        status = admin.member_status(cm)
+        can_read = True if status in ("administrator", "creator") else self.joined_read.get(cid)
+        async with self.store.lock:
+            self.store.set_group_can_read(cid, can_read)
+
+    async def migrate(self, m: Message) -> None:
+        """A group became a supergroup (a new chat id): move its entry and its jobs to the new id.
+        Both service messages (in the old and in the new chat) arrive; the second changes nothing.
+        Panels are posted again in the new chat (message ids do not carry over)."""
+        if m.migrate_to_chat_id:
+            old, new = m.chat.id, m.migrate_to_chat_id
+        else:
+            old, new = m.migrate_from_chat_id, m.chat.id
+        if not (access.valid_group_id(old) and access.valid_group_id(new)) or old == new:
+            return
+        async with self.store.lock:
+            moved = self.store.migrate_group(old, new)
+        n = 0
+        for job in jq.all_jobs(self.cfg.jobs_dir):
+            if job.spec.get("chat_id") != old:
+                continue
+            uid = job.spec.get("user_id")
+            async with self.lock(uid):
+                cur = jq.load(self.cfg.jobs_dir, job.id)
+                if cur is None or cur.spec.get("chat_id") != old:
+                    continue
+                cur.spec["chat_id"] = new
+                for k in ("panel", "reply_to", "thread_id"):
+                    cur.spec.pop(k, None)
+                self.panels.pop(cur.id, None)
+                try:
+                    cur.save_spec()
+                    n += 1
+                except OSError as e:
+                    log.warning("could not move a job to the new group id: %s", type(e).__name__)
+        for d in (self.hold_until, self.next_slot, self.last_start, self.ghold):
+            if old in d:
+                d[new] = d.pop(old)
+        if moved or n:
+            log.info("group %s became %s: entry moved=%s, %d job(s) moved", old, new, moved, n)
+
+    async def bump_user_panel(self, uid: int, chat=None, force: bool = False) -> bool:
+        """Re-post the user's panel at the bottom of this chat (default: their private chat); a
+        panel in another chat is left alone."""
         async with self.lock(uid):
             job = self.user_job(uid)
-            if job is None:
+            if job is None or self.chat_of(job) != (uid if chat is None else chat):
                 return False
-            await self.show(job, self.current_view(job), bump=True)
+            await self.show(job, self.current_view(job), bump=True, force=force)
             return True
 
     def welcome(self, uid: int) -> str:
@@ -770,27 +1370,114 @@ class App:
         await self.bump_user_panel(m.from_user.id)
 
     async def cmd_status(self, m: Message) -> None:
-        uid = m.from_user.id
-        if await self.bump_user_panel(uid):
+        uid, chat = m.from_user.id, m.chat.id
+        if await self.bump_user_panel(uid, chat, force=True):
+            return
+        if self.user_job(uid) is not None:  # their panel is in another chat
+            await self.reply(m, ui.notice("setup_elsewhere"))
             return
         n = len(jq.active_jobs(self.cfg.jobs_dir))
-        await self.quietly(m.answer(ui.status_idle(n, self.lim(uid).queue, self.free_gb())))
+        text = ui.status_idle(n, self.lim(uid, chat).queue, self.free_gb())
+        if access.is_group_chat(chat):
+            await self.reply(m, text)
+        else:
+            await self.quietly(m.answer(text))
 
     async def cmd_cancel(self, m: Message) -> None:
-        uid = m.from_user.id
+        """Stop the user's job. In a group only a job of that group; in private any of theirs."""
+        uid, chat = m.from_user.id, m.chat.id
+        group = access.is_group_chat(chat)
+        elsewhere = False
         async with self.lock(uid):
             s = self.session(uid)
-            s.awaiting = None
             job = self.staging_job(uid)
-            if job is not None:
+            if job is not None and (not group or self.chat_of(job) == chat):
+                s.awaiting = None
                 await self.discard(job, s)
                 return
+            elsewhere = job is not None
             job = self.user_active_job(uid)
-            if job is not None:
+            if job is not None and (not group or self.chat_of(job) == chat):
+                if not elsewhere:
+                    s.awaiting = None
                 job.request_cancel()
                 await self.show(job, ui.View("cancelling"))
                 return
-        await self.quietly(m.answer(ui.NOTHING_TO_CANCEL))
+            elsewhere = elsewhere or job is not None
+        if group:
+            await self.reply(m, ui.notice("setup_elsewhere") if elsewhere else ui.NOTHING_TO_CANCEL)
+        else:
+            await self.quietly(m.answer(ui.NOTHING_TO_CANCEL))
+
+    # ----- group commands and text -----
+
+    async def group_start(self, m: Message) -> None:
+        """/start or /help in an allowed group: the short group welcome (plus, for staff who can
+        change it, a hint when the bot can't see every message), then the user's panel if it is here."""
+        uid, chat = m.from_user.id, m.chat.id
+        await self.bot_usernames()
+        g = self.store.group(chat) or {}
+        st = self.store.settings
+        maint = (st["maintenance"]["text"] or "") if st["maintenance"]["on"] else None
+        staff = self.store.is_staff(uid)
+        text = ui.group_welcome(self.limits(uid, chat), tier=None if staff else self.lim(uid, chat),
+                                jobs_today=None if staff else self.store.jobs_today(uid),
+                                features=self.features_of(uid, chat), deliver_private=g.get("deliver") != "group",
+                                bot_username=self.me_name, maintenance=maint,
+                                can_read=g.get("can_read") if isinstance(g.get("can_read"), bool) else None)
+        if self.store.perm(uid, "settings") and g.get("can_read") is not True:
+            text = f"{text}\n\n{ui.cant_read_html(self.me_name)}"
+        await self.reply(m, text)
+        await self.bump_user_panel(uid, chat, force=True)
+
+    async def group_go(self, m: Message) -> None:
+        """/go in a group: start the user's setup made in this group."""
+        uid, chat = m.from_user.id, m.chat.id
+        alert = None
+        async with self.lock(uid):
+            s = self.session(uid)
+            job = self.staging_job(uid)
+            if job is not None and self.chat_of(job) == chat:
+                alert, _ = await self.start_job(s, job)
+                if alert != ui.ALREADY_BUSY:
+                    return  # queued, or the panel says why not
+            other = self.user_job(uid)
+        if alert is None:
+            alert = ui.notice("setup_elsewhere") if other is not None else ui.SEND_IPA_FIRST
+        await self.reply(m, alert)
+
+    async def group_private_only(self, m: Message) -> None:
+        """/library (and any other private-only path) in a group: 'Open me in private for that'."""
+        await self.bot_usernames()
+        await self.reply(m, ui.notice("private_only", bot=self.me_name))
+
+    async def group_text(self, m: Message) -> None:
+        """Text in a group counts only as the answer to the user's own open value prompt: a reply
+        to their panel (the prompt message) by them. A command message (reply commands) is
+        private-only: refused when it is plainly meant as one (a reply to an .ipa, or the user
+        has a setup here). Anything else is ignored."""
+        uid, chat = m.from_user.id, m.chat.id
+        text = m.text or ""
+        r = m.reply_to_message
+        reaction = None
+        async with self.lock(uid):
+            s = self.session(uid)
+            job = self.staging_job(uid)
+            here = job is not None and self.chat_of(job) == chat
+            aw = s.awaiting
+            if (here and r is not None and r.from_user is not None and r.from_user.id == self.bot.id
+                    and r.message_id == self.panel_id(job) and aw and aw[0] == job.id
+                    and aw[1] in opt.VALUE_CODES):
+                reaction = await self.answer_value(s, job, aw, text)
+        if reaction is not None:
+            return
+        if not text.lstrip().startswith("/"):
+            return
+        names = cmds.tokenize(text, await self.bot_usernames())
+        replied_ipa = (r is not None and r.document is not None
+                       and (r.document.file_name or "").lower().endswith(".ipa"))
+        if names is not None and (here or replied_ipa):
+            await self.notify(m, ui.notice("private_only", bot=self.me_name))
 
     async def discard(self, job: jq.Job, s: Session) -> None:
         """Delete a staging job; its panel becomes the 'Cancelled' receipt. Caller holds the lock."""
@@ -822,6 +1509,7 @@ class App:
 
     async def on_document(self, m: Message) -> None:
         uid, doc = m.from_user.id, m.document
+        chat = m.chat.id
         name = doc.file_name or "file"
         low = name.lower()
         safe = self.safe_name(name)
@@ -829,17 +1517,32 @@ class App:
         if low.endswith(".ipa"):
             await self.receive_ipa(m, doc.file_id, safe, size, ui.display_file_name(name))
             return
+        src = m.reply_to_message.document if m.reply_to_message is not None else None
+        reply_start = (src is not None and (src.file_name or "").lower().endswith(".ipa")
+                       and low.endswith(ADDON_EXTS))
+        if access.is_group_chat(chat):
+            # In a group only the user's own setup there takes files (or a reply to an .ipa starts
+            # one); anyone else's files, and files of a kind the bot doesn't take, are ignored.
+            async with self.lock(uid):
+                job = self.staging_job(uid)
+                here = job is not None and self.chat_of(job) == chat
+            if not here and not reply_start:
+                return
+            kind = self.upload_kind(uid, low)
+            if kind is None:
+                return
+            r = m.reply_to_message
+            if kind == "icon" and not (here and r is not None and r.message_id == self.panel_id(job)):
+                return  # an image is the icon only as their reply to the icon prompt
         kind = self.upload_kind(uid, low)
         if kind is not None:
             # A kind this user may not add is refused before anything is fetched (the replied .ipa too).
-            note = self.refused_features(uid, access.features_of_kind(kind))
+            note = self.refused_features(uid, access.features_of_kind(kind), chat)
             if note is not None:
                 await self.react(m, "👎")
                 await self.notify(m, note)
                 return
-        src = m.reply_to_message.document if m.reply_to_message is not None else None
-        if (src is not None and (src.file_name or "").lower().endswith(".ipa")
-                and low.endswith(ADDON_EXTS)):
+        if reply_start:
             # Reply to start: a tweak sent as a reply to an .ipa in this chat. A staging job keeps
             # the user's work (the add-on goes to it); otherwise the replied .ipa starts a job first.
             src_name = src.file_name or "app.ipa"
@@ -855,14 +1558,23 @@ class App:
         await self.receive_addon(m, kind, doc.file_id, safe, size)
 
     async def on_photo(self, m: Message) -> None:
-        """A photo is the new icon, but only after the Icon button asked for one."""
-        uid = m.from_user.id
+        """A photo is the new icon, but only after the Icon button asked for one (in a group: only
+        as a reply by that user to their own icon prompt; any other photo there is ignored)."""
+        uid, chat = m.from_user.id, m.chat.id
         s = self.session(uid)
-        if not (s.awaiting and s.awaiting[0] == s.job_id and s.awaiting[1] == "k"):
+        if access.is_group_chat(chat):
+            r = m.reply_to_message
+            async with self.lock(uid):
+                job = self.staging_job(uid)
+                ok = (job is not None and self.chat_of(job) == chat and s.awaiting == (job.id, "k")
+                      and r is not None and r.message_id == self.panel_id(job))
+            if not ok:
+                return
+        elif not (s.awaiting and s.awaiting[0] == s.job_id and s.awaiting[1] == "k"):
             await self.react(m, "👎")
             await self.notify(m, ui.notice("icon_hint"), ui.refused_reply("photo.jpg"))
             return
-        note = self.refused_features(uid, ("icon",))
+        note = self.refused_features(uid, ("icon",), chat)
         if note is not None:
             await self.react(m, "👎")
             await self.notify(m, note)
@@ -870,9 +1582,9 @@ class App:
         photo = m.photo[-1]
         await self.receive_addon(m, "icon", photo.file_id, "photo.jpg", photo.file_size or 0)
 
-    def too_big(self, kind: str, size: int, uid=None) -> Optional[int]:
+    def too_big(self, kind: str, size: int, uid=None, chat=None) -> Optional[int]:
         """The limit size is over (uid's own upload limit; staff and owners: the env's), or None."""
-        upload = self.lim(uid).upload if isinstance(uid, int) else self.cfg.max_upload
+        upload = self.lim(uid, chat).upload if isinstance(uid, int) else self.cfg.max_upload
         limit = plistcheck.MAX_PLIST_BYTES if kind in ("plist", "entitlements") else min(upload, self.cfg.max_upload)
         return limit if size > limit else None
 
@@ -888,12 +1600,18 @@ class App:
         Returns (job id, created) when the user has a staging job with its .ipa (created: this
         call made it) or a kept staging job (created False); None otherwise.
         """
-        uid = m.from_user.id
+        uid, chat = m.from_user.id, m.chat.id
         if keep_staging:
             kept = self.staging_job(uid)
-            if kept is not None:
+            if kept is not None and self.chat_of(kept) == chat:
                 return kept.id, False  # the replied .ipa is not needed: the add-on goes to the current job
-        limit = self.too_big("files", size, uid)
+        other = self.staging_job(uid)
+        if other is not None and self.chat_of(other) != chat:
+            # One setup per user across chats: theirs is elsewhere. Nothing replaced, nothing fetched.
+            await self.react(m, "👎")
+            await self.reply(m, ui.notice("setup_elsewhere"))
+            return None
+        limit = self.too_big("files", size, uid, chat)
         if limit is not None:
             await self.notify(m, ui.notice("too_big", name=safe, size=size, limit=limit))
             return None
@@ -903,13 +1621,17 @@ class App:
         async with self.lock(uid):
             busy = self.user_active_job(uid) is not None
             if not busy:
-                kept = self.staging_job(uid) if keep_staging else None
+                other = self.staging_job(uid)
+                if other is not None and self.chat_of(other) != chat:  # opened meanwhile, elsewhere
+                    await self.reply(m, ui.notice("setup_elsewhere"))
+                    return None
+                kept = other if keep_staging else None
                 if kept is not None:
                     return kept.id, False
-                if self.staging_full(uid):
+                if self.staging_full(uid, chat):
                     # A non-staff user at their 'apps at a time' limit: a new .ipa does not replace
                     # the job they are setting up (they discard it first). Nothing is fetched.
-                    note = ui.notice("staging_limit", n=self.lim(uid).staging)
+                    note = ui.notice("staging_limit", n=self.lim(uid, chat).staging)
                     job = self.staging_job(uid)
                     if job is not None:
                         await self.show(job, self.current_view(job, note))
@@ -917,7 +1639,10 @@ class App:
                         await self.reply(m, note)
                     await self.react(m, "👎")
                     return None
-                job = await self.open_job(uid, m.chat.id, file_id, shown or safe, size)
+                group = access.is_group_chat(chat)
+                job = await self.open_job(uid, chat, file_id, shown or safe, size,
+                                          thread_id=self.topic(m) if group else None,
+                                          reply_to=m.message_id if group else None)
         if busy:
             await self.reply(m, ui.ALREADY_BUSY)
             return None
@@ -926,14 +1651,14 @@ class App:
         await self.react(m, "👌" if ok else "👎")
         return (job.id, True) if ok else None
 
-    def staging_full(self, uid: int) -> bool:
+    def staging_full(self, uid: int, chat=None) -> bool:
         """A non-staff user's unfinished jobs (the one being set up, queued and running) are at
         their 'apps at a time' limit (staff: no limit). Caller holds the lock.
 
         The session model keeps one job per user (a queued or running job blocks a new one, and
         a user has one staging job), so a limit above 1 behaves as 1: clamped here, or a second
         .ipa would silently replace the setup being made instead of being refused."""
-        lim = self.lim(uid).staging
+        lim = self.lim(uid, chat).staging
         if lim <= 0:
             return False
         lim = 1
@@ -942,18 +1667,27 @@ class App:
         return n >= lim
 
     async def open_job(self, uid: int, chat_id, ipa_file_id: str, ipa_name: str, size: int,
-                       options: Optional[dict] = None, touched: Optional[list] = None) -> jq.Job:
+                       options: Optional[dict] = None, touched: Optional[list] = None,
+                       thread_id: Optional[int] = None, reply_to: Optional[int] = None) -> jq.Job:
         """Replace the user's staging job with a new one waiting for its .ipa. Caller holds the lock.
 
         The .ipa's Telegram file id is kept in spec["sources"] (for Patch again), never logged.
+        In a group: thread_id is the forum topic every message of the job goes to, reply_to the
+        user's .ipa message (the panel and a delivery in the group answer it).
         """
         s = self.session(uid)
         old = self.staging_job(uid)
         if old is not None:
+            if self.chat_of(old) != chat_id:  # never expected: every path checks first
+                raise RuntimeError("a setup in another chat would be replaced")
             await self.discard(old, s)
         job = jq.create(self.cfg.jobs_dir, uid, chat_id)
         s.job_id, s.awaiting, s.view = job.id, None, "home"
         job.spec.update(ipa_name=ipa_name, ipa_size=size, sources={"app.ipa": ipa_file_id})
+        if thread_id:
+            job.spec["thread_id"] = thread_id
+        if reply_to:
+            job.spec["reply_to"] = reply_to
         if options:
             job.spec["options"] = opt.clean_options(options)
         if touched:
@@ -1010,7 +1744,8 @@ class App:
                 real_size = size
             cur.spec.update(ipa="app.ipa", ipa_size=real_size, info=info)
             cur.save_spec()
-            note = self.auto_preset(s, cur) if auto_preset else None
+            # presets are private-only: never applied (or even read) for a job in a group
+            note = self.auto_preset(s, cur) if auto_preset and not access.is_group_chat(self.chat_of(cur)) else None
             if show_home:
                 await self.show(cur, ui.View("home", notice=note), bump=True)
         return True
@@ -1030,8 +1765,16 @@ class App:
         return len(d)
 
     async def receive_addon(self, m: Message, kind: str, file_id: str, safe: str, size: int) -> None:
-        uid = m.from_user.id
-        limit = self.too_big(kind, size, uid)
+        uid, chat = m.from_user.id, m.chat.id
+        async with self.lock(uid):
+            cur = self.staging_job(uid)
+            elsewhere = cur is not None and self.chat_of(cur) != chat
+        if elsewhere:  # an add-on only ever goes to a setup in the chat it was sent in
+            if not access.is_group_chat(chat):
+                await self.react(m, "👎")
+                await self.reply(m, ui.notice("setup_elsewhere"))
+            return
+        limit = self.too_big(kind, size, uid, chat)
         if limit is not None:
             await self.react(m, "👎")
             await self.notify(m, ui.notice("too_big", name=safe, size=size, limit=limit))
@@ -1044,14 +1787,16 @@ class App:
         async with self.lock(uid):
             s = self.session(uid)
             job = self.staging_job(uid)
+            if job is not None and self.chat_of(job) != chat:
+                job = None  # replaced meanwhile by a setup elsewhere
             if job is not None:
                 names = list(job.spec.get("files") or []) + list(job.spec.get("cyan") or [])
                 if kind in ("files", "cyan"):
                     pend = [n for (jid, n), k in s.pending.items() if jid == job.id and k in ("files", "cyan")]
                     if target in names or target in RESERVED or (job.id, target) in s.pending:
                         note = ui.notice("dup", name=safe)
-                    elif len(names) + len(pend) >= self.addon_limit(uid):
-                        note = ui.notice("limit", max_files=self.addon_limit(uid))
+                    elif len(names) + len(pend) >= self.addon_limit(uid, chat):
+                        note = ui.notice("limit", max_files=self.addon_limit(uid, chat))
                 elif (job.id, target) in s.pending:
                     note = ui.notice("dup", name=safe)
                 if note is not None:
@@ -1165,6 +1910,8 @@ class App:
         async with self.lock(uid):
             s = self.session(uid)
             job = self.staging_job(uid)
+            if job is not None and self.chat_of(job) != m.chat.id:
+                job = None  # a setup in a group: its prompts are answered there
             aw = s.awaiting
             if (job is not None and aw == (job.id, RENAME) and s.renaming
                     and (names is None or len(names) == 1)):
@@ -1179,26 +1926,7 @@ class App:
             elif job is not None and aw == (job.id, PRESET_NAME):
                 reaction = await self.save_preset(s, job, text)
             elif job is not None and aw and aw[0] == job.id and aw[1] in opt.VALUE_CODES:
-                key = opt.VALUE_CODES[aw[1]]
-                value = opt.validate_value(key, text)
-                refused = self.refused_features(uid, (access.feature_of_option(key),))
-                if refused is not None:  # the feature was turned off while the prompt was open
-                    s.awaiting = None
-                    await self.show(job, ui.View("details", notice=refused))
-                    reaction = "👎"
-                elif value is None:
-                    reason = opt.explain(key, text) or "it isn't valid"
-                    err = ui.notice("invalid", input=text, reason=reason)
-                    await self.show(job, ui.View("prompt", prompt_key=aw[1], error=err))
-                    reaction = "👎"
-                else:
-                    o = dict(job.spec.get("options") or {})
-                    o[key] = value
-                    job.spec["options"] = opt.clean_options(o)
-                    job.save_spec()
-                    s.awaiting = None
-                    await self.show(job, ui.View("details"))
-                    reaction = "👌"
+                reaction = await self.answer_value(s, job, aw, text)
         if reaction:
             await self.react(m, reaction)
             return
@@ -1206,6 +1934,30 @@ class App:
             await self.run_commands(m, names)
             return
         await self.cmd_status(m)
+
+    async def answer_value(self, s: Session, job: jq.Job, aw: tuple, text: str) -> str:
+        """The answer to an open value prompt (name, version, bundle id...). Caller holds the
+        lock. Returns the reaction for the user's message."""
+        uid = job.spec.get("user_id")
+        key = opt.VALUE_CODES[aw[1]]
+        value = opt.validate_value(key, text)
+        refused = self.refused_features(uid, (access.feature_of_option(key),), self.chat_of(job))
+        if refused is not None:  # the feature was turned off while the prompt was open
+            s.awaiting = None
+            await self.show(job, ui.View("details", notice=refused))
+            return "👎"
+        if value is None:
+            reason = opt.explain(key, text) or "it isn't valid"
+            err = ui.notice("invalid", input=text, reason=reason)
+            await self.show(job, ui.View("prompt", prompt_key=aw[1], error=err))
+            return "👎"
+        o = dict(job.spec.get("options") or {})
+        o[key] = value
+        job.spec["options"] = opt.clean_options(o)
+        job.save_spec()
+        s.awaiting = None
+        await self.show(job, ui.View("details"))
+        return "👌"
 
     # ----- reply commands -----
 
@@ -1220,7 +1972,10 @@ class App:
     async def bot_usernames(self) -> tuple:
         """The bot's own usernames (aiogram caches getMe); empty when they can't be read."""
         names = await self.quietly(self.bot.usernames())
-        return tuple(names) if isinstance(names, tuple) else ()
+        names = tuple(names) if isinstance(names, tuple) else ()
+        if names and isinstance(names[0], str):
+            self.me_name = names[0]
+        return names
 
     def library_shown(self, uid) -> list[dict]:
         """The user's library as ui shows it: id, name, kind, size and command. Never a file id."""
@@ -1287,9 +2042,14 @@ class App:
         replied_ipa = src is not None and (src.file_name or "").lower().endswith(".ipa")
         async with self.lock(uid):
             busy = self.user_active_job(uid) is not None
-            has_staging = self.staging_job(uid) is not None
+            staged = self.staging_job(uid)
+            has_staging = staged is not None
+            elsewhere = has_staging and self.chat_of(staged) != m.chat.id
         if busy:
             await self.reply(m, ui.ALREADY_BUSY)
+            return
+        if elsewhere:  # one setup per user: theirs is in a group
+            await self.reply(m, ui.notice("setup_elsewhere"))
             return
         if not has_staging and not replied_ipa:
             await self.reply(m, self.listing(uid))
@@ -1536,10 +2296,23 @@ class App:
 
     async def on_button(self, q: CallbackQuery) -> None:
         answer, alert = None, False
+        holder, token = None, None
+        if q.message is not None and access.is_group_chat(q.message.chat.id):
+            # In a group a panel edit may wait seconds for the group's slot: the press is answered
+            # before that wait (answer_early), with its alert when it has one.
+            holder = {"q": q, "done": False}
+            token = CB_ANSWER.set(holder)
         try:
             answer, alert = await self.press(q)
         except Exception:
             log.exception("button handling failed")
+        finally:
+            if token is not None:
+                CB_ANSWER.reset(token)
+        if holder is not None:
+            if holder["done"]:
+                return  # answered early
+            holder["done"] = True  # a task started by the press must not answer it again
         try:
             if answer:
                 await q.answer(answer, show_alert=alert)
@@ -1563,7 +2336,10 @@ class App:
         uid = q.from_user.id
         msg = q.message
         chat_id = msg.chat.id if msg is not None else uid
+        group = access.is_group_chat(chat_id)
         if verb == "ra":  # Patch again: its job is gone (done/failed); the tag names the user's recipe
+            if group:
+                return ui.PRIVATE_ONLY_ALERT, True  # private-only (the button is never shown in a group)
             answer = await self.patch_again(uid, tag, chat_id)
             if answer == ui.AGAIN_STALE_ALERT and isinstance(msg, Message) and chat_id == uid:
                 await self.quietly(self.bot.edit_message_reply_markup(
@@ -1573,10 +2349,25 @@ class App:
             job = self.resolve(uid, tag, chat_id)
             if job is not None:
                 return await self.do_verb(self.session(uid), job, verb, args)
+        if group:
+            # Someone else's panel (or a crafted press naming their job): an alert, nothing changes.
+            other = self.job_in_chat(tag, chat_id)
+            if other is not None and other.spec.get("user_id") != uid:
+                owner = other.spec.get("user_id")
+                return ui.owner_only_alert((self.store.users.get(owner) or {}).get("name")), True
+            return ui.STALE_ALERT, True
         if isinstance(msg, Message) and chat_id == uid:  # only in the presser's own private chat
             await self.quietly(self.bot.edit_message_reply_markup(
                 chat_id=chat_id, message_id=msg.message_id, reply_markup=None))
         return ui.STALE_ALERT, True
+
+    def job_in_chat(self, tag: str, chat_id) -> Optional[jq.Job]:
+        """The unfinished job (staging, queued, running) of this tag whose panel is in chat_id."""
+        for job in jq.all_jobs(self.cfg.jobs_dir):
+            if (ui.tag_of(job.id) == tag and job.spec.get("chat_id") == chat_id
+                    and job.state in (jq.STAGING,) + tuple(jq.ACTIVE_STATES)):
+                return job
+        return None
 
     async def do_verb(self, s: Session, job: jq.Job, verb: str,
                       args: list[str]) -> tuple[Optional[str], bool]:
@@ -1605,11 +2396,15 @@ class App:
             await self.show(job, ui.View("home"))
             return None, False
         codes = self.verb_features(verb, args)
-        refused = self.refused_features(spec.get("user_id"), codes)
+        chat = self.chat_of(job)
+        refused = self.refused_features(spec.get("user_id"), codes, chat)
         if refused is not None:
-            # A button this user may not use (hidden on the panel; an old panel or a crafted press).
+            # A button this user may not use (hidden on the panel; an old panel or a crafted press;
+            # in a group: a private-only one).
+            alert = self.refused_alert(spec.get("user_id"), codes, chat)
+            await self.answer_early(alert, True)  # in a group, before the edit waits for its slot
             await self.show(job, self.current_view(job, refused))
-            return self.refused_alert(spec.get("user_id"), codes), True
+            return alert, True
 
         if verb == "p":
             s.awaiting = None
@@ -1781,9 +2576,10 @@ class App:
             return None, False
         full = low = busy = False
         refused: Optional[tuple[ui.Html, str]] = None
+        chat = self.chat_of(job)
         async with self.enqueue_lock:
             n = len(jq.active_jobs(self.cfg.jobs_dir))
-            lim = self.lim(uid)
+            lim = self.lim(uid, chat)
             staff = self.store.is_staff(uid)
             if self.user_active_job(uid) is not None:
                 busy = True
@@ -1806,15 +2602,19 @@ class App:
                     log.error("could not count a job: %s", type(e).__name__)
         if refused is not None:
             note, alert = refused
+            await self.answer_early(alert, True)  # in a group, before the edit waits for its slot
             await self.show(job, ui.View("home", notice=note))
             return alert, True
-        if not (busy or full or low):
+        if not (busy or full or low) and not access.is_group_chat(chat):
+            # Patch again is private-only: a group job leaves the user's private recipe as it is.
             self.save_recipe(uid, self.build_recipe(job))
         if busy:
             return ui.ALREADY_BUSY, True
         if full:
+            alert = ui.queue_full_alert(n, min(lim.queue, self.cfg.max_queue))
+            await self.answer_early(alert, True)  # in a group, before the edit waits for its slot
             await self.show(job, ui.View("home", notice=ui.notice("queue_full")))
-            return ui.queue_full_alert(n, min(lim.queue, self.cfg.max_queue)), True
+            return alert, True
         if low:
             await self.show(job, ui.View("home", notice=ui.notice("low_disk", free_gb=self.free_gb())))
             return None, False
@@ -1835,7 +2635,9 @@ class App:
         if st["maintenance"]["on"] and not staff:
             text = st["maintenance"]["text"]
             return ui.notice("maintenance", text=text), ui.refusal_alert("maintenance", text=text)
-        missing = self.store.missing_features(uid, job.spec)
+        g = self.group_of(self.chat_of(job))
+        missing = (self.store.missing_features(uid, job.spec, g) if g is not None
+                   else self.store.missing_features(uid, job.spec))
         if missing:
             return (ui.notice("feature_off", features=missing),
                     ui.refusal_alert("feature_off", features=missing))
@@ -2002,6 +2804,8 @@ class App:
             if self.user_active_job(uid) is not None:
                 return ui.ALREADY_BUSY
             old = self.staging_job(uid)
+            if old is not None and self.chat_of(old) != chat_id:
+                return ui.SETUP_ELSEWHERE_ALERT  # one setup per user: theirs is in a group
             if not self.disk_ok():
                 note = ui.notice("low_disk", free_gb=self.free_gb())
                 if old is not None:
@@ -2780,6 +3584,7 @@ class App:
             self.edited.pop(job_id, None)
             self.noticed.pop(job_id, None)
             self.confirming.discard(job_id)
+            self.gprogress.pop(job_id, None)
             if _t.cancelled():
                 return
             if _t.exception() is not None:
@@ -2825,7 +3630,10 @@ class App:
             await asyncio.sleep(self.poll)
 
     async def progress(self, job: jq.Job) -> None:
-        """Queued/running view; a change of view edits at once, a ticking clock at most every min_edit s."""
+        """Queued/running view; a change of view edits at once, a ticking clock at most every min_edit s.
+        In a group every progress edit waits group_progress s and a free slot (coalesced)."""
+        if not self.progress_due(job):
+            return
         view = self.progress_view(job)
         try:
             text, kb = ui.render(view, self.ctx(job))
@@ -2841,6 +3649,7 @@ class App:
             return
         if await self.put(job, text, kb):
             self.shown[job.id] = Shown(view.name, text, now)
+            self.progress_sent(job)
 
     def record(self, job: jq.Job, state: str) -> None:
         """Count a finished job in the stats, once (the tracker retries; a restart re-tracks)."""
@@ -2901,12 +3710,13 @@ class App:
                     continue
                 async with self.lock(uid):
                     mid = self.panel_id(job)
-                    if mid is None:
+                    if mid is None or not self.progress_due(job):
                         continue
                     text, kb = ui.render(ui.View("uploading"), self.ctx(job))
                     if text != last and await self.edit_panel(chat, mid, text, kb) == "ok":
                         last = text
                         self.edited[job.id] = time.monotonic()
+                        self.progress_sent(job)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -2927,15 +3737,24 @@ class App:
             return None
 
     async def deliver(self, job: jq.Job) -> None:
+        """Send the patched .ipa, then show Done on the panel.
+
+        Private chat: below the panel. A group job: to its owner's private chat when the group
+        delivers privately (if they never started the bot, Forbidden: in the group instead, with
+        a note), else in the group as a reply to their .ipa, in its topic."""
         uid, chat = job.spec.get("user_id"), job.spec.get("chat_id")
+        group = access.is_group_chat(chat)
         async with self.lock(uid):
+            to_private = group and self.delivers_private(job)
             ctx = self.ctx(job)
             self.upload_started[job.id] = time.time()
             await self.show(job, ui.View("uploading"))
             cap = ui.caption(ctx)
             name = self.wire_name(job.spec)
             panel = self.panel_id(job)
-        action = asyncio.create_task(self.chat_action(chat))
+        # No 'sending a file' status into a group: it would spend the group's few calls a minute.
+        action = asyncio.create_task(self.chat_action(uid if to_private else chat)) \
+            if not group or to_private else None
         ticker = asyncio.create_task(self.upload_ticker(job, uid, chat))
         sent = False
         out = job.p("out", "patched.ipa")
@@ -2945,24 +3764,44 @@ class App:
             mb = 0
         t0 = time.monotonic()
         try:
-            reply = (ReplyParameters(message_id=panel, allow_sending_without_reply=True)
-                     if panel is not None else None)
             thumb = self.thumbnail(job)
-            await self.bot.send_document(chat, FSInputFile(out, filename=name),
-                                         thumbnail=FSInputFile(thumb, filename="thumb.jpg") if thumb else None,
-                                         caption=cap, reply_parameters=reply, request_timeout=1800)
+
+            async def send(to, caption, reply, thread=None):
+                await self.bot.send_document(to, FSInputFile(out, filename=name),
+                                             thumbnail=FSInputFile(thumb, filename="thumb.jpg") if thumb else None,
+                                             caption=caption, reply_parameters=reply, message_thread_id=thread,
+                                             request_timeout=1800)
+
+            if not group:
+                await send(chat, cap, ReplyParameters(message_id=panel, allow_sending_without_reply=True)
+                           if panel is not None else None)
+            else:
+                where = "group"
+                if to_private:
+                    try:
+                        await send(uid, cap, None)
+                        where = "private"
+                    except TelegramForbiddenError:
+                        log.info("job %s: private delivery refused, sending it in the group", job.id)
+                        note = ui.PRIVATE_FAILED_HTML
+                        cap = f"{note}\n{cap}" if ui.ulen(note) + 1 + ui.ulen(cap) <= ui.MAX_CAPTION else cap
+                if where == "group":
+                    await send(chat, cap, self.group_reply(job), self.thread_of(job))
+                job.spec["delivered"] = where  # the Done view says where it went
             sent = True
         except Exception as e:
             log.warning("upload failed: %s", type(e).__name__)
         finally:
-            action.cancel()
+            if action is not None:
+                action.cancel()
             await self.stop(ticker)
             self.upload_started.pop(job.id, None)
         log.info("job %s: upload mb=%d up=%.1f ok=%s", job.id, mb, time.monotonic() - t0, sent)
         # Show the result on the panel. A failed edit is retried a few times; every wait happens
         # with the user lock released. As a last resort the result goes out as a plain message.
-        # Either way it keeps the Patch again button: this job's recipe is the user's latest.
-        again = ui.again_kb(ui.tag_of(job.id), self.features_of(uid))
+        # Either way it keeps the Patch again button: this job's recipe is the user's latest
+        # (never in a group: Patch again is private-only).
+        again = ui.again_kb(ui.tag_of(job.id), self.features_of(uid, chat), group)
         self.record(job, jq.DONE)
         for _ in range(self.final_tries):
             wait = self.held(chat)
@@ -2987,7 +3826,8 @@ class App:
                 except Exception as e:
                     log.warning("render failed: %s", type(e).__name__)
                     text = ui.DONE_ABOVE
-            await self.quietly(self.bot.send_message(chat, text, reply_markup=again))
+            await self.quietly(self.bot.send_message(chat, text, reply_markup=again,
+                                                     message_thread_id=self.thread_of(job) if group else None))
             job.delete()
             self.forget_panel(job.id)
 
@@ -3047,7 +3887,8 @@ class App:
         await self.set_commands()
         await self.bot.delete_webhook(drop_pending_updates=False)
         try:
-            await self.dp.start_polling(self.bot, allowed_updates=["message", "callback_query"])
+            # my_chat_member: added to / removed from groups (ignored while groups are off)
+            await self.dp.start_polling(self.bot, allowed_updates=["message", "callback_query", "my_chat_member"])
         finally:
             self.store.flush()
 
