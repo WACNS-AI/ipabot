@@ -227,6 +227,20 @@ class FailClosedTest(Base):
             s = self.store()
         self.assert_owners_only(s, ac.USERS_FILE)
 
+    def test_json_null_users_is_bad_not_missing(self):
+        self.write(ac.SETTINGS_FILE, {"v": 1, "access": {"guests": "open", "terms": False}})
+        self.write(ac.USERS_FILE, "null")
+        with self.assertLogs("access", "ERROR"):
+            s = self.store()
+        self.assert_owners_only(s, ac.USERS_FILE)
+        self.assertEqual(s.access(99), ac.CLOSED)     # not an empty registry with guests open
+
+    def test_json_null_settings_is_bad_not_missing(self):
+        self.write(ac.SETTINGS_FILE, "null")
+        with self.assertLogs("access", "ERROR"):
+            s = self.store()
+        self.assert_owners_only(s, ac.SETTINGS_FILE)
+
     def test_older_bad_kept_as_bad_1(self):
         """A second incident must not destroy the first copy: it moves to .bad.1 (two at most)."""
         for i in (1, 2, 3):

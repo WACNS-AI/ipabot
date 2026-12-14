@@ -931,10 +931,12 @@ class App:
         their 'apps at a time' limit (staff: no limit). Caller holds the lock.
 
         The session model keeps one job per user (a queued or running job blocks a new one, and
-        a user has one staging job), so a limit above 1 behaves as 1."""
+        a user has one staging job), so a limit above 1 behaves as 1: clamped here, or a second
+        .ipa would silently replace the setup being made instead of being refused."""
         lim = self.lim(uid).staging
         if lim <= 0:
             return False
+        lim = 1
         n = sum(1 for j in jq.active_jobs(self.cfg.jobs_dir) if j.spec.get("user_id") == uid)
         n += 1 if self.staging_job(uid) is not None else 0
         return n >= lim

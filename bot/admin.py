@@ -905,6 +905,8 @@ class Admin:
                 if entry.get("banned") and not self.store.is_owner(target):
                     continue  # banned since the list was made
                 for attempt in range(BROADCAST_RETRIES + 1):
+                    if b.get("stop") or not self.store.perm(uid, "broadcast"):
+                        break  # re-checked before every send, retries after a RetryAfter wait too
                     try:
                         await bot.send_message(target, text, parse_mode=None)
                         b["sent"] += 1
@@ -919,6 +921,9 @@ class Admin:
                     except Exception as e:
                         log.info("broadcast message failed: %s", type(e).__name__)
                         b["failed"] += 1
+                    break
+                if b.get("stop") or not self.store.perm(uid, "broadcast"):
+                    b["stopped"] = True
                     break
                 await asyncio.sleep(self.rate)
                 if time.monotonic() - last >= self.progress_every:

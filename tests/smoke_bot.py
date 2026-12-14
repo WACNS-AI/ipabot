@@ -3127,6 +3127,16 @@ async def access_checks(check):
         await m(USR, document=doc("Second.ipa", file_id="strangerfile"))
         check(getfiles() == 0 and mine(USR, jq.STAGING)[0].id == ju.id
               and any("at a time" in t for t in texts(to(USR))), "staging cap: a second .ipa is refused, nothing fetched")
+        # a limit above 1 still behaves as 1 (one setup per user): the setup is kept, not replaced
+        for tier in ("user", "guest"):
+            a.store.settings["limits"][tier]["staging"] = 3
+        calls.clear()
+        await m(USR, document=doc("Third.ipa", file_id="strangerfile3"))
+        check(getfiles() == 0 and len(mine(USR, jq.STAGING)) == 1 and mine(USR, jq.STAGING)[0].id == ju.id
+              and any("at a time" in t for t in texts(to(USR))),
+              "staging cap set to 3: a second .ipa is still refused, the setup is not replaced")
+        for tier in ("user", "guest"):
+            a.store.settings["limits"][tier]["staging"] = 1
         for code in access.FEATURE_CODES:  # every feature for owners only: the owner still has them all
             await press(OWNER, f"adm:fc:{code}:o")
         check(all(v == "owners" for v in a.store.settings["features"].values())
@@ -3314,6 +3324,24 @@ async def access_checks(check):
         check(a.admin.bcast["stopped"] and a.admin.bcast["sent"] < a.admin.bcast["total"], "broadcast: Stop stops it")
         check(any(r.get("act") == "broadcast" and "BROADCAST" not in str(r.get("detail"))
                   for r in a.store.read_audit(20)), "broadcast: the audit keeps counts only")
+        # Stop pressed during a flood wait: the retry is not sent
+        def stop_in_wait(method):
+            a.admin.bcast["stop"] = True
+            return TelegramRetryAfter(method=method, message="Too Many Requests: retry after 1", retry_after=0)
+        send_fail[OWNER] = stop_in_wait
+        a.admin.rate = 0.0
+        await press(OWNER, "adm:bp")
+        await m(OWNER, "third BROADCAST-TEXT-SENTINEL")
+        await press(OWNER, "adm:ba:e")
+        calls.clear()
+        await press(OWNER, "adm:bs")
+        await wait_for(lambda: a.admin.bcast.get("done"), tries=200)
+        tries_ = [c for c in calls if isinstance(c, SendMessage) and c.chat_id == OWNER
+                  and (c.text or "").startswith("third BROADCAST")]
+        check(len(tries_) == 1 and a.admin.bcast["stopped"],
+              f"broadcast: Stop during a flood wait sends no retry ({len(tries_)} tries)")
+        send_fail.pop(OWNER, None)
+        a.admin.rate = 0.2
         # after a finished broadcast its sender can write and send another one
         calls.clear()
         await press(OWNER, "adm:bp")

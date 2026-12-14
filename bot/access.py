@@ -527,13 +527,16 @@ class BadFile(Exception):
     pass
 
 
+MISSING = object()   # read_json_capped: the file does not exist (a JSON null is a real value)
+
+
 def read_json_capped(path: str, limit: int):
-    """The parsed JSON at path; None when the file does not exist. BadFile when it is not a
+    """The parsed JSON at path; MISSING when the file does not exist. BadFile when it is not a
     regular file, too big, or not valid UTF-8 JSON."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
-        return None
+        return MISSING
     except OSError as e:
         raise BadFile(type(e).__name__)
     if not os.path.isfile(path) or os.path.islink(path):
@@ -603,7 +606,7 @@ class Store:
         except BadFile as e:
             self._quarantine(name, str(e))
             return None
-        if raw is None:
+        if raw is MISSING:
             if os.path.exists(self.p(name + ".bad")):
                 self.bad.add(name)   # quarantined before a restart and not cleared yet
             return None
@@ -1340,6 +1343,8 @@ class Store:
             log.error("stats file unreadable (%s): starting over", e)
             return {}
         out: dict = {}
+        if raw is MISSING:
+            return out
         if not isinstance(raw, dict):
             return out
         for day, d in raw.items():
